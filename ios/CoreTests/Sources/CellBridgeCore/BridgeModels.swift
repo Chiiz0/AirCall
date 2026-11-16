@@ -1,0 +1,1 @@
+../../../CellBridgeApp/Shared/BridgeModels.swift

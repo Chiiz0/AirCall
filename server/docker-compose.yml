@@ -1,0 +1,27 @@
+services:
+  cellbridge-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cellbridge-server
+    restart: unless-stopped
+    env_file:
+      - ../certs/credentials.env
+    environment:
+      CELLBRIDGE_LISTEN: ":8443"
+      CELLBRIDGE_DB_PATH: "/data/cellbridge.sqlite"
+      CELLBRIDGE_TLS_CERT: "/certs/server.crt"
+      CELLBRIDGE_TLS_KEY: "/certs/server.key"
+      CELLBRIDGE_TLS_CLIENT_CA: "/certs/ca.crt"
+      CELLBRIDGE_TURN_LISTEN: "0.0.0.0:3478"
+      CELLBRIDGE_TURN_MIN_PORT: "49152"
+      CELLBRIDGE_TURN_MAX_PORT: "49252"
+      # Replace with your server's public IPv4 address:
+      CELLBRIDGE_PUBLIC_IP: "${CELLBRIDGE_PUBLIC_IP:-127.0.0.1}"
+    ports:
+      - "8443:8443/tcp"
+      - "3478:3478/udp"
+      - "49152-49252:49152-49252/udp"
+    volumes:
+      - ./data:/data
+      - ../certs:/certs:ro

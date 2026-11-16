@@ -1,0 +1,3 @@
+# Allow privileged system app access to Oplus battery charge management sysfs if SELinux enforces sysfs_batteryinfo
+allow priv_app sysfs_batteryinfo file { read open write getattr }
+allow priv_app sysfs file { read open getattr }

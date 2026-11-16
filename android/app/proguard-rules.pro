@@ -1,0 +1,3 @@
+-keep class org.webrtc.** { *; }
+-keep class com.cellbridge.agent.proto.** { *; }
+-dontwarn org.lsposed.hiddenapibypass.**

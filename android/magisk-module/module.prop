@@ -1,0 +1,6 @@
+id=cellbridge_phb110_priv
+name=CellBridge Privileged Gateway (OnePlus 11 PHB110)
+version=v1.0.0
+versionCode=1
+author=CellBridge Engineering
+description=Mounts CellBridgeAgent into /system/priv-app with CALL_AUDIO_INTERCEPTION, CONTROL_INCALL_EXPERIENCE, Doze exemption, and Oplus charge management permissions for OnePlus 11 (SM8550 / ColorOS).

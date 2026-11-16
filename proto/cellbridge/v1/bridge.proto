@@ -1,0 +1,324 @@
+syntax = "proto3";
+
+package cellbridge.v1;
+
+option go_package = "github.com/cellbridge/server/internal/pb/cellbridge/v1;bridgev1";
+option java_package = "com.cellbridge.agent.proto.v1";
+option java_multiple_files = true;
+
+// DeviceRole identifies the endpoint role on the signaling bus.
+enum DeviceRole {
+  DEVICE_ROLE_UNSPECIFIED = 0;
+  DEVICE_ROLE_ANDROID = 1;
+  DEVICE_ROLE_IOS = 2;
+  DEVICE_ROLE_SERVER = 3;
+}
+
+// CallState models the end-to-end B2BUA call state machine across Android, Go Server, and iOS.
+enum CallState {
+  CALL_STATE_UNSPECIFIED = 0;
+  CALL_STATE_IDLE = 1;
+  CALL_STATE_PARKING_FOR_IOS = 2; // Server parked inbound call while PushKit wakes iPhone (<=35s)
+  CALL_STATE_IOS_RINGING = 3;     // iPhone reported CallKit / LiveCommunicationKit incoming call
+  CALL_STATE_DIALING = 4;         // Outbound call initiated from iPhone to OnePlus 11
+  CALL_STATE_ALERTING = 5;        // Remote carrier ringing on outbound call
+  CALL_STATE_ANSWERING = 6;       // iPhone answered; bridging WebRTC & invoking Call.answer()
+  CALL_STATE_ACTIVE = 7;          // Full-duplex Opus <-> SM8550 digital audio active
+  CALL_STATE_HOLDING = 8;
+  CALL_STATE_ENDED = 9;
+}
+
+// HangupReason enumerates call termination causes.
+enum HangupReason {
+  HANGUP_REASON_UNSPECIFIED = 0;
+  HANGUP_REASON_NORMAL_CLEARING = 1;
+  HANGUP_REASON_USER_BUSY = 2;
+  HANGUP_REASON_REMOTE_CANCEL = 3;   // Caller hung up before iPhone answered (NEVER send 2nd VoIP push)
+  HANGUP_REASON_REMOTE_HANGUP = 4;   // Remote party hung up after call connected
+  HANGUP_REASON_IOS_REJECTED = 5;    // User declined on iPhone lock screen
+  HANGUP_REASON_IOS_HANGUP = 6;      // User ended active call on iPhone
+  HANGUP_REASON_PARKING_TIMEOUT = 7; // 35s parking window expired without iOS answer
+  HANGUP_REASON_MEDIA_FAILURE = 8;   // WebRTC / audio engine failure
+  HANGUP_REASON_NO_CARRIER = 9;      // Android cellular radio / SIM unavailable
+}
+
+// SdpType mirrors WebRTC RTCSdpType.
+enum SdpType {
+  SDP_TYPE_UNSPECIFIED = 0;
+  SDP_TYPE_OFFER = 1;
+  SDP_TYPE_PRANSWER = 2;
+  SDP_TYPE_ANSWER = 3;
+  SDP_TYPE_ROLLBACK = 4;
+}
+
+// SmsDeliveryStatus tracks carrier SMS submission and delivery receipts.
+enum SmsDeliveryStatus {
+  SMS_DELIVERY_STATUS_UNSPECIFIED = 0;
+  SMS_DELIVERY_STATUS_QUEUED = 1;
+  SMS_DELIVERY_STATUS_SENT_TO_CARRIER = 2;
+  SMS_DELIVERY_STATUS_DELIVERED = 3;
+  SMS_DELIVERY_STATUS_FAILED = 4;
+}
+
+// DeviceCommandType defines remote unattended maintenance operations for OnePlus 11 (PHB110).
+enum DeviceCommandType {
+  DEVICE_COMMAND_TYPE_UNSPECIFIED = 0;
+  DEVICE_COMMAND_TYPE_TOGGLE_AIRPLANE_RECOVER = 1; // Root airplane mode cycle to re-register IMS/5G
+  DEVICE_COMMAND_TYPE_SET_CHARGE_LIMIT = 2;        // Enable/disable Oplus mmi_charging_enable 45-55% lock
+  DEVICE_COMMAND_TYPE_RUN_AUDIO_LOOPBACK_TEST = 3; // Verify SM8550 CallAudioTap health & latency
+  DEVICE_COMMAND_TYPE_FORCE_SYNC_STATUS = 4;       // Immediate dual-SIM & battery telemetry push
+  DEVICE_COMMAND_TYPE_SWITCH_AUDIO_STRATEGY = 5;   // Switch between MODE_CALL_REDIRECT and TYPE_TELEPHONY
+}
+
+// Envelope wraps every bidirectional control frame over the TLS 1.3 WebSocket channel.
+// Wire format supports both binary Protobuf and canonical JSON serialization.
+message Envelope {
+  uint64 seq = 1;
+  uint64 ack = 2;
+  string msg_id = 3;       // UUIDv4 for idempotency & deduplication
+  string type = 4;         // Canonical event name, e.g. "sim.status_sync", "call.inbound_ringing"
+  int64 timestamp_ms = 5;
+  DeviceRole sender_role = 6;
+  string device_id = 7;
+
+  oneof payload {
+    SimStatusSync sim_status_sync = 10;
+    CallInboundRinging call_inbound_ringing = 11;
+    CallAnswer call_answer = 12;
+    CallReject call_reject = 13;
+    CallDial call_dial = 14;
+    CallDtmf call_dtmf = 15;
+    CallHangup call_hangup = 16;
+    CallStateChanged call_state_changed = 17;
+    RtcSdp rtc_sdp = 18;
+    RtcIce rtc_ice = 19;
+    TurnCredentials turn_credentials = 20;
+    SmsInbound sms_inbound = 21;
+    SmsAck sms_ack = 22;
+    SmsOutbound sms_outbound = 23;
+    SmsSendResult sms_send_result = 24;
+    DeviceCommand device_command = 25;
+    DeviceCommandResult device_command_result = 26;
+    SyncPull sync_pull = 27;
+    SyncSnapshot sync_snapshot = 28;
+    PushTokenRegister push_token_register = 29;
+    SystemAlert system_alert = 30;
+    Heartbeat heartbeat = 31;
+  }
+}
+
+message SimCardStatus {
+  int32 slot_index = 1;       // Physical SIM slot: 0 (SIM1) or 1 (SIM2)
+  int32 sub_id = 2;           // Android SubscriptionInfo.subscriptionId
+  string carrier_name = 3;    // e.g. "中国移动", "中国联通"
+  string phone_number = 4;    // MSISDN if readable from SIM/IMS
+  string network_type = 5;    // e.g. "5G NR", "LTE", "NR NSA"
+  bool volte_registered = 6;  // IMS voice registration state
+  int32 signal_dbm = 7;       // RSRP / RSSI in dBm (e.g. -85)
+  int32 signal_level = 8;     // 0..4 bars
+  bool in_service = 9;        // ServiceState.STATE_IN_SERVICE
+  string iccid_suffix = 10;
+}
+
+message BatteryTelemetry {
+  int32 level_percent = 1;        // 0..100
+  float temperature_c = 2;        // Degrees Celsius (e.g. 33.5)
+  bool is_charging = 3;
+  bool charge_bypass_active = 4;  // True when mmi_charging_enable == 0 holding ~50%
+  bool charge_limit_enabled = 5;  // True when 45%-55% smart hysteresis policy is active
+  string chg_node_path = 6;       // Resolved Oplus sysfs control path
+}
+
+message AudioEngineTelemetry {
+  string active_strategy = 1; // "MODE_CALL_REDIRECT" or "TYPE_TELEPHONY"
+  int32 sample_rate_hz = 2;   // 48000 or 16000
+  int32 frame_ms = 3;         // 20
+  bool aec_disabled = 4;      // Must be true for pure digital tap
+  bool call_audio_active = 5;
+}
+
+message SimStatusSync {
+  repeated SimCardStatus sims = 1;
+  BatteryTelemetry battery = 2;
+  AudioEngineTelemetry audio = 3;
+  string device_model = 4;      // "PHB110"
+  string os_version = 5;        // ColorOS / Android build display
+  int64 uptime_seconds = 6;
+  int32 baseband_heal_count = 7;
+}
+
+message CallInboundRinging {
+  string call_id = 1;
+  int32 sub_id = 2;
+  int32 slot_index = 3;
+  string caller_number = 4;
+  string caller_name = 5;
+  string sim_label = 6;
+  string sdp_offer = 7; // Optional pre-negotiated Android SDP offer
+}
+
+message CallAnswer {
+  string call_id = 1;
+  string sdp_answer = 2;
+}
+
+message CallReject {
+  string call_id = 1;
+  HangupReason reason = 2;
+}
+
+message CallDial {
+  string call_id = 1;
+  int32 sub_id = 2;
+  string callee_number = 3;
+  string sdp_offer = 4;
+}
+
+message CallDtmf {
+  string call_id = 1;
+  string digit = 2;       // "0"-"9", "*", "#"
+  int32 duration_ms = 3;  // Default 160ms
+}
+
+message CallHangup {
+  string call_id = 1;
+  HangupReason reason = 2;
+  string detail = 3;
+}
+
+message CallStateChanged {
+  string call_id = 1;
+  CallState state = 2;
+  int32 sub_id = 3;
+  int32 slot_index = 4;
+  string remote_number = 5;
+  string sim_label = 6;
+  HangupReason hangup_reason = 7;
+}
+
+message RtcSdp {
+  string call_id = 1;
+  SdpType sdp_type = 2;
+  string sdp = 3;
+  bool ice_restart = 4; // Phase 3 seamless Wi-Fi <-> 5G handoff
+}
+
+message RtcIce {
+  string call_id = 1;
+  string candidate = 2;
+  string sdp_mid = 3;
+  int32 sdp_mline_index = 4;
+}
+
+message TurnCredentials {
+  repeated string urls = 1; // e.g. ["turn:bridge.example.com:3478?transport=udp"]
+  string username = 2;      // "<expiry_unix>:<device_id>"
+  string credential = 3;    // Base64(HMAC-SHA1(secret, username))
+  int64 ttl_seconds = 4;
+}
+
+message SmsInbound {
+  string msg_id = 1;        // UUID
+  int32 sub_id = 2;
+  int32 slot_index = 3;
+  string sim_label = 4;
+  string sender = 5;
+  string body = 6;
+  int64 timestamp_ms = 7;
+  bool is_flash_sms = 8;
+}
+
+message SmsAck {
+  string msg_id = 1;
+}
+
+message SmsOutbound {
+  string msg_id = 1;
+  int32 sub_id = 2;
+  string recipient = 3;
+  string body = 4;
+}
+
+message SmsSendResult {
+  string msg_id = 1;
+  SmsDeliveryStatus status = 2;
+  int32 error_code = 3;
+  string error_detail = 4;
+  int64 timestamp_ms = 5;
+}
+
+message DeviceCommand {
+  string command_id = 1;
+  DeviceCommandType command_type = 2;
+  bool bool_arg = 3;
+  string str_arg = 4;
+}
+
+message DeviceCommandResult {
+  string command_id = 1;
+  DeviceCommandType command_type = 2;
+  bool success = 3;
+  string message = 4;
+  map<string, string> metrics = 5;
+}
+
+message CallLogEntry {
+  string call_id = 1;
+  string direction = 2; // "inbound" | "outbound"
+  int32 sub_id = 3;
+  int32 slot_index = 4;
+  string sim_label = 5;
+  string remote_number = 6;
+  CallState final_state = 7;
+  HangupReason hangup_reason = 8;
+  int64 started_at_ms = 9;
+  int64 answered_at_ms = 10;
+  int64 ended_at_ms = 11;
+}
+
+message ActiveCallSnapshot {
+  string call_id = 1;
+  CallState state = 2;
+  int32 sub_id = 3;
+  int32 slot_index = 4;
+  string sim_label = 5;
+  string remote_number = 6;
+  string direction = 7;
+  string pending_sdp_offer = 8;
+  HangupReason cancel_reason = 9;
+}
+
+message SyncPull {
+  int64 since_timestamp_ms = 1;
+  uint64 last_seq = 2;
+}
+
+message SyncSnapshot {
+  SimStatusSync latest_status = 1;
+  repeated SmsInbound unread_sms = 2;
+  repeated CallLogEntry recent_calls = 3;
+  ActiveCallSnapshot active_call = 4;
+  TurnCredentials turn_credentials = 5;
+  bool android_online = 6;
+}
+
+message PushTokenRegister {
+  string voip_push_token = 1;  // Hex token from PKPushRegistry (.voIP)
+  string alert_push_token = 2; // Hex token from APNs remote notifications
+  string bundle_id = 3;
+  string call_ui_mode = 4;     // "callkit" or "live_communication_kit"
+  bool sandbox = 5;
+}
+
+message SystemAlert {
+  string alert_id = 1;
+  string severity = 2; // "info", "warning", "critical"
+  string title = 3;
+  string body = 4;
+  int64 timestamp_ms = 5;
+}
+
+message Heartbeat {
+  int64 client_time_ms = 1;
+  int64 server_time_ms = 2;
+}

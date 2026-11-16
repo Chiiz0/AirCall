@@ -1,0 +1,26 @@
+# Secrets & Certificates
+certs/
+*.p8
+*.env
+
+# Go Server
+server/bin/
+server/data/
+
+# Android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+
+# iOS
+ios/build/
+ios/DerivedData/
+ios/*.xcworkspace/xcuserdata/
+ios/*.xcodeproj/xcuserdata/
+ios/*.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+ios/CoreTests/.build/
+ios/CoreTests/.swiftpm/
+
+# macOS
+.DS_Store
