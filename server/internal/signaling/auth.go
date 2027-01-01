@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -30,7 +31,10 @@ import (
 // AuthConfig defines credentials for authenticating Android (mTLS or WireGuard PSK) and iOS (Ed25519 JWT).
 type AuthConfig struct {
 	RequireAndroidMTLS bool
-	AndroidSharedToken string // Allowed over WireGuard/Tailscale or alongside mTLS
+	// AndroidSharedToken is the signing secret for per-device tokens issued by /api/v1/enroll. It is also accepted
+	// verbatim as a manually provisioned PSK, which cannot be revoked per device (only by rotating it).
+	// Ignored entirely when RequireAndroidMTLS is set.
+	AndroidSharedToken string
 	IOSPublicKey       ed25519.PublicKey
 	IOSSharedToken     string // Optional fallback bootstrap token
 }
@@ -41,7 +45,40 @@ type AuthenticatedPeer struct {
 	DeviceID        string
 	VerifiedSubject string // Cryptographically bound CN / JWT Sub (immune to URL query tampering)
 	CredentialFP    string // SHA-256 hex digest of client X.509 DER cert or signed JWT
-	AuthMode        string // "mtls", "psk", "ed25519-jwt"
+	AuthMode        string // "mtls", "device-token", "psk", "ed25519-jwt"
+}
+
+const androidDeviceTokenPrefix = "cbd1"
+
+func androidDeviceTokenMAC(secret, deviceID, nonce string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("cellbridge/android-device-token/v1\x00" + deviceID + "\x00" + nonce))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// MintAndroidDeviceToken issues a bearer token bound to one deviceID for deployments without Android mTLS
+// (e.g. --insecure-ws inside WireGuard). The random nonce gives every enrollment its own revocable fingerprint,
+// so re-enrolling a revoked device never revives its old token.
+func MintAndroidDeviceToken(secret, deviceID string) (string, error) {
+	if secret == "" || deviceID == "" || strings.Contains(deviceID, ".") {
+		return "", errors.New("android device token requires a signing secret and a dot-free device_id")
+	}
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	nonce := hex.EncodeToString(raw)
+	return strings.Join([]string{androidDeviceTokenPrefix, deviceID, nonce, androidDeviceTokenMAC(secret, deviceID, nonce)}, "."), nil
+}
+
+// verifyAndroidDeviceToken returns the device_id a token was issued to, or false if it is not a valid device token.
+func verifyAndroidDeviceToken(secret, token string) (string, bool) {
+	parts := strings.Split(token, ".")
+	if secret == "" || len(parts) != 4 || parts[0] != androidDeviceTokenPrefix || parts[1] == "" {
+		return "", false
+	}
+	want := androidDeviceTokenMAC(secret, parts[1], parts[2])
+	return parts[1], subtle.ConstantTimeCompare([]byte(parts[3]), []byte(want)) == 1
 }
 
 // HashTokenSHA256Hex returns a lowercase SHA-256 hex digest of an opaque token or JWT for revocation tracking.
@@ -193,6 +230,16 @@ func AuthenticateRequest(cfg AuthConfig, r *http.Request) (*AuthenticatedPeer, e
 		}
 		if cfg.AndroidSharedToken == "" {
 			return nil, errors.New("android authentication token not configured")
+		}
+		if subject, ok := verifyAndroidDeviceToken(cfg.AndroidSharedToken, bearer); ok {
+			// Lock DeviceID to the token's signed subject; ?device_id= cannot be used to dodge revocation.
+			return &AuthenticatedPeer{
+				Role:            bridgev1.DeviceRole_DEVICE_ROLE_ANDROID,
+				DeviceID:        subject,
+				VerifiedSubject: subject,
+				CredentialFP:    HashTokenSHA256Hex(bearer),
+				AuthMode:        "device-token",
+			}, nil
 		}
 		if subtle.ConstantTimeCompare([]byte(bearer), []byte(cfg.AndroidSharedToken)) != 1 {
 			return nil, errors.New("invalid android bearer token")

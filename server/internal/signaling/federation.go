@@ -584,6 +584,8 @@ func (h *Hub) handlePeerControlFrame(ctx context.Context, peer *clusterPeerConn,
 			h.log.Warn("ApplyClusterSyncSnapshot warning", "err", err)
 			return
 		}
+		// Drop devices revoked on the peer node before anything below is sent to them.
+		h.EnforceRevocations(ctx)
 		if updatedPol != nil {
 			san := SanitizeCallShieldPolicy(updatedPol)
 			h.mu.Lock()

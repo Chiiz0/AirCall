@@ -29,7 +29,8 @@ type EnrollConfig struct {
 	CAKeyPEM               []byte // Enables per-device Android mTLS certificate minting
 	FallbackAndroidCertPEM []byte
 	FallbackAndroidKeyPEM  []byte
-	AndroidBearerToken     string
+	AndroidTokenSecret     string // Signs per-device Android tokens; never returned to clients
+	AndroidMTLSOptional    bool   // Issue a per-device token instead of a client cert (mTLS not enforced on /ws)
 	IOSPrivateKey          ed25519.PrivateKey
 	FallbackIOSJWT         string
 	SMSAESKeyB64           string
@@ -178,6 +179,15 @@ func NewEnrollHandler(cfg EnrollConfig) http.HandlerFunc {
 			return
 		}
 
+		// Each Android gets exactly one credential: a client cert, or a per-device token where mTLS is not enforced.
+		canMintCert := len(cfg.CAPEM) > 0 && len(cfg.CAKeyPEM) > 0
+		useDeviceToken := cfg.AndroidMTLSOptional || (!canMintCert && len(cfg.FallbackAndroidCertPEM) == 0)
+		if role == "android" && useDeviceToken && cfg.AndroidTokenSecret == "" {
+			log.Error("Cannot enroll Android: no CA key for mTLS certificates and no --android-token to sign device tokens")
+			http.Error(w, `{"error":"android_enrollment_unavailable"}`, http.StatusServiceUnavailable)
+			return
+		}
+
 		redeemed, err := cfg.Store.RedeemEnrollmentToken(r.Context(), req.Code, role)
 		if err != nil || !redeemed {
 			recordFailure(clientIP)
@@ -235,10 +245,21 @@ func NewEnrollHandler(cfg EnrollConfig) http.HandlerFunc {
 			return
 		}
 
-		// role == "android": mint a dedicated ECDSA P-256 mTLS client certificate for this Android phone!
-		certPEM := cfg.FallbackAndroidCertPEM
-		keyPEM := cfg.FallbackAndroidKeyPEM
-		if len(cfg.CAPEM) > 0 && len(cfg.CAKeyPEM) > 0 {
+		// role == "android": mint a dedicated ECDSA P-256 mTLS client certificate (or device token) for this phone!
+		var certPEM, keyPEM []byte
+		var deviceToken string
+		if useDeviceToken {
+			minted, mintErr := MintAndroidDeviceToken(cfg.AndroidTokenSecret, devID)
+			if mintErr != nil {
+				log.Error("MintAndroidDeviceToken failed", "err", mintErr)
+				http.Error(w, `{"error":"internal"}`, http.StatusInternalServerError)
+				return
+			}
+			deviceToken = minted
+		} else {
+			certPEM, keyPEM = cfg.FallbackAndroidCertPEM, cfg.FallbackAndroidKeyPEM
+		}
+		if !useDeviceToken && canMintCert {
 			if c, k, mintErr := MintAndroidClientCert(cfg.CAPEM, cfg.CAKeyPEM, devID); mintErr == nil {
 				certPEM = c
 				keyPEM = k
@@ -246,8 +267,12 @@ func NewEnrollHandler(cfg EnrollConfig) http.HandlerFunc {
 				log.Warn("MintAndroidClientCert fallback to static cert", "err", mintErr)
 			}
 		}
-		mintedCertFP, _ := ComputeCertSHA256Hex(certPEM)
-		_ = cfg.Store.RegisterEnrolledDevice(r.Context(), devID, "android", "mtls", mintedCertFP, clientIP)
+		authMode, credentialFP := "device-token", HashTokenSHA256Hex(deviceToken)
+		if !useDeviceToken {
+			authMode = "mtls"
+			credentialFP, _ = ComputeCertSHA256Hex(certPEM)
+		}
+		_ = cfg.Store.RegisterEnrolledDevice(r.Context(), devID, "android", authMode, credentialFP, clientIP)
 		if cfg.OnStateMutated != nil {
 			cfg.OnStateMutated()
 		}
@@ -257,7 +282,7 @@ func NewEnrollHandler(cfg EnrollConfig) http.HandlerFunc {
 			"role":            "android",
 			"device_id":       devID,
 			"ws_url":          wsURL,
-			"bearer_token":    cfg.AndroidBearerToken,
+			"bearer_token":    deviceToken, // Empty under mTLS, which also clears any token stored by an older pairing
 			"ca_pem":          string(cfg.CAPEM),
 			"client_cert_pem": string(certPEM),
 			"client_key_pem":  string(keyPEM),

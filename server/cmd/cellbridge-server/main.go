@@ -459,6 +459,12 @@ func runDevices(args []string) error {
 		if targetDevice == "" {
 			return errors.New("usage: cellbridge-server devices revoke <device_id> [--data-dir ./data]")
 		}
+		sharedPSK := false
+		if devices, listErr := st.ListPairedDevices(ctx); listErr == nil {
+			for _, d := range devices {
+				sharedPSK = sharedPSK || (d.DeviceID == targetDevice && d.AuthMode == "psk")
+			}
+		}
 		ok, err := st.RevokeDevice(ctx, targetDevice)
 		if err != nil {
 			return err
@@ -466,7 +472,11 @@ func runDevices(args []string) error {
 		if !ok {
 			return fmt.Errorf("device %q not found in paired_devices", targetDevice)
 		}
-		fmt.Printf("[+] Revoked device %q (mTLS cert / JWT blacklisted & APNs tokens purged).\n", targetDevice)
+		fmt.Printf("[+] Revoked device %q (credential blacklisted & APNs tokens purged; a running server drops its live session within seconds).\n", targetDevice)
+		if sharedPSK {
+			fmt.Println("[!] This device last connected with a shared token, which it can reuse under another device_id.")
+			fmt.Println("    Rotate the shared token (CELLBRIDGE_ANDROID_TOKEN / CELLBRIDGE_IOS_TOKEN) and re-pair the devices that use it.")
+		}
 		return nil
 
 	case "unrevoke":
@@ -830,10 +840,10 @@ func runServer(args []string) error {
 	tlsKey := fs.String("tls-key", os.Getenv("CELLBRIDGE_TLS_KEY"), "TLS 1.3 server private key PEM path")
 	tlsClientCA := fs.String("tls-client-ca", os.Getenv("CELLBRIDGE_TLS_CLIENT_CA"), "Client CA PEM for Android mTLS")
 	caKeyPath := fs.String("ca-key", os.Getenv("CELLBRIDGE_CA_KEY"), "Optional Root CA private key PEM for per-device Android mTLS enrollment")
-	requireMTLS := fs.Bool("require-android-mtls", envBool("CELLBRIDGE_REQUIRE_ANDROID_MTLS", false), "Require mTLS cert for Android")
+	requireMTLS := fs.Bool("require-android-mtls", envBool("CELLBRIDGE_REQUIRE_ANDROID_MTLS", false), "Require mTLS cert for Android (default: on whenever TLS and a client CA are configured)")
 	insecureWS := fs.Bool("insecure-ws", envBool("CELLBRIDGE_INSECURE_WS", false), "Allow plain WS (only behind WireGuard/Tailscale)")
 
-	androidToken := fs.String("android-token", os.Getenv("CELLBRIDGE_ANDROID_TOKEN"), "Android PSK token (when over WireGuard)")
+	androidToken := fs.String("android-token", os.Getenv("CELLBRIDGE_ANDROID_TOKEN"), "Secret signing per-device Android tokens, also accepted as a shared PSK (only when Android mTLS is not required)")
 	iosPubB64 := fs.String("ios-pubkey-b64", os.Getenv("CELLBRIDGE_IOS_PUBKEY_B64"), "Base64 Ed25519 public key for iOS JWT")
 	iosPrivKeyPath := fs.String("ios-privkey", os.Getenv("CELLBRIDGE_IOS_PRIVKEY_PATH"), "Optional ios-ed25519.key path for minting per-device JWTs on /api/v1/enroll")
 	iosToken := fs.String("ios-token", os.Getenv("CELLBRIDGE_IOS_TOKEN"), "Optional fallback iOS PSK token")
@@ -909,6 +919,14 @@ func runServer(args []string) error {
 	}
 	if *turnSecret == "" {
 		*turnSecret = randomHex(16)
+	}
+
+	mtlsExplicit := strings.TrimSpace(os.Getenv("CELLBRIDGE_REQUIRE_ANDROID_MTLS")) != ""
+	fs.Visit(func(f *flag.Flag) { mtlsExplicit = mtlsExplicit || f.Name == "require-android-mtls" })
+	mtlsAvailable := *tlsCert != "" && *tlsKey != "" && *tlsClientCA != ""
+	androidMTLS := resolveAndroidMTLS(mtlsExplicit, *requireMTLS, mtlsAvailable)
+	if mtlsAvailable && !androidMTLS {
+		log.Warn("Android mTLS is disabled: any phone holding the shared --android-token can connect under any device_id and cannot be revoked individually")
 	}
 
 	st, err := store.Open(*dbPath)
@@ -1062,7 +1080,7 @@ func runServer(args []string) error {
 
 	hub = signaling.NewHub(signaling.HubConfig{
 		Auth: signaling.AuthConfig{
-			RequireAndroidMTLS: *requireMTLS,
+			RequireAndroidMTLS: androidMTLS,
 			AndroidSharedToken: *androidToken,
 			IOSPublicKey:       iosPub,
 			IOSSharedToken:     *iosToken,
@@ -1139,7 +1157,8 @@ func runServer(args []string) error {
 		CAKeyPEM:               caKeyPEMBytes,
 		FallbackAndroidCertPEM: fallbackAndCert,
 		FallbackAndroidKeyPEM:  fallbackAndKey,
-		AndroidBearerToken:     *androidToken,
+		AndroidTokenSecret:     *androidToken,
+		AndroidMTLSOptional:    !androidMTLS,
 		IOSPrivateKey:          iosPriv,
 		FallbackIOSJWT:         fallbackIOSJWT,
 		SMSAESKeyB64:           *smsAESKeyB64,
@@ -1163,7 +1182,7 @@ func runServer(args []string) error {
 		if *tlsCert != "" && *tlsKey != "" {
 			// Always use VerifyClientCertIfGiven on the shared :8443 TLS listener so iOS Ed25519 JWT (/ws?role=ios),
 			// OTA pairing (/api/v1/enroll), and /healthz succeed without a client cert while AuthenticateRequest
-			// strictly enforces --require-android-mtls on /ws?role=android.
+			// strictly enforces Android mTLS (resolveAndroidMTLS) on /ws?role=android.
 			tlsCfg, err := signaling.BuildDynamicServerTLSConfig(*tlsCert, *tlsKey, *tlsClientCA, false)
 			if err != nil {
 				errCh <- err
@@ -1199,6 +1218,15 @@ func runServer(args []string) error {
 		}
 		return err
 	}
+}
+
+// resolveAndroidMTLS decides whether Android must present a client certificate. An explicit operator choice wins;
+// otherwise it is enforced wherever it can work, because a shared token cannot be revoked per device.
+func resolveAndroidMTLS(explicit, requested, available bool) bool {
+	if explicit {
+		return requested
+	}
+	return available
 }
 
 func envOr(key, fallback string) string {

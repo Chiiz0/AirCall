@@ -80,9 +80,11 @@ docker exec cellbridge-server cellbridge-server enroll --data-dir /data --host <
 # 查看当前已配对的全部安卓与 iOS 设备及最近活跃 IP / 时间：
 docker exec cellbridge-server cellbridge-server devices list --data-dir /data
 
-# 立即吊销丢失或淘汰的旧设备（拉黑其 mTLS 证书 / JWT 指纹并清除推送令牌）：
+# 立即吊销丢失或淘汰的旧设备（拉黑其凭证并清除推送令牌；在线设备约 2 秒内被断开，正在进行的通话同时结束）：
 docker exec cellbridge-server cellbridge-server devices revoke <device_id> --data-dir /data
 ```
+
+> **安卓鉴权**：启用 TLS 与客户端 CA 时（默认部署即是），服务端强制安卓端出示配对时签发的 mTLS 证书，不再接受共享令牌。若前置了会终止 TLS 的反向代理，可设置 `CELLBRIDGE_REQUIRE_ANDROID_MTLS=false`，之后配对的手机会改用每台独立、可单独吊销的令牌；但 `CELLBRIDGE_ANDROID_TOKEN` 共享令牌此时仍然有效且无法按设备吊销，泄露后需要更换。
 
 ### 2. 安装安卓端（从 GitHub Releases 下载，零 ADB 配对）
 1. 从 GitHub Releases 下载最新 `CellBridge-Magisk-<version>.zip`，在 Android 13+ Root 手机的 Magisk / KernelSU / APatch 中刷入并重启。

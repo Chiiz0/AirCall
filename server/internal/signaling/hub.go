@@ -29,9 +29,11 @@ const (
 	DefaultAndroidOfflineGrace = 35 * time.Second
 	DefaultMaxCallDuration     = 4 * time.Hour
 	DefaultTurnRefreshInterval = 4 * time.Hour
-	wsWriteWait                = 10 * time.Second
-	wsPongWait                 = 55 * time.Second
-	wsPingPeriod               = 20 * time.Second
+	// DefaultRevocationInterval bounds how long a live session survives `devices revoke`, which runs in another process.
+	DefaultRevocationInterval = 2 * time.Second
+	wsWriteWait               = 10 * time.Second
+	wsPongWait                = 55 * time.Second
+	wsPingPeriod              = 20 * time.Second
 )
 
 // HubConfig configures the signaling coordinator, dependencies, and timeouts.
@@ -47,6 +49,7 @@ type HubConfig struct {
 	AndroidOfflineGrace time.Duration
 	MaxCallDuration     time.Duration
 	TurnRefreshInterval time.Duration
+	RevocationInterval  time.Duration
 	Logger              *slog.Logger
 }
 
@@ -66,6 +69,8 @@ type activeCall struct {
 	parkingCancel     context.CancelFunc
 	maxDurationCancel context.CancelFunc
 	deliveredCancelTo map[string]bool
+	androidDeviceID   string // Local Android carrying the cellular leg (empty until known)
+	iosDeviceID       string // Local iPhone that answered or dialed (empty while ringing)
 	remoteAndroidLeg  bool
 	remoteIOSLeg      bool
 }
@@ -102,6 +107,7 @@ type peerConn struct {
 	role            bridgev1.DeviceRole
 	deviceID        string
 	verifiedSubject string
+	credentialFP    string
 	formatAtom      atomic.Int32
 	ws              *websocket.Conn
 	sendCh          chan []byte
@@ -174,6 +180,9 @@ func NewHub(cfg HubConfig) *Hub {
 	if cfg.TurnRefreshInterval <= 0 {
 		cfg.TurnRefreshInterval = DefaultTurnRefreshInterval
 	}
+	if cfg.RevocationInterval <= 0 {
+		cfg.RevocationInterval = DefaultRevocationInterval
+	}
 	log := cfg.Logger
 	if log == nil {
 		log = slog.Default()
@@ -207,6 +216,7 @@ func NewHub(cfg HubConfig) *Hub {
 		}
 		h.attachSpamIntelTelemetry(context.Background(), h.shieldPolicy)
 		go h.runPeriodicShieldFeedRefresh(turnCtx)
+		go h.runRevocationWatch(turnCtx)
 	}
 	if cfg.TURN != nil {
 		go h.runPeriodicTurnRefresh(turnCtx)
@@ -352,33 +362,6 @@ func (h *Hub) HandleLegState(callID string, leg media.Leg, state webrtc.PeerConn
 	})
 }
 
-// EvictDevice forcibly disconnects all live WebSocket sessions matching deviceID (used upon device revocation).
-func (h *Hub) EvictDevice(deviceID string) int {
-	target := strings.TrimSpace(deviceID)
-	if target == "" {
-		return 0
-	}
-	var toClose []*peerConn
-	h.mu.Lock()
-	for id, p := range h.androidPeers {
-		if strings.EqualFold(p.deviceID, target) || strings.EqualFold(p.verifiedSubject, target) {
-			toClose = append(toClose, p)
-			delete(h.androidPeers, id)
-		}
-	}
-	for id, p := range h.iosPeers {
-		if strings.EqualFold(p.deviceID, target) || strings.EqualFold(p.verifiedSubject, target) {
-			toClose = append(toClose, p)
-			delete(h.iosPeers, id)
-		}
-	}
-	h.mu.Unlock()
-	for _, p := range toClose {
-		p.close()
-	}
-	return len(toClose)
-}
-
 func (h *Hub) runPeriodicTurnRefresh(ctx context.Context) {
 	ticker := time.NewTicker(h.cfg.TurnRefreshInterval)
 	defer ticker.Stop()
@@ -437,9 +420,16 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		remoteIP = hostOnly
 	}
 	if h.cfg.Store != nil {
-		if revoked, revErr := h.cfg.Store.IsDeviceOrCredentialRevoked(
+		revoked, revErr := h.cfg.Store.IsDeviceOrCredentialRevoked(
 			r.Context(), authPeer.DeviceID, authPeer.VerifiedSubject, authPeer.CredentialFP,
-		); revErr == nil && revoked {
+		)
+		if revErr != nil {
+			// Fail closed: clients retry with backoff, whereas admitting a revoked device cannot be undone.
+			h.log.Error("Revocation check failed; rejecting connection", "device_id", authPeer.DeviceID, "err", revErr)
+			http.Error(w, "revocation check unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if revoked {
 			h.log.Warn("Rejected revoked device or credential",
 				"device_id", authPeer.DeviceID, "subject", authPeer.VerifiedSubject, "remote", remoteIP)
 			http.Error(w, "forbidden: device or credential has been revoked", http.StatusForbidden)
@@ -468,6 +458,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		role:            authPeer.Role,
 		deviceID:        authPeer.DeviceID,
 		verifiedSubject: authPeer.VerifiedSubject,
+		credentialFP:    authPeer.CredentialFP,
 		ws:              ws,
 		sendCh:          make(chan []byte, 256),
 		closedCh:        make(chan struct{}),
@@ -1595,6 +1586,9 @@ func (h *Hub) handleCallInboundRinging(ctx context.Context, androidPeer *peerCon
 		startedAtMs:   nowMs,
 		parkingCancel: parkCancel,
 	}
+	if androidPeer != nil {
+		call.androidDeviceID = androidPeer.deviceID
+	}
 
 	h.mu.Lock()
 	if prev, exists := h.calls[msg.CallId]; exists {
@@ -1791,6 +1785,9 @@ func (h *Hub) handleCallAnswer(ctx context.Context, iosPeer *peerConn, msg *brid
 		}
 		c.state = bridgev1.CallState_CALL_STATE_ACTIVE
 		c.answeredAtMs = time.Now().UnixMilli()
+		if iosPeer != nil && c.iosDeviceID == "" {
+			c.iosDeviceID = iosPeer.deviceID
+		}
 		remoteAndroidLeg = c.remoteAndroidLeg
 		h.startMaxCallDurationLocked(c)
 		pendingIOSOffer = c.iosSDPOffer
@@ -2038,6 +2035,9 @@ func (h *Hub) handleCallDial(ctx context.Context, iosPeer *peerConn, msg *bridge
 		parkingCancel:    dialCancel,
 		remoteAndroidLeg: !hasLocalAndroid,
 	}
+	if iosPeer != nil {
+		call.iosDeviceID = iosPeer.deviceID
+	}
 	if prev, exists := h.calls[msg.CallId]; exists {
 		prev.cancelTimersLocked()
 	}
@@ -2228,6 +2228,9 @@ func (h *Hub) handleCallStateChanged(ctx context.Context, sender *peerConn, msg 
 	c, ok := h.calls[msg.CallId]
 	if ok {
 		c.state = msg.State
+		if sender.role == bridgev1.DeviceRole_DEVICE_ROLE_ANDROID && c.androidDeviceID == "" {
+			c.androidDeviceID = sender.deviceID
+		}
 		if msg.SimLabel != "" {
 			c.simLabel = msg.SimLabel
 			c.slotIndex = msg.SlotIndex

@@ -967,12 +967,36 @@ func (s *Store) RevokeDevice(ctx context.Context, deviceID string) (bool, error)
 	}
 	affected, _ := res.RowsAffected()
 	if credFP != "" {
-		_, _ = s.db.ExecContext(ctx, `
+		if _, err := s.db.ExecContext(ctx, `
 INSERT OR REPLACE INTO revoked_credentials (credential_fp, device_id, revoked_at_ms)
-VALUES (?, ?, ?)`, credFP, deviceID, now)
+VALUES (?, ?, ?)`, credFP, deviceID, now); err != nil {
+			return false, fmt.Errorf("blacklist credential: %w", err)
+		}
 	}
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM push_registrations WHERE device_id = ?`, deviceID)
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM push_registrations WHERE device_id = ?`, deviceID); err != nil {
+		return false, fmt.Errorf("clear push tokens: %w", err)
+	}
 	return affected > 0, nil
+}
+
+// RevocationCounts returns how many credentials and devices are currently revoked, so a running server can
+// cheaply notice revocations written by the separate `devices revoke` process.
+func (s *Store) RevocationCounts(ctx context.Context) (credentials, devices int, err error) {
+	err = s.db.QueryRowContext(ctx, `
+SELECT (SELECT COUNT(*) FROM revoked_credentials),
+       (SELECT COUNT(*) FROM paired_devices WHERE revoked = 1)`).Scan(&credentials, &devices)
+	return credentials, devices, err
+}
+
+const deleteRevokedPushRegistrations = `
+DELETE FROM push_registrations WHERE device_id IN (SELECT device_id FROM paired_devices WHERE revoked = 1)`
+
+// PurgeRevokedPushRegistrations removes push tokens a revoked device re-registered before its session was closed.
+func (s *Store) PurgeRevokedPushRegistrations(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.ExecContext(ctx, deleteRevokedPushRegistrations)
+	return err
 }
 
 // UnrevokeDevice restores access for a previously revoked device_id and its latest credential_fp.
@@ -1552,6 +1576,9 @@ ON CONFLICT(device_id) DO UPDATE SET
 	updated_at_ms = MAX(push_registrations.updated_at_ms, excluded.updated_at_ms)`,
 			reg.DeviceID, reg.VoIPPushToken, reg.AlertPushToken, reg.BundleID, reg.CallUIMode, sb, reg.UpdatedAtMs)
 	}
+
+	// The peer may still hold push tokens of a device revoked on this node (or vice versa); never resurrect them.
+	_, _ = tx.ExecContext(ctx, deleteRevokedPushRegistrations)
 
 	for _, m := range snap.RecentSMS {
 		if m.MsgID == "" {
