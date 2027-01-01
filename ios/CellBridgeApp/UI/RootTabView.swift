@@ -31,17 +31,11 @@ public struct RootTabView: View {
                     .badge(state.unreadInterceptCount)
                     .tag(BridgeTab.shield)
 
-                OnePlusMonitorView(state: state)
-                    .tabItem {
-                        Label("网关监控", systemImage: "antenna.radiowaves.left.and.right")
-                    }
-                    .tag(BridgeTab.monitor)
-
                 GatewaySettingsView(state: state)
                     .tabItem {
-                        Label("网关配置", systemImage: "gearshape.fill")
+                        Label("网关", systemImage: "antenna.radiowaves.left.and.right")
                     }
-                    .tag(BridgeTab.settings)
+                    .tag(BridgeTab.gateway)
             }
 
             if let call = state.activeCall, !isCallMinimized {

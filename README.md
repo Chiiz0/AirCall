@@ -74,7 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/your-org/CellBridge/main/server/dep
 
 随时为新手机生成新的临时配对码，或审计 / 吊销已绑定的手机设备（无需重置其他手机的证书）：
 ```bash
-# 生成 30 分钟一次性配对码（终端原生直接渲染 UTF-8 二维码，iPhone 打开设置页扫码即绑）：
+# 生成 30 分钟一次性配对码（终端原生直接渲染 UTF-8 二维码，iPhone 打开「网关」页扫码配对）：
 docker exec cellbridge-server cellbridge-server enroll --data-dir /data --host <你的服务器公网IP>
 
 # 查看当前已配对的全部安卓与 iOS 设备及最近活跃 IP / 时间：
@@ -91,8 +91,24 @@ docker exec cellbridge-server cellbridge-server devices revoke <device_id> --dat
 2. 打开桌面上的 **CellBridge** 应用，在顶部 **Quick Pair with Self-Hosted Server** 填入服务器地址与 `CB-XXXX-XXXX-XXXX-XXXX` 配对码，点击一键配对即可自动签发独立 mTLS 证书并上线。
 
 ### 3. 安装 iPhone 端（App Store 标准客户端）
-1. 在 iPhone (`iOS 17.4+`) 安装 **CellBridge**，打开「设置」页填入服务器地址与 `CB-XXXX-XXXX-XXXX-XXXX` 配对码（或直接点击服务端日志输出的 `cellbridge://enroll?...` 链接）。
+1. 在 iPhone (`iOS 17.4+`) 安装 **CellBridge**，从「网关」进入「输入配对码或从剪贴板导入」，填入服务器地址与 `CB-XXXX-XXXX-XXXX-XXXX` 配对码（或直接点击服务端日志输出的 `cellbridge://enroll?...` 链接）。
 2. 客户端自动验证 Root CA SHA-256 指纹并写入 App Group Keychain（含自建 CA 锚定、Ed25519 JWT 与端到端 `AES-256-GCM` 推送解密密钥），即刻接管双卡来电与验证码通知。
+
+### 网关状态和节点选择
+
+iPhone 底部的「网关」同时显示设备在线状态、电量、温度、中继延迟和各张 SIM 卡的信号。点设备卡片查看电池保护和网络恢复。点「通话音频」查看路由、采样率或运行自检。右上角刷新按钮请求安卓重新上报状态。
+
+在「网关 → 中继节点 → 连接方式」选择连接策略。通话期间无法切换。
+
+| 选择 | 冷启动和断线重连 |
+| --- | --- |
+| 自动优选（默认） | 配置两个不同的节点时测速选路。通话中优先重试持有当前媒体会话的节点。 |
+| 固定主节点 | 只连接主节点，跳过测速、后台复测和自动切换。 |
+| 固定备用节点 | 只连接备用节点。若移除备用地址或将其改为与主节点相同，保存时改为固定主节点。 |
+
+在「管理 → 节点地址与证书密钥」设置主、备用地址。固定选择会保留到下次启动。若所选节点不可达，可离线手动切换或恢复自动优选。页面中的中继延迟来自当前连接的心跳，与跨节点测速分开。
+
+呼出路由、真机验证和断音排查见 [通话音频说明](OUTBOUND_AUDIO.md)。
 
 ---
 

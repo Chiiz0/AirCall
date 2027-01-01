@@ -7,14 +7,13 @@ private struct GatewayNodePicker: View {
     let hasSecondary: Bool
 
     var body: some View {
-        Picker("连接方式", selection: Binding(
-            get: { selection.available(hasSecondary: hasSecondary) },
-            set: { selection = $0 }
-        )) {
+        Picker("连接方式", selection: $selection) {
             Text("自动优选").tag(SharedKeychain.NodeSelection.automatic)
             Text("固定主节点").tag(SharedKeychain.NodeSelection.primary)
             if hasSecondary {
                 Text("固定备用节点").tag(SharedKeychain.NodeSelection.secondary)
+            } else if selection == .secondary {
+                Text("备用节点不可用").tag(SharedKeychain.NodeSelection.secondary).disabled(true)
             }
         }
     }
@@ -51,172 +50,87 @@ public struct GatewaySettingsView: View {
         return hasCustomHost && !signedJWT.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var pinnedCACount: Int {
-        SharedKeychain.parsePEMCertificates(rootCAPEM).count
-    }
-
-    private var activeHeadline: String {
-        if state.isDemoMode { return "离线演示模式" }
-        if state.serverConnected {
-            if state.activeServerNodeLabel.hasPrefix("国际节点") { return "已连接 · 国际节点" }
-            if state.activeServerNodeLabel.hasPrefix("国内节点") { return "已连接 · 国内节点" }
-            return "已连接网关"
-        }
-        return isPaired ? "正在重连服务器…" : "尚未配对网关"
-    }
-
-    private var activeHostSubtitle: String {
-        if state.isDemoMode { return "本地模拟双卡与验证码体验" }
-        if !state.activeServerNodeLabel.isEmpty {
-            return state.activeServerNodeLabel
-        }
-        if isPaired {
-            return SharedKeychain.compactHostPort(nodeSelection == .secondary ? secondaryWSSURL : wssURL)
-        }
-        return "扫码或输入配对码即可接入自建中继"
-    }
-
-    private var statusDotColor: Color {
-        if state.isDemoMode { return .purple }
-        if state.serverConnected { return .green }
-        return isPaired ? .orange : .secondary
-    }
+    private var hasGateway: Bool { isPaired || state.isDemoMode }
 
     public var body: some View {
         NavigationStack {
             List {
-                // 1. Live Status & Smart Dual-Node Routing Hero Card
-                Section {
-                    connectionOverviewCard
-
-                    if isPaired && !state.isDemoMode {
-                        GatewayNodePicker(
-                            selection: Binding(get: { nodeSelection }, set: selectNode),
-                            hasSecondary: configuredEndpoints.count == 2
-                        )
-                        .disabled(isInCall)
-
-                        ForEach(displayedNodes) { item in
-                            nodeLatencyRow(item)
+                if hasGateway {
+                    GatewayStatusView(state: state)
+                    if !state.latestAlerts.isEmpty {
+                        alertSection
+                    }
+                    if !state.isDemoMode {
+                        nodeSection
+                    }
+                } else {
+                    Section {
+                        HStack(spacing: 12) {
+                            Image(systemName: "antenna.radiowaves.left.and.right")
+                                .font(.title2.weight(.medium)).foregroundStyle(.white)
+                                .frame(width: 44, height: 44)
+                                .background(.blue.gradient, in: RoundedRectangle(cornerRadius: 13))
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("连接安卓网关").font(.headline)
+                                Text("配对后可查看双卡信号、电量和通话状态。")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
                         }
+                        .padding(.vertical, 6)
+                        pairingActions
+                    }
+                }
 
-                        if nodeSelection == .automatic {
-                            Button {
-                                DialerFeedbackEngine.shared.playSelectionTick()
-                                Task { await refreshNodeProbe(reconnectIfFaster: true) }
+                Section {
+                    if hasGateway {
+                        NavigationLink {
+                            GatewayAudioSettings(state: state)
+                        } label: {
+                            LabeledContent {
+                                Text(audioSummary).font(.subheadline)
                             } label: {
-                                HStack(spacing: 8) {
-                                    if isProbingNodes {
-                                        ProgressView()
-                                            .controlSize(.small)
-                                    } else {
-                                        Image(systemName: "bolt.horizontal.circle.fill")
-                                            .foregroundStyle(.blue)
-                                    }
-                                    Text(isProbingNodes ? "正在检测节点延迟…" : "重新测速并优选节点")
-                                        .font(.subheadline.weight(.medium))
-                                }
+                                Label("通话音频", systemImage: "waveform")
                             }
-                            .disabled(isProbingNodes || isInCall)
                         }
                     }
-                } header: {
-                    Text("当前连接与节点")
-                } footer: {
-                    if isPaired && !state.isDemoMode {
-                        if isInCall {
-                            Text("通话结束后可切换节点。")
-                        } else if nodeSelection != .automatic {
-                            Text("启动和重连时只连接所选节点，跳过测速。节点不可用时，请手动切换。")
-                        } else if configuredEndpoints.count == 2 {
-                            Text("自动测速并选择可用节点。固定节点后，启动和重连时将跳过测速。")
-                        } else {
-                            Text("可在「节点地址与证书密钥」中添加备用节点。")
-                        }
-                    }
-                }
-
-                // 2. Clean 2-Action Pairing Section
-                Section("快速配对") {
-                    Button {
-                        DialerFeedbackEngine.shared.playSelectionTick()
-                        showQRScanner = true
+                    Picker(selection: $selectedMode) {
+                        Text("自动").tag(CallUIModePreference.auto)
+                        Text("CallKit").tag(CallUIModePreference.callKit)
+                        Text("LiveCommunicationKit").tag(CallUIModePreference.liveCommunicationKit)
                     } label: {
-                        Label {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("扫码一键配对")
-                                    .foregroundStyle(.primary)
-                                Text("扫描服务端终端或面板二维码，自动同步双节点与证书")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        } icon: {
-                            Image(systemName: "qrcode.viewfinder")
-                                .font(.title3)
-                                .foregroundStyle(.blue)
-                        }
+                        Label("来电界面", systemImage: "phone.fill")
                     }
-
-                    Button {
-                        DialerFeedbackEngine.shared.playSelectionTick()
-                        showPairingSheet = true
-                    } label: {
-                        Label {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("配对码或剪贴板导入")
-                                    .foregroundStyle(.primary)
-                                Text("输入一次性配对码 CB-XXXX 或粘贴配对链接")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        } icon: {
-                            Image(systemName: "key.horizontal.fill")
-                                .font(.subheadline)
-                                .foregroundStyle(.blue)
-                        }
-                    }
-                }
-                .disabled(isInCall)
-
-                // 3. Call Interface Preference (Instant Apply)
-                Section {
-                    Picker("系统来电界面", selection: $selectedMode) {
-                        ForEach(CallUIModePreference.allCases, id: \.self) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
+                    .disabled(isInCall)
                     .onChange(of: selectedMode) { _, newMode in
+                        guard !isInCall, SharedKeychain.callUIModeRaw != newMode.rawValue else { return }
                         DialerFeedbackEngine.shared.playSelectionTick()
                         SharedKeychain.callUIModeRaw = newMode.rawValue
                         state.callUIManager.updateModePreference(newMode)
                     }
                 } header: {
-                    Text("通话偏好")
+                    Text("通话")
                 } footer: {
-                    Text("当前生效引擎：\(state.callUIManager.activeBackendName)。国行 iPhone 在 iOS 17.4+ 下自动适配灵动岛与系统级横幅接听。")
+                    if selectedMode == .auto {
+                        Text("当前使用 \(state.callUIManager.activeBackendName)")
+                    }
                 }
 
-                // 4. Advanced Sub-page & Reset
-                Section("高级与数据") {
+                Section("管理") {
                     NavigationLink {
-                        AdvancedGatewaySettingsView(
-                            state: state,
-                            onSaved: { msg in
-                                syncLocalFieldsFromKeychain()
-                                bannerMessage = msg
-                                Task { await refreshNodeProbe(reconnectIfFaster: false) }
-                            }
-                        )
+                        AdvancedGatewaySettingsView(state: state) { msg in
+                            syncLocalFieldsFromKeychain()
+                            bannerMessage = msg
+                        }
                     } label: {
-                        HStack {
-                            Label("节点地址与证书密钥", systemImage: "server.rack")
-                            Spacer()
-                            Text(advancedTrailingSummary)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
+                        Label("节点地址与证书密钥", systemImage: "server.rack")
+                    }
+                    if hasGateway {
+                        DisclosureGroup {
+                            pairingActions
+                        } label: {
+                            Label("配对其他网关", systemImage: "qrcode.viewfinder")
                         }
                     }
-
                     if isPaired || !state.allMessages.isEmpty || !state.recentCalls.isEmpty {
                         Button(role: .destructive) {
                             confirmClearData = true
@@ -228,17 +142,39 @@ public struct GatewaySettingsView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("网关配置")
+            .navigationTitle("网关")
+            .toolbar {
+                if hasGateway && !state.isDemoMode {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            DialerFeedbackEngine.shared.playSelectionTick()
+                            if state.canControlGateway {
+                                state.triggerRemoteCommand(.forceSyncStatus)
+                            } else {
+                                state.wsClient.ensureConnectedNow()
+                                bannerMessage = state.serverConnected ? "安卓网关离线" : "正在连接中继…"
+                            }
+                        } label: {
+                            if state.gatewayCommandPending {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                        }
+                        .disabled(state.gatewayCommandPending)
+                        .accessibilityLabel("刷新网关状态")
+                    }
+                }
+            }
+            .onChange(of: state.gatewayCommandMessage) { _, message in
+                if let message, state.lastGatewayCommand == .forceSyncStatus { bannerMessage = message }
+            }
             .onAppear {
                 syncLocalFieldsFromKeychain()
-                if nodeSelection == .automatic && nodeReports.isEmpty {
-                    Task { await refreshNodeProbe(reconnectIfFaster: false) }
-                }
             }
             .onChange(of: state.pairingBannerMessage) { _, msg in
                 guard msg != nil else { return }
                 syncLocalFieldsFromKeychain()
-                Task { await refreshNodeProbe(reconnectIfFaster: false) }
             }
             .sheet(isPresented: $showQRScanner) {
                 PairingQRScannerSheet { scannedCode in
@@ -255,7 +191,6 @@ public struct GatewaySettingsView: View {
                 ManualPairingSheet(state: state) { successMsg in
                     syncLocalFieldsFromKeychain()
                     bannerMessage = successMsg
-                    Task { await refreshNodeProbe(reconnectIfFaster: false) }
                 }
                 .presentationDetents([.medium, .large])
             }
@@ -291,70 +226,110 @@ public struct GatewaySettingsView: View {
 
     // MARK: - Subviews
 
-    private var connectionOverviewCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 10) {
-                Circle()
-                    .fill(statusDotColor)
-                    .frame(width: 10, height: 10)
-                    .shadow(color: statusDotColor.opacity(0.45), radius: 4)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(activeHeadline)
-                        .font(.headline)
-                    Text(activeHostSubtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 6)
-
-                if let rtt = state.signalingRttMs, state.serverConnected {
-                    Text("\(rtt) ms")
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background((rtt < 120 ? Color.green : Color.orange).opacity(0.15), in: Capsule())
-                        .foregroundStyle(rtt < 120 ? .green : .orange)
-                }
-            }
-
-            if isPaired || state.isDemoMode {
-                HStack(spacing: 8) {
-                    statusChip(
-                        icon: "antenna.radiowaves.left.and.right",
-                        text: state.androidOnline ? "\(state.gatewayModel) 在线" : "安卓网关离线",
-                        tint: state.androidOnline ? .green : .secondary
-                    )
-                    statusChip(
-                        icon: "lock.shield.fill",
-                        text: "端到端加密",
-                        tint: .blue
-                    )
-                    statusChip(
-                        icon: pinnedCACount > 0 ? "checkmark.seal.fill" : "globe",
-                        text: pinnedCACount > 0 ? "自建 CA" : "公网证书",
-                        tint: .secondary
-                    )
-                }
-            }
+    private var audioSummary: String {
+        guard let audio = state.audioTelemetry else { return "待上报" }
+        switch audio.active_strategy {
+        case "MODE_CALL_REDIRECT": return "通话重定向"
+        case "TYPE_TELEPHONY": return "蜂窝直连"
+        case "INCALL_REDIRECT_COMPAT": return "兼容模式"
+        case "AUTO": return "自动"
+        default: return audio.active_strategy ?? "—"
         }
-        .padding(.vertical, 4)
     }
 
-    private func statusChip(icon: String, text: String, tint: Color) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon)
-                .font(.system(size: 10, weight: .semibold))
-            Text(text)
-                .font(.system(size: 11, weight: .medium))
-                .lineLimit(1)
+    private var nodeSection: some View {
+        Section {
+            GatewayNodePicker(selection: $nodeSelection, hasSecondary: configuredEndpoints.count == 2)
+                .disabled(isInCall)
+                .onChange(of: nodeSelection) {
+                    guard nodeSelection != SharedKeychain.nodeSelection else { return }
+                    DialerFeedbackEngine.shared.playSelectionTick()
+                    currentProbe = nil
+                    nodeReports = []
+                    state.setNodeSelection(nodeSelection)
+                    nodeSelection = SharedKeychain.nodeSelection
+                }
+            DisclosureGroup {
+                ForEach(displayedNodes) { item in
+                    nodeLatencyRow(item)
+                }
+                if nodeSelection == .automatic {
+                    Button {
+                        DialerFeedbackEngine.shared.playSelectionTick()
+                        Task { await refreshNodeProbe() }
+                    } label: {
+                        Label(isProbingNodes ? "正在测速…" : "测速并优选节点", systemImage: "speedometer")
+                    }
+                    .disabled(isProbingNodes || isInCall)
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: state.serverConnected ? "checkmark.circle.fill" : "arrow.triangle.2.circlepath")
+                        .foregroundStyle(state.serverConnected ? Color.green : .orange)
+                    Text(currentHost)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("中继节点")
+        } footer: {
+            if isInCall {
+                Text("通话结束后可切换节点。")
+            } else if nodeSelection != .automatic {
+                Text("只连接所选节点，启动和重连时跳过测速。")
+            } else if configuredEndpoints.count < 2 {
+                Text("可在「节点地址与证书密钥」中添加备用节点。")
+            }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(tint.opacity(0.11), in: Capsule())
-        .foregroundStyle(tint)
+    }
+
+    private var currentHost: String {
+        let preferred = nodeSelection == .secondary ? secondaryWSSURL : wssURL
+        let current = state.activeServerNodeLabel.isEmpty ? SharedKeychain.compactHostPort(preferred) : state.activeServerNodeLabel
+        return state.serverConnected ? current : "正在连接 · \(current)"
+    }
+
+    @ViewBuilder private var pairingActions: some View {
+        Button {
+            DialerFeedbackEngine.shared.playSelectionTick()
+            showQRScanner = true
+        } label: {
+            Label("扫码配对", systemImage: "qrcode.viewfinder")
+        }
+        .disabled(isInCall)
+        Button {
+            DialerFeedbackEngine.shared.playSelectionTick()
+            showPairingSheet = true
+        } label: {
+            Label("输入配对码或从剪贴板导入", systemImage: "key.horizontal.fill")
+        }
+        .disabled(isInCall)
+    }
+
+    private var alertSection: some View {
+        Section {
+            NavigationLink {
+                List(state.latestAlerts) { alert in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(alert.title ?? "系统通知").font(.headline)
+                        if let body = alert.body { Text(body).font(.subheadline).foregroundStyle(.secondary) }
+                    }
+                }
+                .navigationTitle("网关告警")
+                .navigationBarTitleDisplayMode(.inline)
+            } label: {
+                Label {
+                    Text(state.latestAlerts.first?.title ?? "网关告警").lineLimit(2)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+                Spacer()
+                Text("\(state.latestAlerts.count)").foregroundStyle(.secondary)
+            }
+        }
     }
 
     private var displayedNodes: [SharedKeychain.HealthNodeProbeReport] {
@@ -384,7 +359,9 @@ public struct GatewaySettingsView: View {
             let pinned = nodeSelection == .primary ? wssURL : secondaryWSSURL
             return SharedKeychain.compactHostPort(pinned).caseInsensitiveCompare(hostPort) == .orderedSame
         }
-        if state.activeServerNodeLabel.localizedCaseInsensitiveContains(hostPort) {
+        if state.activeServerNodeLabel.caseInsensitiveCompare(hostPort) == .orderedSame ||
+            state.activeServerNodeLabel.localizedCaseInsensitiveContains("· \(hostPort) (") ||
+            state.activeServerNodeLabel.lowercased().hasPrefix(hostPort.lowercased() + " (") {
             return true
         }
         let bestHost = SharedKeychain.compactHostPort(SharedKeychain.lastBestWSSEndpoint)
@@ -463,29 +440,12 @@ public struct GatewaySettingsView: View {
         .padding(.vertical, 2)
     }
 
-    private var advancedTrailingSummary: String {
-        let count = max(1, configuredEndpoints.count)
-        let nodeText = count >= 2 ? "双节点" : "单节点"
-        if state.isDemoMode { return "演示中" }
-        return pinnedCACount > 0 ? "\(nodeText) · 自建 CA" : "\(nodeText) · 公网 TLS"
-    }
-
-    private func selectNode(_ selection: SharedKeychain.NodeSelection) {
-        guard !isInCall, selection != nodeSelection else { return }
-        DialerFeedbackEngine.shared.playSelectionTick()
-        state.setNodeSelection(selection)
-        syncLocalFieldsFromKeychain()
-        if nodeSelection == .automatic {
-            Task { await refreshNodeProbe(reconnectIfFaster: false) }
-        }
-    }
-
     private var canProbeNodes: Bool {
         isPaired && !state.isDemoMode && !isInCall &&
             nodeSelection == .automatic && SharedKeychain.nodeSelection == .automatic
     }
 
-    private func refreshNodeProbe(reconnectIfFaster: Bool) async {
+    private func refreshNodeProbe() async {
         guard canProbeNodes, !isProbingNodes else { return }
         let probe = UUID()
         currentProbe = probe
@@ -500,17 +460,15 @@ public struct GatewaySettingsView: View {
         guard canProbeNodes else { return }
         nodeReports = reports
 
-        if reconnectIfFaster {
-            if let fastest = reports.first(where: { $0.reachable && $0.rttMs != nil }) {
-                if !state.serverConnected || !isActiveHost(fastest.hostPort) {
-                    state.wsClient.reconnectWithUpdatedCredentials()
-                    bannerMessage = "\(fastest.regionTitle) 延迟最低，正在重新连接…"
-                } else {
-                    bannerMessage = "当前已处于最优节点 \(fastest.regionTitle) (\(fastest.rttMs ?? 0) ms)"
-                }
-            } else if let firstErr = reports.first?.errorMessage {
-                bannerMessage = "测速未连通：\(firstErr)"
+        if let fastest = reports.first(where: { $0.reachable && $0.rttMs != nil }) {
+            if !state.serverConnected || !isActiveHost(fastest.hostPort) {
+                state.wsClient.reconnectWithUpdatedCredentials()
+                bannerMessage = "\(fastest.regionTitle) 延迟最低，正在重新连接…"
+            } else {
+                bannerMessage = "正在使用延迟最低的节点 · \(fastest.rttMs ?? 0) ms"
             }
+        } else if let firstErr = reports.first?.errorMessage {
+            bannerMessage = "测速未连通：\(firstErr)"
         }
     }
 
@@ -667,9 +625,7 @@ private struct AdvancedGatewaySettingsView: View {
     @State private var showRawSecrets: Bool = false
     @State private var localStatus: String?
 
-    private var pinnedCACount: Int {
-        SharedKeychain.parsePEMCertificates(rootCAPEM).count
-    }
+    private var pinnedCACount: Int { SharedKeychain.parsePEMCertificates(rootCAPEM).count }
 
     private var caShortFP: String? {
         SharedKeychain.rootCAFingerprintShort(rootCAPEM)
@@ -830,6 +786,7 @@ private struct AdvancedGatewaySettingsView: View {
                         set: { state.setDemoPreviewMode($0) }
                     )
                 )
+                .disabled(isInCall)
             }
 
             if let localStatus {

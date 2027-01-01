@@ -6,8 +6,7 @@ public enum BridgeTab: Hashable, Sendable {
     case dialer
     case sms
     case shield
-    case monitor
-    case settings
+    case gateway
 }
 
 public struct SMSThreadSummary: Identifiable, Hashable, Sendable {
@@ -36,11 +35,16 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     public var battery: BatteryTelemetryWire?
     public var audioTelemetry: AudioEngineTelemetryWire?
     public var gatewayModel: String = "Android 网关"
-    public var gatewayOS: String = "Android 13+"
+    public var gatewayOS: String = "—"
     public var gatewayUptimeSec: Int64 = 0
     public var basebandHealCount: Int32 = 0
     public var rtcConnectionState: String = "idle"
     public var lastDiagnosticSummary: String = ""
+    public private(set) var lastGatewayCommand: DeviceCommandTypeWire?
+    private var pendingGatewayCommand: DeviceCommandWire?
+    public private(set) var gatewayCommandMessage: String?
+    public var gatewayCommandPending: Bool { pendingGatewayCommand != nil }
+    public var canControlGateway: Bool { serverConnected && androidOnline && !isDemoMode }
     public var pairingBannerMessage: String?
     public var isDemoMode: Bool = false
     public var latestAlerts: [SystemAlertWire] = []
@@ -156,6 +160,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
         ws.onConnectionStateChanged = { [weak self] connected in
             Task { @MainActor in
+                guard self?.isDemoMode != true else { return }
                 self?.serverConnected = connected
                 if !connected {
                     self?.signalingRttMs = nil
@@ -541,16 +546,14 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         isDemoMode = enabled
         if !enabled {
             serverConnected = false
-            androidOnline = false
-            sims = []
-            battery = nil
-            audioTelemetry = nil
+            clearGatewayStatus()
             reloadMessagesFromSQLite()
             reloadCallsFromSQLite()
-            wsClient.ensureConnectedNow()
+            wsClient.start()
             return
         }
 
+        clearGatewayStatus()
         wsClient.stop()
         let demoSnapJSON = """
         {
@@ -695,21 +698,33 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         )
     }
 
-    public func resetAllCredentialsAndLocalHistory() {
-        isDemoMode = false
-        wsClient.stop()
-        SharedKeychain.clearAllCredentials()
-        LocalBridgeStore.shared.clearAllLocalData()
+    private func clearGatewayStatus() {
+        androidOnline = false
+        gatewayModel = "Android 网关"
+        gatewayOS = "—"
+        gatewayUptimeSec = 0
+        basebandHealCount = 0
+        pendingGatewayCommand = nil
+        lastGatewayCommand = nil
+        gatewayCommandMessage = nil
+        lastDiagnosticSummary = ""
+        signalingRttMs = nil
+        activeServerNodeLabel = ""
         sims = []
         battery = nil
         audioTelemetry = nil
         latestAlerts = []
+    }
+
+    public func resetAllCredentialsAndLocalHistory() {
+        isDemoMode = false
+        clearGatewayStatus()
+        wsClient.stop()
+        SharedKeychain.clearAllCredentials()
+        LocalBridgeStore.shared.clearAllLocalData()
         callShieldPolicy = .defaultPolicy()
         unreadInterceptCount = 0
         serverConnected = false
-        androidOnline = false
-        signalingRttMs = nil
-        activeServerNodeLabel = ""
         reloadMessagesFromSQLite()
         reloadCallsFromSQLite()
         pairingBannerMessage = "已清除本机全部网关凭据、短信缓存与通话记录"
@@ -796,9 +811,22 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     }
 
     public func triggerRemoteCommand(_ type: DeviceCommandTypeWire, boolArg: Bool? = nil, strArg: String? = nil) {
+        guard canControlGateway, !gatewayCommandPending else { return }
+        if type != .forceSyncStatus && type != .setChargeLimit && callUIManager.hasActiveCall { return }
+        let command = DeviceCommandWire(command_type: type, bool_arg: boolArg, str_arg: strArg)
+        pendingGatewayCommand = command
+        lastGatewayCommand = type
+        gatewayCommandMessage = nil
         var env = BridgeEnvelope(type: "device.command")
-        env.device_command = DeviceCommandWire(command_type: type, bool_arg: boolArg, str_arg: strArg)
-        wsClient.send(env, queueIfOffline: true)
+        env.device_command = command
+        // Never replay a maintenance command (especially airplane mode) on a later connection.
+        wsClient.send(env)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard let self, self.pendingGatewayCommand?.command_id == command.command_id else { return }
+            self.pendingGatewayCommand = nil
+            self.gatewayCommandMessage = "未收到网关响应，请刷新状态确认"
+        }
     }
 
     public func setNodeSelection(_ selection: SharedKeychain.NodeSelection) {
@@ -1172,12 +1200,17 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             reloadMessagesFromSQLite()
         }
 
-        if let cmdRes = env.device_command_result {
-            let metricSummary = (cmdRes.metrics ?? [:])
-                .sorted(by: { $0.key < $1.key })
-                .map { "\($0.key)=\($0.value)" }
-                .joined(separator: " | ")
-            lastDiagnosticSummary = "\(cmdRes.message ?? "") \(metricSummary)".trimmingCharacters(in: .whitespaces)
+        if let result = env.device_command_result, let pending = pendingGatewayCommand,
+           result.command_id == pending.command_id {
+            pendingGatewayCommand = nil
+            gatewayCommandMessage = result.message ?? (result.success == true ? "操作已完成" : "网关操作失败")
+            if pending.command_type == .setChargeLimit && result.success == true {
+                battery?.charge_limit_enabled = pending.bool_arg
+            }
+            if pending.command_type == .runAudioLoopbackTest {
+                let metrics = (result.metrics ?? [:]).sorted { $0.key < $1.key }.map { "\($0.key) = \($0.value)" }
+                lastDiagnosticSummary = ([result.message].compactMap { $0 } + metrics).joined(separator: "\n")
+            }
         }
 
         if let alert = env.system_alert {
@@ -1223,7 +1256,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         battery = st.battery
         audioTelemetry = st.audio
         gatewayModel = st.device_model ?? "Android 网关"
-        gatewayOS = st.os_version ?? "Android 13+"
+        gatewayOS = st.os_version ?? "—"
         gatewayUptimeSec = st.uptime_seconds?.value ?? 0
         basebandHealCount = st.baseband_heal_count ?? 0
     }

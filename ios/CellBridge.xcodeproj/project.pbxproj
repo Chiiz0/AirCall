@@ -26,7 +26,7 @@
 		747B1487F8CF968397554253 /* RootTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6EBB808CCBE2BBCCB29B5C3; };
 		F231B65D82EC8C1DEAB759A1 /* DualSimDialerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D894C40F375D5DEF2C12092; };
 		9527C03327569929DA1D559A /* SmsConversationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C2A39BFBA89E7509E7FA1BB; };
-		66EB470AAC0CC6AE0D53FA98 /* OnePlusMonitorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6DA1CF5DF748CC971A67C00; };
+		66EB470AAC0CC6AE0D53FA98 /* GatewayStatusView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6DA1CF5DF748CC971A67C00; };
 		D4C3B2A10011223344556677 /* CallShieldView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5D4C3B20011223344556688; };
 		7B420759E12D61B4C9813119 /* GatewaySettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D716D0DFC8E5919A6221B25; };
 		2234C35511DA7FABEB4E6A26 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C83EA7253233825D3B399595; };
@@ -92,7 +92,7 @@
 		30497705083DCBA596ADBED2 /* BridgeWebSocketClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BridgeWebSocketClient.swift"; path = "CellBridgeApp/Signaling/BridgeWebSocketClient.swift"; sourceTree = "<group>"; };
 		4D894C40F375D5DEF2C12092 /* DualSimDialerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DualSimDialerView.swift"; path = "CellBridgeApp/UI/DualSimDialerView.swift"; sourceTree = "<group>"; };
 		9D716D0DFC8E5919A6221B25 /* GatewaySettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GatewaySettingsView.swift"; path = "CellBridgeApp/UI/GatewaySettingsView.swift"; sourceTree = "<group>"; };
-		E6DA1CF5DF748CC971A67C00 /* OnePlusMonitorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "OnePlusMonitorView.swift"; path = "CellBridgeApp/UI/OnePlusMonitorView.swift"; sourceTree = "<group>"; };
+		E6DA1CF5DF748CC971A67C00 /* GatewayStatusView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GatewayStatusView.swift"; path = "CellBridgeApp/UI/GatewayStatusView.swift"; sourceTree = "<group>"; };
 		E5D4C3B20011223344556688 /* CallShieldView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CallShieldView.swift"; path = "CellBridgeApp/UI/CallShieldView.swift"; sourceTree = "<group>"; };
 		E6EBB808CCBE2BBCCB29B5C3 /* RootTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RootTabView.swift"; path = "CellBridgeApp/UI/RootTabView.swift"; sourceTree = "<group>"; };
 		5C2A39BFBA89E7509E7FA1BB /* SmsConversationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SmsConversationsView.swift"; path = "CellBridgeApp/UI/SmsConversationsView.swift"; sourceTree = "<group>"; };

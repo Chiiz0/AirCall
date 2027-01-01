@@ -19,6 +19,7 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
     private var isStarted: Bool = false
     private var isConnected: Bool = false
     private var routingGeneration: UInt64 = 0
+    private var stopGeneration: UInt64 = 0
     private var endpointRace: Task<Void, Never>?
     private var nodeRecheck: Task<Void, Never>?
     private var activeRawEndpoint: String = ""
@@ -145,6 +146,7 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
     public func reconnectWithUpdatedCredentials() {
         lock.lock()
         invalidateRoutingLocked()
+        let shouldStart = !isStarted
         retryAttempt = 0
         let oldTask = wsTask
         wsTask = nil
@@ -153,18 +155,21 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
 
         oldTask?.cancel(with: .goingAway, reason: nil)
         onConnectionStateChanged?(false)
-        connectInternal()
+        if shouldStart { start() } else { connectInternal() }
     }
 
     public func stop() {
         lock.lock()
         isStarted = false
+        stopGeneration &+= 1
         isConnected = false
         invalidateRoutingLocked()
+        let cancelled = pendingQueue.drain()
         let task = wsTask
         wsTask = nil
         lock.unlock()
 
+        for item in cancelled { item.completion?(false) }
         pathMonitor?.cancel()
         pathMonitor = nil
         task?.cancel(with: .normalClosure, reason: nil)
@@ -227,6 +232,7 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
             ensureConnectedNow()
             return
         }
+        let generation = stopGeneration
         lock.unlock()
 
         guard let rawData = try? JSONEncoder().encode(outgoing),
@@ -242,8 +248,9 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
                     // The replacement socket can open before the failed send's
                     // callback arrives. Don't strand that frame until another reconnect.
                     self.lock.lock()
-                    let alreadyConnected = self.isConnected
-                    let dropped = alreadyConnected ? [] : self.pendingQueue.enqueue(snapshotFrame)
+                    let canRetry = self.isStarted && self.stopGeneration == generation
+                    let alreadyConnected = canRetry && self.isConnected
+                    let dropped = canRetry && !alreadyConnected ? self.pendingQueue.enqueue(snapshotFrame) : []
                     self.lock.unlock()
                     for item in dropped { item.completion?(false) }
                     if alreadyConnected { self.send(snapshotFrame, queueIfOffline: true) }
