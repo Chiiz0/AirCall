@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 import Security
 
 /// App Group shared Keychain & non-secret preferences shared between `CellBridgeApp` and `NotificationServiceExt`.
@@ -13,6 +14,7 @@ public enum SharedKeychain {
         static let serverRootCAPEM = "server_root_ca_pem"
         static let serverWSSURL = "server_wss_url"
         static let secondaryServerWSSURL = "secondary_server_wss_url"
+        static let lastBestWSSEndpoint = "last_best_wss_endpoint"
         static let callUIMode = "call_ui_mode"
         static let deviceID = "ios_device_id"
     }
@@ -83,6 +85,33 @@ public enum SharedKeychain {
         set {
             sharedDefaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.secondaryServerWSSURL)
         }
+    }
+
+    public static var lastBestWSSEndpoint: String {
+        get {
+            sharedDefaults.string(forKey: Keys.lastBestWSSEndpoint) ?? ""
+        }
+        set {
+            sharedDefaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.lastBestWSSEndpoint)
+        }
+    }
+
+    public static func formatRegionalNodeSummary(
+        nodeID: String,
+        nodeRegion: String,
+        hostPort: String,
+        rttMs: Int
+    ) -> String {
+        let regionKey = (nodeRegion.isEmpty ? nodeID : nodeRegion).lowercased()
+        let prefix: String = switch regionKey {
+        case "cn", "china", "domestic":
+            "国内节点"
+        case "global", "intl", "overseas", "hk", "sg", "my", "us":
+            "国际节点"
+        default:
+            nodeID.isEmpty ? "节点" : nodeID
+        }
+        return "\(prefix) · \(hostPort) (\(rttMs)ms)"
     }
 
     public static func configuredWSSURLs() -> [String] {
@@ -192,13 +221,25 @@ public enum SharedKeychain {
     public static var serverRootCAPEM: String {
         get {
             if let kc = readString(account: Keys.serverRootCAPEM), !kc.isEmpty {
+                if sharedDefaults.string(forKey: Keys.serverRootCAPEM) != kc {
+                    sharedDefaults.set(kc, forKey: Keys.serverRootCAPEM)
+                }
                 return kc
+            }
+            if let cached = sharedDefaults.string(forKey: Keys.serverRootCAPEM), !cached.isEmpty {
+                writeString(account: Keys.serverRootCAPEM, value: cached)
+                return cached
             }
             return ""
         }
         set {
             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
             writeString(account: Keys.serverRootCAPEM, value: trimmed)
+            if trimmed.isEmpty {
+                sharedDefaults.removeObject(forKey: Keys.serverRootCAPEM)
+            } else {
+                sharedDefaults.set(trimmed, forKey: Keys.serverRootCAPEM)
+            }
         }
     }
 
@@ -231,9 +272,61 @@ public enum SharedKeychain {
 
     /// Loads pinned X.509 Root CA anchor certificates from Keychain for TLS `SecTrust` verification.
     public static func loadRootCACertificates() -> [SecCertificate] {
-        parsePEMCertificates(serverRootCAPEM).compactMap { der in
+        sharedDefaults.removeObject(forKey: "tls_diag_ca1")
+        return parsePEMCertificates(serverRootCAPEM).compactMap { der in
             SecCertificateCreateWithData(nil, der as CFData)
         }
+    }
+
+    /// Formats raw DER certificate bytes into a canonical 64-column X.509 PEM block.
+    public static func encodeCertificateDERToPEM(_ der: Data) -> String {
+        let b64 = der.base64EncodedString()
+        var lines: [String] = ["-----BEGIN CERTIFICATE-----"]
+        var idx = b64.startIndex
+        while idx < b64.endIndex {
+            let next = b64.index(idx, offsetBy: 64, limitedBy: b64.endIndex) ?? b64.endIndex
+            lines.append(String(b64[idx..<next]))
+            idx = next
+        }
+        lines.append("-----END CERTIFICATE-----")
+        return lines.joined(separator: "\n")
+    }
+
+    /// Connects to a configured self-hosted node's `/healthz` TLS 1.3 endpoint over `Network.framework` (`NWConnection`)
+    /// and extracts its Root CA PEM and SHA-256 fingerprint for one-tap manual TOFU pinning in `GatewaySettingsView`.
+    public static func fetchServerRootCAPEM(
+        candidates: [String]
+    ) async throws -> (pem: String, sha256Hex: String, summary: String) {
+        let bases = candidates
+            .map { normalizeEnrollServerBaseURL($0) }
+            .filter { !$0.isEmpty }
+        guard !bases.isEmpty else {
+            throw URLError(.badURL)
+        }
+
+        var lastError: Error = URLError(.cannotConnectToHost)
+        for base in bases {
+            do {
+                let resp = try await performDirectHTTPRequest(
+                    baseURL: base,
+                    method: "GET",
+                    path: "/healthz",
+                    body: nil,
+                    trustPolicy: .bootstrapTOFU(expectedFingerprintHex: nil),
+                    timeoutSeconds: 6.0
+                )
+                if (200..<300).contains(resp.statusCode),
+                   let der = resp.observedRootDER ?? resp.observedLeafDER {
+                    let pem = encodeCertificateDERToPEM(der)
+                    let fp = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
+                    let cn = resp.observedRootSubject ?? "CellBridge Root CA"
+                    return (pem, fp, cn)
+                }
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
     }
 
     /// Parses provisioning credentials from `cellbridge://pair?...` deep-links, `ios-provision.json`, or `credentials.env`.
@@ -354,6 +447,7 @@ public enum SharedKeychain {
         serverRootCAPEM = ""
         sharedDefaults.removeObject(forKey: Keys.serverWSSURL)
         sharedDefaults.removeObject(forKey: Keys.secondaryServerWSSURL)
+        sharedDefaults.removeObject(forKey: Keys.lastBestWSSEndpoint)
     }
 
     /// Extracts an embedded `cellbridge://enroll?...` URI even when surrounded by multi-line SSH / Docker log banners.
@@ -457,10 +551,6 @@ public enum SharedKeychain {
             throw URLError(.badURL)
         }
 
-        let delegate = EnrollmentTrustDelegate(expectedFingerprintHex: descriptor.caFingerprintHex)
-        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-
         let reqBody: [String: String] = [
             "code": descriptor.code,
             "role": "ios",
@@ -470,29 +560,50 @@ public enum SharedKeychain {
 
         var lastError: Error = URLError(.cannotConnectToHost)
         for (idx, base) in candidateBases.enumerated() {
-            guard let url = URL(string: base + "/api/v1/enroll") else { continue }
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.timeoutInterval = 10
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = encodedBody
-
             do {
-                let (data, response) = try await session.data(for: request)
-                guard let http = response as? HTTPURLResponse else {
-                    throw URLError(.badServerResponse)
-                }
-                let rawText = String(data: data, encoding: .utf8) ?? ""
-                guard (200..<300).contains(http.statusCode) else {
+                let resp = try await performDirectHTTPRequest(
+                    baseURL: base,
+                    method: "POST",
+                    path: "/api/v1/enroll",
+                    body: encodedBody,
+                    trustPolicy: .bootstrapTOFU(expectedFingerprintHex: descriptor.caFingerprintHex),
+                    timeoutSeconds: 10.0
+                )
+                let rawText = String(data: resp.body, encoding: .utf8) ?? ""
+                guard (200..<300).contains(resp.statusCode) else {
                     throw NSError(
                         domain: "CellBridgeEnroll",
-                        code: http.statusCode,
-                        userInfo: [NSLocalizedDescriptionKey: "配对码校验未通过 (HTTP \(http.statusCode))"]
+                        code: resp.statusCode,
+                        userInfo: [NSLocalizedDescriptionKey: "配对码校验未通过 (HTTP \(resp.statusCode))"]
                     )
                 }
                 var bundle = parseProvisioningPayload(rawText)
                 guard bundle.hasAnyField else {
                     throw URLError(.cannotParseResponse)
+                }
+                if let expectedFP = descriptor.caFingerprintHex?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines),
+                   !expectedFP.isEmpty,
+                   !resp.didMatchExpectedFP {
+                    // Leaf-only TLS chain: verify returned ca_pem matches expectedFP AND signed the observed TLS leaf cert!
+                    let caDERs = parsePEMCertificates(bundle.rootCAPEM ?? "")
+                    guard let matchedCADER = caDERs.first(where: {
+                        SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() == expectedFP
+                    }),
+                          let caCert = SecCertificateCreateWithData(nil, matchedCADER as CFData),
+                          let leafDER = resp.observedLeafDER,
+                          let leafCert = SecCertificateCreateWithData(nil, leafDER as CFData) else {
+                        throw URLError(.serverCertificateUntrusted)
+                    }
+                    var verifyTrust: SecTrust?
+                    let status = SecTrustCreateWithCertificates([leafCert] as CFArray, SecPolicyCreateBasicX509(), &verifyTrust)
+                    guard status == errSecSuccess, let verifyTrust else {
+                        throw URLError(.serverCertificateUntrusted)
+                    }
+                    SecTrustSetAnchorCertificates(verifyTrust, [caCert] as CFArray)
+                    SecTrustSetAnchorCertificatesOnly(verifyTrust, true)
+                    guard SecTrustEvaluateWithError(verifyTrust, nil) else {
+                        throw URLError(.serverCertificateUntrusted)
+                    }
                 }
                 if (bundle.altWSSURL ?? "").isEmpty, candidateBases.count >= 2, let primary = bundle.wssURL {
                     let otherBase = candidateBases[idx == 0 ? 1 : 0]
@@ -510,41 +621,284 @@ public enum SharedKeychain {
         throw lastError
     }
 
-    /// Probes `/healthz` on the configured self-hosted server over TLS 1.3 (honoring pinned Root CA PEM if present)
-    /// and returns a human-readable diagnostic summary including round-trip latency and push mode.
+    /// Probes pure post-TLS-handshake 1-RTT `/healthz` wire latency on a single WebSocket/HTTPS endpoint using
+    /// `NWConnection` (`BoringSSL` TLS 1.3), bypassing legacy `CFNetwork` optional-mTLS (`-9802`) handshake aborts.
+    public static func probeEndpointPureRTT(
+        wssEndpoint: String,
+        timeoutSeconds: Double = 4.5
+    ) async -> (rttMs: Int, label: String)? {
+        let base = normalizeEnrollServerBaseURL(wssEndpoint)
+        guard !base.isEmpty else { return nil }
+        let anchorDERs = parsePEMCertificates(serverRootCAPEM)
+        guard let resp = try? await performDirectHTTPRequest(
+            baseURL: base,
+            method: "GET",
+            path: "/healthz",
+            body: nil,
+            trustPolicy: .pinnedOrSystem(anchorDERs: anchorDERs),
+            timeoutSeconds: timeoutSeconds
+        ), (200..<300).contains(resp.statusCode) else {
+            return nil
+        }
+
+        let hostPort = base
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+        var nodeID = ""
+        var nodeRegion = ""
+        if let obj = (try? JSONSerialization.jsonObject(with: resp.body)) as? [String: Any] {
+            nodeID = (obj["node_id"] as? String) ?? ""
+            nodeRegion = (obj["node_region"] as? String) ?? nodeID
+        }
+        let label = formatRegionalNodeSummary(
+            nodeID: nodeID,
+            nodeRegion: nodeRegion,
+            hostPort: hostPort,
+            rttMs: resp.wireRttMs
+        )
+        return (resp.wireRttMs, label)
+    }
+
+    public struct HealthNodeProbeReport: Sendable, Identifiable, Equatable {
+        public var id: String { baseURL }
+        public let baseURL: String
+        public let hostPort: String
+        public let reachable: Bool
+        public let rttMs: Int?
+        public let regionTitle: String
+        public let peerConnected: Bool
+        public let androidOnline: Bool
+        public let pushLabel: String
+        public let errorMessage: String?
+    }
+
+    /// Extracts a concise `host:port` display string from any `wss://` or `https://` endpoint URL.
+    public static func compactHostPort(_ raw: String) -> String {
+        let norm = normalizeEnrollServerBaseURL(raw)
+        guard !norm.isEmpty else {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return norm
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+    }
+
+    /// Computes a short 12-hex-character SHA-256 fingerprint preview of the first PEM certificate in `pem`.
+    public static func rootCAFingerprintShort(_ pem: String) -> String? {
+        guard let firstDER = parsePEMCertificates(pem).first else { return nil }
+        let hex = SHA256.hash(data: firstDER).map { String(format: "%02x", $0) }.joined()
+        return String(hex.prefix(12))
+    }
+
+    /// Concurrently probes all configured regional nodes and returns structured per-node health & latency reports.
+    public static func probeServerHealthNodes(
+        wssOrBaseURL: String = serverWSSURL,
+        secondaryWSSOrBaseURL: String = secondaryServerWSSURL,
+        rootCAPEM: String = serverRootCAPEM
+    ) async -> [HealthNodeProbeReport] {
+        let candidates = buildDistinctWSSEndpoints(primary: wssOrBaseURL, secondary: secondaryWSSOrBaseURL)
+        let bases: [String]
+        if candidates.isEmpty {
+            let single = normalizeEnrollServerBaseURL(wssOrBaseURL)
+            bases = single.isEmpty ? [] : [single]
+        } else {
+            bases = candidates.map { normalizeEnrollServerBaseURL($0) }.filter { !$0.isEmpty }
+        }
+        guard !bases.isEmpty else { return [] }
+
+        let anchorDERs = parsePEMCertificates(rootCAPEM)
+        var indexed: [(Int, HealthNodeProbeReport)] = []
+        await withTaskGroup(of: (Int, HealthNodeProbeReport).self) { group in
+            for (idx, base) in bases.enumerated() {
+                group.addTask {
+                    let hostPort = base
+                        .replacingOccurrences(of: "https://", with: "")
+                        .replacingOccurrences(of: "http://", with: "")
+                    do {
+                        let resp = try await performDirectHTTPRequest(
+                            baseURL: base,
+                            method: "GET",
+                            path: "/healthz",
+                            body: nil,
+                            trustPolicy: .pinnedOrSystem(anchorDERs: anchorDERs),
+                            timeoutSeconds: 5.5
+                        )
+                        guard (200..<300).contains(resp.statusCode) else {
+                            return (idx, HealthNodeProbeReport(
+                                baseURL: base,
+                                hostPort: hostPort,
+                                reachable: false,
+                                rttMs: nil,
+                                regionTitle: "节点",
+                                peerConnected: false,
+                                androidOnline: false,
+                                pushLabel: "",
+                                errorMessage: "HTTP \(resp.statusCode)"
+                            ))
+                        }
+                        var regionTitle = "节点"
+                        var peerConn = false
+                        var androidOn = false
+                        var pushLabel = "未启用 APNs"
+                        if let obj = (try? JSONSerialization.jsonObject(with: resp.body)) as? [String: Any] {
+                            let nodeId = (obj["node_id"] as? String) ?? ""
+                            let nodeRegion = ((obj["node_region"] as? String) ?? nodeId).lowercased()
+                            regionTitle = switch nodeRegion {
+                            case "cn", "china", "domestic": "国内节点"
+                            case "global", "intl", "overseas", "hk", "sg", "my", "us": "国际节点"
+                            default: nodeId.isEmpty ? "自建节点" : nodeId
+                            }
+                            peerConn = (obj["peer_connected"] as? Bool) == true
+                            androidOn = (obj["android_online"] as? Bool) == true
+                            let rawPush = (obj["push_mode"] as? String) ?? ""
+                            pushLabel = switch rawPush {
+                            case "direct_p8": "APNs 直连"
+                            case "zero_knowledge_relay": "零知识推送"
+                            default: "未启用推送"
+                            }
+                        }
+                        return (idx, HealthNodeProbeReport(
+                            baseURL: base,
+                            hostPort: hostPort,
+                            reachable: true,
+                            rttMs: resp.wireRttMs,
+                            regionTitle: regionTitle,
+                            peerConnected: peerConn,
+                            androidOnline: androidOn,
+                            pushLabel: pushLabel,
+                            errorMessage: nil
+                        ))
+                    } catch {
+                        return (idx, HealthNodeProbeReport(
+                            baseURL: base,
+                            hostPort: hostPort,
+                            reachable: false,
+                            rttMs: nil,
+                            regionTitle: "节点",
+                            peerConnected: false,
+                            androidOnline: false,
+                            pushLabel: "",
+                            errorMessage: error.localizedDescription
+                        ))
+                    }
+                }
+            }
+            for await pair in group {
+                indexed.append(pair)
+            }
+        }
+        return indexed
+            .sorted { lhs, rhs in
+                switch (lhs.1.rttMs, rhs.1.rttMs) {
+                case let (l?, r?): return l < r
+                case (_?, nil): return true
+                case (nil, _?): return false
+                case (nil, nil): return lhs.0 < rhs.0
+                }
+            }
+            .map(\.1)
+    }
+
+    /// Probes `/healthz` on one or more configured self-hosted servers over TLS 1.3 via `Network.framework`
+    /// (`NWConnection` + `NWProtocolTLS` BoringSSL, supporting both self-hosted Root CAs and Let's Encrypt)
+    /// and returns a diagnostic summary with pure post-handshake 1-RTT latency, regional node identity, and push mode.
     public static func probeServerHealth(
         wssOrBaseURL: String = serverWSSURL,
+        secondaryWSSOrBaseURL: String = "",
         rootCAPEM: String = serverRootCAPEM
     ) async throws -> String {
-        let base = normalizeEnrollServerBaseURL(wssOrBaseURL)
-        guard !base.isEmpty, let url = URL(string: base + "/healthz") else {
+        let candidates = buildDistinctWSSEndpoints(primary: wssOrBaseURL, secondary: secondaryWSSOrBaseURL)
+        let bases: [String]
+        if candidates.isEmpty {
+            let single = normalizeEnrollServerBaseURL(wssOrBaseURL)
+            guard !single.isEmpty else { throw URLError(.badURL) }
+            bases = [single]
+        } else {
+            bases = candidates.map { normalizeEnrollServerBaseURL($0) }.filter { !$0.isEmpty }
+        }
+        guard !bases.isEmpty else {
             throw URLError(.badURL)
         }
-        var pinnedFP: String?
-        let certsDER = parsePEMCertificates(rootCAPEM)
-        if let firstDER = certsDER.first {
-            pinnedFP = SHA256.hash(data: firstDER).map { String(format: "%02x", $0) }.joined()
-        }
-        let delegate = EnrollmentTrustDelegate(expectedFingerprintHex: pinnedFP, fallbackToSystemTrustOnly: !rootCAPEM.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pinnedFP == nil)
-        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
 
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 8
-        let start = ContinuousClock.now
-        let (data, resp) = try await session.data(for: req)
-        let elapsed = start.duration(to: ContinuousClock.now)
-        let rttMs = Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
-
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+        let anchorDERs = parsePEMCertificates(rootCAPEM)
+        let anchorCerts = anchorDERs.compactMap { SecCertificateCreateWithData(nil, $0 as CFData) }
+        let hasNonEmptyCAInput = !rootCAPEM.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasNonEmptyCAInput && anchorCerts.isEmpty {
             throw NSError(
                 domain: "CellBridgeHealth",
-                code: code,
-                userInfo: [NSLocalizedDescriptionKey: "服务器响应异常 (HTTP \(code))"]
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "自建 Root CA PEM 格式无效，请检查 -----BEGIN CERTIFICATE----- 内容"]
             )
         }
-        if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+
+        if bases.count == 1 {
+            return try await probeSingleBaseHealth(base: bases[0], anchorDERs: anchorDERs).text
+        }
+
+        var lines: [(rtt: Int, text: String)] = []
+        var errors: [String] = []
+        await withTaskGroup(of: (Int, Result<(rtt: Int, text: String), Error>).self) { group in
+            for (idx, base) in bases.enumerated() {
+                group.addTask {
+                    do {
+                        let res = try await probeSingleBaseHealth(base: base, anchorDERs: anchorDERs)
+                        return (idx, .success(res))
+                    } catch {
+                        let host = base.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")
+                        return (idx, .failure(NSError(domain: "Probe", code: idx, userInfo: [NSLocalizedDescriptionKey: "\(host): \(error.localizedDescription)"])))
+                    }
+                }
+            }
+            for await (_, res) in group {
+                switch res {
+                case .success(let item):
+                    lines.append(item)
+                case .failure(let err):
+                    errors.append(err.localizedDescription)
+                }
+            }
+        }
+        if lines.isEmpty {
+            throw NSError(
+                domain: "CellBridgeHealth",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: errors.joined(separator: " | ")]
+            )
+        }
+        lines.sort { $0.rtt < $1.rtt }
+        var output = lines.map(\.text)
+        for errText in errors {
+            output.append("未连通 \(errText)")
+        }
+        return output.joined(separator: "\n")
+    }
+
+    private static func probeSingleBaseHealth(
+        base: String,
+        anchorDERs: [Data]
+    ) async throws -> (rtt: Int, text: String) {
+        let resp = try await performDirectHTTPRequest(
+            baseURL: base,
+            method: "GET",
+            path: "/healthz",
+            body: nil,
+            trustPolicy: .pinnedOrSystem(anchorDERs: anchorDERs),
+            timeoutSeconds: 6.0
+        )
+        guard (200..<300).contains(resp.statusCode) else {
+            throw NSError(
+                domain: "CellBridgeHealth",
+                code: resp.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "服务器响应异常 (HTTP \(resp.statusCode))"]
+            )
+        }
+
+        let rttMs = resp.wireRttMs
+        let hostPort = base
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+
+        if let obj = (try? JSONSerialization.jsonObject(with: resp.body)) as? [String: Any] {
             let androidOn = (obj["android_online"] as? Bool) == true ? "在线" : "离线"
             let rawPushMode = (obj["push_mode"] as? String) ?? "unknown"
             let pushLabel: String = switch rawPushMode {
@@ -554,11 +908,340 @@ public enum SharedKeychain {
             }
             let rtcPort = (obj["rtc_udp_port"] as? Int) ?? 3479
             let nodeId = (obj["node_id"] as? String) ?? ""
+            let nodeRegion = (obj["node_region"] as? String) ?? nodeId
             let peerConn = (obj["peer_connected"] as? Bool) == true
-            let nodeInfo = nodeId.isEmpty ? "" : " · 节点:\(nodeId)\(peerConn ? "(双节点已互联)" : "")"
-            return "TLS 1.3 正常 (\(rttMs)ms)\(nodeInfo) · 安卓:\(androidOn) · 推送:\(pushLabel) · UDP:\(rtcPort)"
+            let regionLabel = formatRegionalNodeSummary(
+                nodeID: nodeId,
+                nodeRegion: nodeRegion,
+                hostPort: hostPort,
+                rttMs: rttMs
+            )
+            let peerTag = peerConn ? " · 双节点已互联" : ""
+            return (rttMs, "TLS 1.3 正常 · \(regionLabel)\(peerTag) · 安卓:\(androidOn) · 推送:\(pushLabel) · UDP:\(rtcPort)")
         }
-        return "TLS 1.3 连通正常 (\(rttMs)ms)"
+        return (rttMs, "TLS 1.3 正常 · \(hostPort) (\(rttMs)ms)")
+    }
+
+    private struct DirectHTTPResponse: Sendable {
+        let statusCode: Int
+        let body: Data
+        let wireRttMs: Int
+        let observedLeafDER: Data?
+        let observedRootDER: Data?
+        let observedRootSubject: String?
+        let didMatchExpectedFP: Bool
+    }
+
+    private enum DirectTLSTrustPolicy: Sendable {
+        case pinnedOrSystem(anchorDERs: [Data])
+        case bootstrapTOFU(expectedFingerprintHex: String?)
+    }
+
+    private final class DirectTLSProbeState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var finished = false
+        var wireStart: ContinuousClock.Instant = .now
+        var buffer = Data()
+        var observedLeafDER: Data?
+        var observedRootDER: Data?
+        var observedRootSubject: String?
+        var didMatchExpectedFP = false
+        var untrustedCertFailure = false
+
+        func recordHandshakeChain(
+            leafDER: Data?,
+            rootDER: Data?,
+            rootSubject: String?,
+            matchedFP: Bool,
+            untrusted: Bool
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            self.observedLeafDER = leafDER
+            self.observedRootDER = rootDER
+            self.observedRootSubject = rootSubject
+            self.didMatchExpectedFP = matchedFP
+            self.untrustedCertFailure = untrusted
+        }
+
+        func claimCompletion() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if finished { return false }
+            finished = true
+            return true
+        }
+    }
+
+    private static func performDirectHTTPRequest(
+        baseURL: String,
+        method: String,
+        path: String,
+        body: Data?,
+        trustPolicy: DirectTLSTrustPolicy,
+        timeoutSeconds: Double
+    ) async throws -> DirectHTTPResponse {
+        guard let comps = URLComponents(string: baseURL),
+              let rawHost = comps.host, !rawHost.isEmpty else {
+            throw URLError(.badURL)
+        }
+        let isTLS = comps.scheme?.lowercased() != "http"
+        let portInt = comps.port ?? (isTLS ? 443 : 80)
+        guard (1...65535).contains(portInt),
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(portInt)) else {
+            throw URLError(.badURL)
+        }
+
+        let ioQueue = DispatchQueue(label: "com.cellbridge.nw.tlsprobe")
+        let state = DirectTLSProbeState()
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.noDelay = true
+        tcpOpts.connectionTimeout = max(3, Int(timeoutSeconds.rounded(.up)))
+
+        let params: NWParameters
+        if isTLS {
+            let tlsOpts = NWProtocolTLS.Options()
+            let secOpts = tlsOpts.securityProtocolOptions
+            sec_protocol_options_set_min_tls_protocol_version(secOpts, .TLSv12)
+            let isIPv4Literal = rawHost.allSatisfy { $0.isNumber || $0 == "." }
+            let isIPv6Literal = rawHost.contains(":")
+            if !isIPv4Literal && !isIPv6Literal {
+                sec_protocol_options_set_tls_server_name(secOpts, rawHost)
+            }
+            // Go server sets ClientAuth = VerifyClientCertIfGiven on the shared :8443/:9443 listener so Android mTLS
+            // and iOS Ed25519 JWT share one port. Explicitly completing with `nil` in BoringSSL sends a clean empty
+            // TLS 1.3 Certificate([]) message instead of triggering CFNetwork's legacy -9802 client-cert abort.
+            sec_protocol_options_set_challenge_block(secOpts, { _, complete in
+                complete(nil)
+            }, ioQueue)
+
+            sec_protocol_options_set_verify_block(secOpts, { _, trustRef, complete in
+                let serverTrust = sec_trust_copy_ref(trustRef).takeRetainedValue()
+                let chain = (SecTrustCopyCertificateChain(serverTrust) as? [SecCertificate]) ?? []
+                let leafDER = chain.first.map { SecCertificateCopyData($0) as Data }
+                let rootCert = chain.last ?? chain.first
+                let rootDER = rootCert.map { SecCertificateCopyData($0) as Data }
+                let rootSubj = rootCert.flatMap { SecCertificateCopySubjectSummary($0) as String? }
+
+                switch trustPolicy {
+                case .pinnedOrSystem(let anchorDERs):
+                    let anchors = anchorDERs.compactMap { SecCertificateCreateWithData(nil, $0 as CFData) }
+                    if anchors.isEmpty {
+                        let ok = SecTrustEvaluateWithError(serverTrust, nil)
+                        state.recordHandshakeChain(leafDER: leafDER, rootDER: rootDER, rootSubject: rootSubj, matchedFP: false, untrusted: !ok)
+                        complete(ok)
+                        return
+                    }
+                    SecTrustSetAnchorCertificates(serverTrust, anchors as CFArray)
+                    SecTrustSetAnchorCertificatesOnly(serverTrust, true)
+                    if SecTrustEvaluateWithError(serverTrust, nil) {
+                        state.recordHandshakeChain(leafDER: leafDER, rootDER: rootDER, rootSubject: rootSubj, matchedFP: true, untrusted: false)
+                        complete(true)
+                        return
+                    }
+                    // Also allow public system CAs (e.g. Let's Encrypt) even if an older self-hosted Root CA is still stored.
+                    SecTrustSetAnchorCertificatesOnly(serverTrust, false)
+                    if SecTrustEvaluateWithError(serverTrust, nil) {
+                        state.recordHandshakeChain(leafDER: leafDER, rootDER: rootDER, rootSubject: rootSubj, matchedFP: false, untrusted: false)
+                        complete(true)
+                        return
+                    }
+                    SecTrustSetPolicies(serverTrust, SecPolicyCreateBasicX509())
+                    SecTrustSetAnchorCertificates(serverTrust, anchors as CFArray)
+                    SecTrustSetAnchorCertificatesOnly(serverTrust, true)
+                    let okBasic = SecTrustEvaluateWithError(serverTrust, nil)
+                    state.recordHandshakeChain(leafDER: leafDER, rootDER: rootDER, rootSubject: rootSubj, matchedFP: okBasic, untrusted: !okBasic)
+                    complete(okBasic)
+
+                case .bootstrapTOFU(let expectedFP):
+                    guard !chain.isEmpty else {
+                        state.recordHandshakeChain(leafDER: nil, rootDER: nil, rootSubject: nil, matchedFP: false, untrusted: true)
+                        complete(false)
+                        return
+                    }
+                    if let expected = expectedFP?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines),
+                       !expected.isEmpty {
+                        let matched = chain.contains { cert in
+                            let der = SecCertificateCopyData(cert) as Data
+                            let hex = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
+                            return hex == expected
+                        }
+                        state.recordHandshakeChain(leafDER: leafDER, rootDER: rootDER, rootSubject: rootSubj, matchedFP: matched, untrusted: false)
+                        complete(true)
+                        return
+                    }
+                    state.recordHandshakeChain(leafDER: leafDER, rootDER: rootDER, rootSubject: rootSubj, matchedFP: false, untrusted: false)
+                    complete(true)
+                }
+            }, ioQueue)
+            params = NWParameters(tls: tlsOpts, tcp: tcpOpts)
+        } else {
+            params = NWParameters(tls: nil, tcp: tcpOpts)
+        }
+
+        let hostHeader = (isTLS && portInt == 443) || (!isTLS && portInt == 80) ? rawHost : "\(rawHost):\(portInt)"
+        var headerLines = [
+            "\(method) \(path) HTTP/1.1",
+            "Host: \(hostHeader)",
+            "User-Agent: AirCall-iOS/1.0",
+            "Accept: application/json",
+            "Cache-Control: no-cache",
+            "Connection: close"
+        ]
+        if let body {
+            headerLines.append("Content-Type: application/json")
+            headerLines.append("Content-Length: \(body.count)")
+        }
+        var mutablePayload = Data((headerLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+        if let body {
+            mutablePayload.append(body)
+        }
+        let requestPayload = mutablePayload
+
+        let conn = NWConnection(host: NWEndpoint.Host(rawHost), port: nwPort, using: params)
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let finishError: @Sendable (Error) -> Void = { err in
+                guard state.claimCompletion() else { return }
+                conn.cancel()
+                if state.untrustedCertFailure {
+                    continuation.resume(throwing: NSError(
+                        domain: "CellBridgeTLS",
+                        code: NSURLErrorServerCertificateUntrusted,
+                        userInfo: [NSLocalizedDescriptionKey: "未信任服务器证书：请点击「从服务器获取 CA」、扫码配对或切换为 Let's Encrypt 证书"]
+                    ))
+                } else {
+                    continuation.resume(throwing: err)
+                }
+            }
+
+            ioQueue.asyncAfter(deadline: .now() + timeoutSeconds) {
+                finishError(URLError(.timedOut))
+            }
+
+            @Sendable func receiveLoop() {
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { chunk, _, isComplete, recvErr in
+                    if let chunk, !chunk.isEmpty {
+                        state.buffer.append(chunk)
+                    }
+                    if let parsed = tryParseHTTP11Response(state.buffer, isEOF: isComplete) {
+                        guard state.claimCompletion() else { return }
+                        let elapsed = state.wireStart.duration(to: ContinuousClock.now)
+                        let rttMs = max(1, Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+                        conn.cancel()
+                        continuation.resume(returning: DirectHTTPResponse(
+                            statusCode: parsed.statusCode,
+                            body: parsed.body,
+                            wireRttMs: rttMs,
+                            observedLeafDER: state.observedLeafDER,
+                            observedRootDER: state.observedRootDER,
+                            observedRootSubject: state.observedRootSubject,
+                            didMatchExpectedFP: state.didMatchExpectedFP
+                        ))
+                        return
+                    }
+                    if let recvErr {
+                        finishError(recvErr)
+                        return
+                    }
+                    if isComplete {
+                        finishError(URLError(.badServerResponse))
+                        return
+                    }
+                    receiveLoop()
+                }
+            }
+
+            conn.stateUpdateHandler = { nwState in
+                switch nwState {
+                case .ready:
+                    // At `.ready`, DNS + VPN/proxy tunnel + TCP + BoringSSL TLS 1.3 handshake have fully completed;
+                    // start wire clock now to capture pure 1-RTT HTTP round-trip latency!
+                    state.wireStart = ContinuousClock.now
+                    conn.send(content: requestPayload, completion: .contentProcessed { sendErr in
+                        if let sendErr {
+                            finishError(sendErr)
+                        }
+                    })
+                    receiveLoop()
+                case .failed(let nwErr):
+                    finishError(nwErr)
+                case .cancelled:
+                    finishError(URLError(.cancelled))
+                default:
+                    break
+                }
+            }
+
+            conn.start(queue: ioQueue)
+        }
+    }
+
+    private static func tryParseHTTP11Response(_ raw: Data, isEOF: Bool) -> (statusCode: Int, body: Data)? {
+        let sep = Data([13, 10, 13, 10])
+        guard let sepRange = raw.range(of: sep),
+              let headerText = String(data: raw[..<sepRange.lowerBound], encoding: .utf8) else {
+            return nil
+        }
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let statusLine = lines.first else { return nil }
+        let parts = statusLine.split(separator: " ", maxSplits: 2)
+        guard parts.count >= 2, let code = Int(parts[1]) else { return nil }
+
+        var contentLength: Int?
+        var isChunked = false
+        for line in lines.dropFirst() {
+            let kv = line.split(separator: ":", maxSplits: 1)
+            guard kv.count == 2 else { continue }
+            let name = kv[0].trimmingCharacters(in: .whitespaces).lowercased()
+            let val = kv[1].trimmingCharacters(in: .whitespaces).lowercased()
+            if name == "content-length", let len = Int(val), len >= 0 {
+                contentLength = len
+            } else if name == "transfer-encoding", val.contains("chunked") {
+                isChunked = true
+            }
+        }
+
+        let bodySlice = Data(raw[sepRange.upperBound...])
+        if isChunked {
+            if let decoded = tryDecodeChunkedBody(bodySlice) {
+                return (code, decoded)
+            }
+            return nil
+        }
+        if let expectedLen = contentLength {
+            guard bodySlice.count >= expectedLen else {
+                return isEOF ? (code, bodySlice) : nil
+            }
+            return (code, Data(bodySlice.prefix(expectedLen)))
+        }
+        return isEOF ? (code, bodySlice) : nil
+    }
+
+    private static func tryDecodeChunkedBody(_ slice: Data) -> Data? {
+        let crlf = Data([13, 10])
+        var out = Data()
+        var cursor = slice.startIndex
+        while cursor < slice.endIndex {
+            guard let lineEnd = slice.range(of: crlf, options: [], in: cursor..<slice.endIndex),
+                  let sizeStr = String(data: slice[cursor..<lineEnd.lowerBound], encoding: .ascii)?
+                      .split(separator: ";").first?
+                      .trimmingCharacters(in: .whitespaces),
+                  let chunkSize = Int(sizeStr, radix: 16), chunkSize >= 0 else {
+                return nil
+            }
+            let chunkStart = lineEnd.upperBound
+            if chunkSize == 0 {
+                return out
+            }
+            guard slice.distance(from: chunkStart, to: slice.endIndex) >= chunkSize + 2 else {
+                return nil
+            }
+            let chunkEnd = slice.index(chunkStart, offsetBy: chunkSize)
+            out.append(slice[chunkStart..<chunkEnd])
+            cursor = slice.index(chunkEnd, offsetBy: 2)
+        }
+        return nil
     }
 
     /// Parses `CELLBRIDGE_IOS_JWT` and `CELLBRIDGE_SMS_AES_KEY_B64` from a pasted `credentials.env` snippet.
@@ -601,63 +1284,5 @@ public enum SharedKeychain {
             return str
         }
         return nil
-    }
-}
-
-private final class EnrollmentTrustDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
-    private let expectedFingerprintHex: String?
-    private let fallbackToSystemTrustOnly: Bool
-
-    init(expectedFingerprintHex: String?, fallbackToSystemTrustOnly: Bool = false) {
-        self.expectedFingerprintHex = expectedFingerprintHex?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        self.fallbackToSystemTrustOnly = fallbackToSystemTrustOnly
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-              let serverTrust = challenge.protectionSpace.serverTrust else {
-            completionHandler(.performDefaultHandling, nil)
-            return
-        }
-
-        let chain = (SecTrustCopyCertificateChain(serverTrust) as? [SecCertificate]) ?? []
-        guard !chain.isEmpty else {
-            completionHandler(.cancelAuthenticationChallenge, nil)
-            return
-        }
-
-        if let expected = expectedFingerprintHex, !expected.isEmpty {
-            let matchedCert = chain.first { cert in
-                let der = SecCertificateCopyData(cert) as Data
-                let hex = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
-                return hex == expected
-            }
-            if let anchor = matchedCert {
-                SecTrustSetPolicies(serverTrust, SecPolicyCreateBasicX509())
-                SecTrustSetAnchorCertificates(serverTrust, [anchor] as CFArray)
-                SecTrustSetAnchorCertificatesOnly(serverTrust, true)
-                if SecTrustEvaluateWithError(serverTrust, nil) {
-                    completionHandler(.useCredential, URLCredential(trust: serverTrust))
-                } else {
-                    completionHandler(.cancelAuthenticationChallenge, nil)
-                }
-            } else {
-                completionHandler(.cancelAuthenticationChallenge, nil)
-            }
-            return
-        }
-
-        if fallbackToSystemTrustOnly {
-            completionHandler(.performDefaultHandling, nil)
-            return
-        }
-
-        // When user manually enters IP + one-time 80-bit pairing code without QR fingerprint,
-        // accept self-signed server certificate for the initial bootstrap exchange to fetch & pin ca_pem.
-        completionHandler(.useCredential, URLCredential(trust: serverTrust))
     }
 }

@@ -106,6 +106,10 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             Task { @MainActor in
                 LocalBridgeStore.shared.upsertCallLogs([entry])
                 self?.reloadCallsFromSQLite()
+                if entry.direction == "outbound", entry.hangup_reason == .mediaFailure,
+                   entry.answered_at_ms?.value == 0 {
+                    self?.pairingBannerMessage = "通话音频初始化失败，请重试"
+                }
             }
         }
 
@@ -166,6 +170,10 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             Task { @MainActor in
                 self?.signalingRttMs = rtt
             }
+        }
+
+        ws.isCallActiveProvider = { [weak callMgr] in
+            callMgr?.hasActiveCall ?? false
         }
 
         ws.onActiveNodeUpdated = { [weak self] label in
@@ -801,6 +809,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
                     var env = BridgeEnvelope(type: "call.answer")
                     env.call_answer = CallAnswerWire(call_id: session.callID, sdp_answer: answerSDP)
                     Task { @MainActor in
+                        guard self.webRTCClient.isCurrentCall(session.callID) else { return }
                         self.wsClient.send(env, queueIfOffline: true)
                     }
                 }
@@ -814,7 +823,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
     nonisolated public func callUIManagerDidRejectOrHangupCall(_ session: ActiveCallSession, wasAnswered: Bool) {
         Task { @MainActor in
-            webRTCClient.close()
+            webRTCClient.close(callID: session.callID)
             if wasAnswered || session.isOutgoing {
                 var env = BridgeEnvelope(type: "call.hangup")
                 env.call_hangup = CallHangupWire(call_id: session.callID, reason: .iosHangup)
@@ -829,18 +838,29 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
     nonisolated public func callUIManagerDidStartOutgoingCall(_ session: ActiveCallSession) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            // The UI's activeCall snapshot is updated asynchronously. Query the manager directly.
+            guard let self, self.callUIManager.hasOutgoingCall(session.callID) else { return }
             self.wsClient.ensureConnectedNow()
-            self.webRTCClient.createOffer(callID: session.callID, iceRestart: false) { [weak self] offerSDP in
-                guard let self else { return }
-                var env = BridgeEnvelope(type: "call.dial")
-                env.call_dial = CallDialWire(
-                    call_id: session.callID,
-                    sub_id: session.subID,
-                    callee_number: session.remoteNumber,
-                    sdp_offer: offerSDP
-                )
-                Task { @MainActor in
+            self.webRTCClient.createOffer(callID: session.callID) { [weak self] offerSDP in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    guard self.callUIManager.hasOutgoingCall(session.callID) else {
+                        self.webRTCClient.close(callID: session.callID)
+                        return
+                    }
+                    guard let offerSDP, !offerSDP.isEmpty, self.webRTCClient.isCurrentCall(session.callID) else {
+                        NSLog("AirCallAudio outgoingOffer=failed")
+                        self.webRTCClient.close(callID: session.callID)
+                        self.callUIManager.handleRemoteHangup(callID: session.callID, reason: .mediaFailure)
+                        return
+                    }
+                    var env = BridgeEnvelope(type: "call.dial")
+                    env.call_dial = CallDialWire(
+                        call_id: session.callID,
+                        sub_id: session.subID,
+                        callee_number: session.remoteNumber,
+                        sdp_offer: offerSDP
+                    )
                     self.wsClient.send(env, queueIfOffline: true)
                 }
             }
@@ -849,13 +869,13 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
     nonisolated public func callUIManagerDidToggleMute(_ muted: Bool, for session: ActiveCallSession) {
         Task { @MainActor in
-            webRTCClient.setMuted(muted || session.isOnHold)
+            webRTCClient.setMuted(muted, onHold: session.isOnHold, callID: session.callID)
         }
     }
 
     nonisolated public func callUIManagerDidToggleHold(_ onHold: Bool, for session: ActiveCallSession) {
         Task { @MainActor in
-            webRTCClient.setMuted(onHold || session.isMuted)
+            webRTCClient.setMuted(session.isMuted, onHold: onHold, callID: session.callID)
             var env = BridgeEnvelope(type: "call.hold")
             env.call_hold = CallHoldWire(call_id: session.callID, on_hold: onHold)
             wsClient.send(env, queueIfOffline: true)
@@ -874,6 +894,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
     nonisolated public func webRTCClient(_ client: WebRTCClient, didGenerateLocalCandidate candidate: RtcIceWire) {
         Task { @MainActor in
+            guard client.isCurrentCall(candidate.call_id) else { return }
             var env = BridgeEnvelope(type: "rtc.ice")
             env.rtc_ice = candidate
             wsClient.send(env)
@@ -882,6 +903,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
     nonisolated public func webRTCClient(_ client: WebRTCClient, didGenerateLocalSDP sdp: RtcSdpWire) {
         Task { @MainActor in
+            guard client.isCurrentCall(sdp.call_id) else { return }
             var env = BridgeEnvelope(type: "rtc.sdp")
             env.rtc_sdp = sdp
             // Queue ICE-Restart offers if WebSocket is concurrently transitioning Wi-Fi <-> 5G!
@@ -975,7 +997,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             if let serverCall = snap.active_call {
                 if serverCall.state == .parkingForIOS || serverCall.state == .iosRinging {
                     if let localCall = activeCall, localCall.callID != serverCall.call_id {
-                        webRTCClient.close()
+                        webRTCClient.close(callID: localCall.callID)
                         callUIManager.handleRemoteHangup(
                             callID: localCall.callID,
                             reason: localCall.connectedAt != nil ? .remoteHangup : .remoteCancel
@@ -994,10 +1016,10 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
                     if localCall.callID == serverCall.call_id, let st = serverCall.state {
                         callUIManager.handleRemoteCallStateChanged(callID: serverCall.call_id, state: st)
                         if st == .holding || st == .active {
-                            webRTCClient.setMuted((st == .holding) || localCall.isMuted)
+                            webRTCClient.setMuted(localCall.isMuted, onHold: st == .holding, callID: localCall.callID)
                         }
                     } else if localCall.callID != serverCall.call_id {
-                        webRTCClient.close()
+                        webRTCClient.close(callID: localCall.callID)
                         callUIManager.handleRemoteHangup(
                             callID: localCall.callID,
                             reason: localCall.connectedAt != nil ? .remoteHangup : .remoteCancel
@@ -1012,7 +1034,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
                     && localCall.connectedAt == nil
                     && Date().timeIntervalSince(localCall.startedAt) < 10.0
                 if !isBrandNewQueuedDial {
-                    webRTCClient.close()
+                    webRTCClient.close(callID: localCall.callID)
                     callUIManager.handleRemoteHangup(
                         callID: localCall.callID,
                         reason: localCall.connectedAt != nil ? .remoteHangup : .remoteCancel
@@ -1045,14 +1067,14 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         if let changed = env.call_state_changed, let st = changed.state {
             callUIManager.handleRemoteCallStateChanged(callID: changed.call_id, state: st)
             if st == .holding || st == .active {
-                webRTCClient.setMuted((st == .holding) || (activeCall?.isMuted ?? false))
+                webRTCClient.setMuted(activeCall?.isMuted ?? false, onHold: st == .holding, callID: changed.call_id)
             }
         }
 
         if let hold = env.call_hold {
             let held = hold.on_hold ?? false
             callUIManager.handleRemoteCallHold(callID: hold.call_id, onHold: held)
-            webRTCClient.setMuted(held || (activeCall?.isMuted ?? false))
+            webRTCClient.setMuted(activeCall?.isMuted ?? false, onHold: held, callID: hold.call_id)
         }
 
         if let hangup = env.call_hangup {
@@ -1060,17 +1082,19 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
                 callID: hangup.call_id,
                 reason: hangup.reason ?? .remoteHangup
             )
-            webRTCClient.close()
+            webRTCClient.close(callID: hangup.call_id)
         }
 
         if let sdp = env.rtc_sdp {
             switch sdp.sdp_type {
             case .offer:
+                guard webRTCClient.isCurrentCall(sdp.call_id) || activeCall?.callID == sdp.call_id else { return }
                 webRTCClient.acceptRemoteOfferAndCreateAnswer(callID: sdp.call_id, offerSDP: sdp.sdp) { [weak self] ans in
                     guard let self, let ans else { return }
                     var reply = BridgeEnvelope(type: "rtc.sdp")
                     reply.rtc_sdp = RtcSdpWire(call_id: sdp.call_id, sdp_type: .answer, sdp: ans)
                     Task { @MainActor in
+                        guard self.webRTCClient.isCurrentCall(sdp.call_id) else { return }
                         self.wsClient.send(reply)
                     }
                 }

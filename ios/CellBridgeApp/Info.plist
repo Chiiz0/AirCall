@@ -35,6 +35,13 @@
 	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>AirCall 仅在您点击扫码配对时使用相机识别自建服务器二维码 (cellbridge://enroll)。</string>
 	<key>NSContactsUsageDescription</key>

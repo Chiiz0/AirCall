@@ -164,7 +164,6 @@ public final class LiveCommunicationKitAdapter: NSObject, CallUIAdapter, Convers
         stateLock.lock()
         pendingEndByUUID.removeAll()
         stateLock.unlock()
-        ManualAudioSessionController.shared.handleProviderDidReset()
         eventsDelegate?.callUIAdapterDidReset(self)
     }
 
@@ -205,12 +204,10 @@ public final class LiveCommunicationKitAdapter: NSObject, CallUIAdapter, Convers
     }
 
     public func conversationManager(_ manager: ConversationManager, didActivate audioSession: AVAudioSession) {
-        ManualAudioSessionController.shared.handleSystemDidActivate(audioSession)
         eventsDelegate?.callUIAdapter(self, didActivateAudioSession: audioSession)
     }
 
     public func conversationManager(_ manager: ConversationManager, didDeactivate audioSession: AVAudioSession) {
-        ManualAudioSessionController.shared.handleSystemDidDeactivate(audioSession)
         eventsDelegate?.callUIAdapter(self, didDeactivateAudioSession: audioSession)
     }
 }

@@ -30,10 +30,19 @@ public struct OnePlusMonitorView: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(state.sims) { sim in
+                            let slotNum = Int((sim.slot_index ?? 0) + 1)
+                            let carrier = (sim.carrier_name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+                                $0.isEmpty ? nil : $0
+                            } ?? "卡\(slotNum)"
                             VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text(sim.displayLabel)
+                                HStack(spacing: 8) {
+                                    Text("\(slotNum)")
+                                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                                        .frame(width: 17, height: 15)
+                                        .background(Color.primary.opacity(0.1), in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                                    Text(carrier)
                                         .font(.headline)
+                                        .lineLimit(1)
                                     Spacer()
                                     Text(sim.in_service == true ? (sim.network_type ?? "5G NR") : "无服务")
                                         .font(.caption.weight(.bold))

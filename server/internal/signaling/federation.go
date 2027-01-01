@@ -249,7 +249,11 @@ func (h *Hub) dialClusterPeer(ctx context.Context, peerURL string) (*websocket.C
 	if err != nil {
 		return nil, err
 	}
-	pool := x509.NewCertPool()
+	// Trust both public system CAs (e.g. Let's Encrypt ISRG Root X1) and the private CellBridge Root CA.
+	pool, sysErr := x509.SystemCertPool()
+	if sysErr != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
 	if !pool.AppendCertsFromPEM(h.cfg.Cluster.CAPEM) {
 		return nil, errors.New("invalid cluster CA PEM")
 	}

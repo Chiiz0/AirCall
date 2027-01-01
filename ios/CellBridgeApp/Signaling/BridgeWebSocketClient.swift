@@ -10,6 +10,7 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
     public var onConnectionStateChanged: (@Sendable (Bool) -> Void)?
     public var onPingRTTUpdated: (@Sendable (Int) -> Void)?
     public var onActiveNodeUpdated: (@Sendable (String) -> Void)?
+    public var isCallActiveProvider: (@Sendable () -> Bool)?
 
     private let lock = NSLock()
     private var session: URLSession?
@@ -17,6 +18,9 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
     private var isStarted: Bool = false
     private var isConnected: Bool = false
     private var isRacingEndpoints: Bool = false
+    private var activeRawEndpoint: String = ""
+    private var activeEndpointRttMs: Int = Int.max
+    private var postBootOptimizeScheduled: Bool = false
     private var rrFallbackIndex: Int = 0
     private var lastInboundAt: Date = .distantPast
     private var retryAttempt: Int = 0
@@ -54,6 +58,7 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
             guard let self, path.status == .satisfied else { return }
             let orderedPrimary = path.availableInterfaces
                 .filter { $0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet }
+                .filter { path.usesInterfaceType($0.type) }
                 .map { "\($0.type):\($0.name)" }
                 .joined(separator: ">")
             self.handleSatisfiedNetworkPath(signature: orderedPrimary)
@@ -236,6 +241,7 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
     }
 
     private func connectInternal() {
+        let inCall = isCallActiveProvider?() == true
         lock.lock()
         guard isStarted, wsTask == nil, !isRacingEndpoints else {
             lock.unlock()
@@ -247,8 +253,11 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
             return
         }
 
-        if endpoints.count == 1 {
-            let raw = endpoints[0]
+        // The active relay owns this leg's ICE session. Retry it before racing
+        // other nodes, which may know about the call but not its PeerConnection.
+        let preferActive = inCall && retryAttempt <= 1 && endpoints.contains(activeRawEndpoint)
+        if endpoints.count == 1 || preferActive {
+            let raw = preferActive ? activeRawEndpoint : endpoints[0]
             lock.unlock()
             let hostLabel = SharedKeychain.normalizeEnrollServerBaseURL(raw)
                 .replacingOccurrences(of: "https://", with: "")
@@ -266,53 +275,76 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
         }
     }
 
+    private struct EndpointRaceResult: Sendable {
+        let wss: String
+        let rttMs: Int
+        let label: String
+    }
+
+    private func probeEndpointPureRTT(ep: String) async -> EndpointRaceResult? {
+        guard let res = await SharedKeychain.probeEndpointPureRTT(wssEndpoint: ep, timeoutSeconds: 4.5) else {
+            return nil
+        }
+        return EndpointRaceResult(wss: ep, rttMs: res.rttMs, label: res.label)
+    }
+
     private func raceAndConnect(endpoints: [String]) async {
-        guard let probeSession = self.session else {
+        guard self.session != nil else {
             finishRaceWithNoSession()
             return
         }
 
-        let winner: (wss: String, rttMs: Int, label: String)? = await withTaskGroup(
-            of: (String, Int, String)?.self
-        ) { group in
+        let winner: EndpointRaceResult? = await withTaskGroup(of: EndpointRaceResult?.self) { group in
             for ep in endpoints {
-                group.addTask {
-                    let base = SharedKeychain.normalizeEnrollServerBaseURL(ep)
-                    guard !base.isEmpty, let url = URL(string: base + "/healthz") else { return nil }
-                    var req = URLRequest(url: url)
-                    req.timeoutInterval = 1.8
-                    let t0 = ContinuousClock.now
-                    do {
-                        let (data, resp) = try await probeSession.data(for: req)
-                        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                            return nil
-                        }
-                        let elapsed = t0.duration(to: ContinuousClock.now)
-                        let rtt = max(1, Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
-                        let hostPort = base
-                            .replacingOccurrences(of: "https://", with: "")
-                            .replacingOccurrences(of: "http://", with: "")
-                        var nodeID = ""
-                        if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                           let nid = obj["node_id"] as? String {
-                            nodeID = nid
-                        }
-                        let label = nodeID.isEmpty ? "\(hostPort) (\(rtt)ms)" : "\(nodeID)@\(hostPort) (\(rtt)ms)"
-                        return (ep, rtt, label)
-                    } catch {
-                        return nil
-                    }
+                group.addTask { [weak self] in
+                    guard let self else { return nil }
+                    return await self.probeEndpointPureRTT(ep: ep)
                 }
             }
 
-            for await result in group {
-                if let res = result {
-                    // Happy-Eyeballs: cancel slower cross-border probe immediately once fastest regional node wins!
-                    group.cancelAll()
-                    return (res.0, res.1, res.2)
+            var collected: [EndpointRaceResult] = []
+            var finishedCount = 0
+            let total = endpoints.count
+
+            while let next = await group.next() {
+                finishedCount += 1
+                if let res = next {
+                    collected.append(res)
+                    if collected.count == 1 && finishedCount < total {
+                        // First node succeeded! Give sibling regional node(s) a 1400ms grace window
+                        // so a node with slower cold DNS/tunnel warmup but 4x lower wire RTT (e.g. Malaysia -> Global 42ms
+                        // vs Malaysia -> CN 185ms) finishes its warm+RTT probe and wins deterministically on cold launch.
+                        let graceTask = Task {
+                            try? await Task.sleep(for: .milliseconds(1400))
+                        }
+                        let raceNext: EndpointRaceResult?? = await withTaskGroup(of: EndpointRaceResult??.self) { inner in
+                            inner.addTask {
+                                await graceTask.value
+                                return .none
+                            }
+                            while finishedCount < total {
+                                if let sibling = await group.next() {
+                                    finishedCount += 1
+                                    if let valid = sibling {
+                                        graceTask.cancel()
+                                        return .some(valid)
+                                    }
+                                } else {
+                                    break
+                                }
+                            }
+                            graceTask.cancel()
+                            return .none
+                        }
+                        if let maybeRes = raceNext, let validSibling = maybeRes {
+                            collected.append(validSibling)
+                        }
+                        break
+                    }
                 }
             }
-            return nil
+            group.cancelAll()
+            return collected.min(by: { $0.rttMs < $1.rttMs })
         }
 
         completeEndpointRace(winner: winner, endpoints: endpoints)
@@ -325,7 +357,7 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
     }
 
     private func completeEndpointRace(
-        winner: (wss: String, rttMs: Int, label: String)?,
+        winner: EndpointRaceResult?,
         endpoints: [String]
     ) {
         lock.lock()
@@ -336,21 +368,108 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
         }
         let chosenRaw: String
         let chosenSummary: String
+        let usedFallback: Bool
         if let winner {
             chosenRaw = winner.wss
             chosenSummary = winner.label
+            activeEndpointRttMs = winner.rttMs
+            usedFallback = false
+            SharedKeychain.lastBestWSSEndpoint = winner.wss
         } else {
-            let idx = rrFallbackIndex % endpoints.count
-            rrFallbackIndex += 1
-            chosenRaw = endpoints[idx]
+            usedFallback = true
+            activeEndpointRttMs = Int.max
+            let cachedBest = SharedKeychain.lastBestWSSEndpoint
+            if !cachedBest.isEmpty,
+               let matched = endpoints.first(where: {
+                   SharedKeychain.normalizeEnrollServerBaseURL($0).caseInsensitiveCompare(
+                       SharedKeychain.normalizeEnrollServerBaseURL(cachedBest)
+                   ) == .orderedSame
+               }) {
+                chosenRaw = matched
+            } else {
+                let idx = rrFallbackIndex % endpoints.count
+                rrFallbackIndex += 1
+                chosenRaw = endpoints[idx]
+            }
             let hostPort = SharedKeychain.normalizeEnrollServerBaseURL(chosenRaw)
                 .replacingOccurrences(of: "https://", with: "")
                 .replacingOccurrences(of: "http://", with: "")
-            chosenSummary = "\(hostPort) (故障切换)"
+            chosenSummary = "\(hostPort) (重连恢复)"
+        }
+        let shouldScheduleRecheck = endpoints.count >= 2 && (usedFallback || !postBootOptimizeScheduled)
+        if shouldScheduleRecheck {
+            postBootOptimizeScheduled = true
         }
         lock.unlock()
 
         openWebSocket(rawEndpoint: chosenRaw, nodeSummary: chosenSummary)
+
+        if shouldScheduleRecheck {
+            scheduleBackgroundOptimalNodeRecheck(delaySeconds: usedFallback ? 3.5 : 5.5)
+        }
+    }
+
+    /// Quietly verifies regional node optimality once cold-boot VPN/PacketTunnel routes have settled,
+    /// seamlessly migrating to a >=30ms faster regional node when idle (no active phone call).
+    private func scheduleBackgroundOptimalNodeRecheck(delaySeconds: Double) {
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delaySeconds))
+            guard let self, self.session != nil else { return }
+            if self.isCallActiveProvider?() == true { return }
+
+            let endpoints = SharedKeychain.configuredWSSURLs()
+            guard endpoints.count >= 2 else { return }
+
+            var results: [EndpointRaceResult] = []
+            await withTaskGroup(of: EndpointRaceResult?.self) { group in
+                for ep in endpoints {
+                    group.addTask { [weak self] in
+                        guard let self else { return nil }
+                        return await self.probeEndpointPureRTT(ep: ep)
+                    }
+                }
+                for await res in group {
+                    if let res { results.append(res) }
+                }
+            }
+            guard let best = results.min(by: { $0.rttMs < $1.rttMs }) else { return }
+            if self.isCallActiveProvider?() == true { return }
+            self.applyOptimalNodeRecheckResult(best)
+        }
+    }
+
+    private func applyOptimalNodeRecheckResult(_ best: EndpointRaceResult) {
+        lock.lock()
+        let curRaw = activeRawEndpoint
+        let curRtt = activeEndpointRttMs
+        let connectedNow = isConnected && isStarted
+        let sameNode = !curRaw.isEmpty &&
+            SharedKeychain.normalizeEnrollServerBaseURL(curRaw).caseInsensitiveCompare(
+                SharedKeychain.normalizeEnrollServerBaseURL(best.wss)
+            ) == .orderedSame
+        if sameNode {
+            activeEndpointRttMs = best.rttMs
+            lock.unlock()
+            SharedKeychain.lastBestWSSEndpoint = best.wss
+            onActiveNodeUpdated?(best.label)
+            return
+        }
+        let meaningfullyFaster = connectedNow && (curRtt == Int.max || best.rttMs + 30 < curRtt)
+        if !meaningfullyFaster {
+            lock.unlock()
+            return
+        }
+        let oldTask = wsTask
+        wsTask = nil
+        isConnected = false
+        pingTimer?.cancel()
+        pingTimer = nil
+        activeEndpointRttMs = best.rttMs
+        lock.unlock()
+
+        SharedKeychain.lastBestWSSEndpoint = best.wss
+        oldTask?.cancel(with: .goingAway, reason: nil)
+        openWebSocket(rawEndpoint: best.wss, nodeSummary: best.label)
     }
 
     private func openWebSocket(rawEndpoint: String, nodeSummary: String) {
@@ -370,6 +489,7 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
 
         let task = session?.webSocketTask(with: request)
         self.wsTask = task
+        self.activeRawEndpoint = rawEndpoint
         lock.unlock()
 
         onActiveNodeUpdated?(nodeSummary)
@@ -384,6 +504,10 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
             switch result {
             case .success(let message):
                 self.lock.lock()
+                guard task === self.wsTask else {
+                    self.lock.unlock()
+                    return
+                }
                 self.lastInboundAt = Date()
                 self.lock.unlock()
 
@@ -575,16 +699,21 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
         }
 
         SecTrustSetAnchorCertificates(serverTrust, customAnchors as CFArray)
-        // 1. First evaluate standard SSL policy (honors both pinned Root CA and public Let's Encrypt CAs when SAN matches).
+        // 1. Evaluate strictly against pinned private Root CA first (bypasses public-CA CT/SCT checks on iOS).
+        SecTrustSetAnchorCertificatesOnly(serverTrust, true)
+        if SecTrustEvaluateWithError(serverTrust, nil) {
+            completionHandler(.useCredential, URLCredential(trust: serverTrust))
+            return
+        }
+
+        // 2. Also allow system CAs (e.g. Let's Encrypt migration while old private CA is still stored).
         SecTrustSetAnchorCertificatesOnly(serverTrust, false)
         if SecTrustEvaluateWithError(serverTrust, nil) {
             completionHandler(.useCredential, URLCredential(trust: serverTrust))
             return
         }
 
-        // 2. Self-hosted private PKI (including multi-year auto-bootstrapped leaf certs > 825 days, home NAS NAT IPs,
-        // or DDNS/Tailscale endpoints): evaluate BasicX509 directly on `serverTrust` anchored strictly to the user's
-        // pinned Root CA (`AnchorCertificatesOnly = true`) so Network.framework / BoringSSL accepts `URLCredential(trust: serverTrust)`.
+        // 3. Self-hosted private PKI fallback (raw LAN/NAT IP without SAN).
         SecTrustSetPolicies(serverTrust, SecPolicyCreateBasicX509())
         SecTrustSetAnchorCertificates(serverTrust, customAnchors as CFArray)
         SecTrustSetAnchorCertificatesOnly(serverTrust, true)

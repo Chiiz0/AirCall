@@ -418,6 +418,15 @@ class CellBridgeUnitTests {
     }
 
     @Test
+    fun missingSimDoesNotDialAnotherSubscription() {
+        assertNull(DualSimTelecomController.selectBestHandleIndex(2, "", 1, 2, listOf("1" to 1)))
+        assertNull(DualSimTelecomController.selectBestHandleIndex(2, "", 1, 2,
+            listOf("sub_2" to 1, "sub_3" to 3)))
+        assertEquals(1, DualSimTelecomController.selectBestHandleIndex(2, "", 1, 2,
+            listOf("first" to 1, "second" to 2)))
+    }
+
+    @Test
     fun testSmsSubIdFallbackCarrierTpStatusAndDualSimWifiNetworkType() {
         // 1. Stale default subId=1 falls back cleanly when active SIMs have subIds [3, 5] after SIM swaps
         assertEquals(3, DualSimSmsSender.selectEffectiveSmsSubId(requestedSubId = 1, activeSubIds = listOf(3, 5), systemDefaultSmsSubId = 3))

@@ -64,7 +64,6 @@ public final class ManualAudioSessionController: @unchecked Sendable {
     public func handleSystemDidActivate(_ audioSession: AVAudioSession) {
         lock.lock()
         let speakerOn = desiredSpeakerphone
-        defer { lock.unlock() }
 
         #if canImport(WebRTC)
         let rtcAudioSession = RTCAudioSession.sharedInstance()
@@ -87,13 +86,14 @@ public final class ManualAudioSessionController: @unchecked Sendable {
         try? audioSession.overrideOutputAudioPort(speakerOn ? .speaker : .none)
         #endif
         isCallAudioActive = true
+        lock.unlock()
+        logAudioRoute("didActivate")
     }
 
     /// Invoked IMMEDIATELY inside `CXProviderDelegate.provider(_:didDeactivate:)`
     /// or `ConversationManagerDelegate.conversationManager(_:didDeactivate:)`.
     public func handleSystemDidDeactivate(_ audioSession: AVAudioSession) {
         lock.lock()
-        defer { lock.unlock() }
 
         isCallAudioActive = false
         desiredSpeakerphone = false
@@ -102,17 +102,27 @@ public final class ManualAudioSessionController: @unchecked Sendable {
         rtcAudioSession.isAudioEnabled = false
         rtcAudioSession.audioSessionDidDeactivate(audioSession)
         #endif
+        lock.unlock()
+        logAudioRoute("didDeactivate")
     }
 
     /// Invoked if `CXProvider` or `ConversationManager` resets (`callservicesd` / `mediaserverd` restart).
     public func handleProviderDidReset() {
         lock.lock()
-        defer { lock.unlock() }
         isCallAudioActive = false
         desiredSpeakerphone = false
         #if canImport(WebRTC)
         RTCAudioSession.sharedInstance().isAudioEnabled = false
         #endif
+        lock.unlock()
+        logAudioRoute("reset")
+    }
+
+    private func logAudioRoute(_ event: String) {
+        let session = AVAudioSession.sharedInstance()
+        let outputs = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+        NSLog("AirCallAudio %@ output=%@ volume=%.2f rate=%.0f", event,
+              outputs.isEmpty ? "none" : outputs, session.outputVolume, session.sampleRate)
     }
 
     public func setSpeakerphone(_ enabled: Bool) {
@@ -150,12 +160,14 @@ public final class ManualAudioSessionController: @unchecked Sendable {
             #else
             try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.none)
             #endif
+            logAudioRoute("routeChanged")
             onSpeakerStateChanged?(false)
             return
         }
         lock.unlock()
 
         if active {
+            logAudioRoute("routeChanged")
             let speakerActiveNow = AVAudioSession.sharedInstance().currentRoute.outputs.contains {
                 $0.portType == .builtInSpeaker
             }
@@ -173,17 +185,16 @@ public final class ManualAudioSessionController: @unchecked Sendable {
         let active = isCallAudioActive
         let speakerOn = desiredSpeakerphone
         lock.unlock()
-        // Strictly honor manual audio lock: only re-enable WebRTC audio if CallKit / LiveCommunicationKit
-        // still holds an activated call audio session (`didActivate` fired and `didDeactivate` has not).
+        // Restore routing only. The system's didActivate callback exclusively enables WebRTC audio.
         guard active else { return }
         #if canImport(WebRTC)
         let rtcAudioSession = RTCAudioSession.sharedInstance()
         rtcAudioSession.lockForConfiguration()
         try? rtcAudioSession.overrideOutputAudioPort(speakerOn ? .speaker : .none)
         rtcAudioSession.unlockForConfiguration()
-        rtcAudioSession.isAudioEnabled = true
         #else
         try? AVAudioSession.sharedInstance().overrideOutputAudioPort(speakerOn ? .speaker : .none)
         #endif
+        logAudioRoute("interruptionEnded")
     }
 }

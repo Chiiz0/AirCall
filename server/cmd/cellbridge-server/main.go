@@ -774,6 +774,32 @@ func ensurePeerCertExists(certsDir string, nodeID string) {
 	_ = os.WriteFile(peerKeyPath, pKey, 0o600)
 }
 
+func ensureServerLeafCompliant(certsDir string, hosts []string, log *slog.Logger) {
+	srvCertPath := filepath.Join(certsDir, "server.crt")
+	srvKeyPath := filepath.Join(certsDir, "server.key")
+	existingPEM, _ := os.ReadFile(srvCertPath)
+	if !signaling.NeedsServerLeafRenewal(existingPEM, hosts) {
+		return
+	}
+	caPEM, err1 := os.ReadFile(filepath.Join(certsDir, "ca.crt"))
+	caKey, err2 := os.ReadFile(filepath.Join(certsDir, "ca.key"))
+	if err1 != nil || err2 != nil {
+		return
+	}
+	freshCert, freshKey, err := signaling.MintServerLeafCert(caPEM, caKey, hosts)
+	if err != nil {
+		log.Warn("Failed renewing server TLS leaf certificate", "err", err)
+		return
+	}
+	if err := os.WriteFile(srvCertPath, freshCert, 0o644); err != nil {
+		return
+	}
+	if err := os.WriteFile(srvKeyPath, freshKey, 0o600); err != nil {
+		return
+	}
+	log.Info("Rotated server TLS 1.3 leaf certificate (45-day Apple SC-081v3 SSL compliant, same Root CA)", "hosts", hosts)
+}
+
 func ensureAutoBootstrap(dataDir string, hosts []string, log *slog.Logger) (*autoBootCredentials, string, error) {
 	certsDir := filepath.Join(dataDir, "certs")
 	metaPath := filepath.Join(certsDir, "auto-credentials.json")
@@ -781,6 +807,7 @@ func ensureAutoBootstrap(dataDir string, hosts []string, log *slog.Logger) (*aut
 		var loaded autoBootCredentials
 		if json.Unmarshal(raw, &loaded) == nil && loaded.SMSAESKeyB64 != "" {
 			ensurePeerCertExists(certsDir, envOr("CELLBRIDGE_NODE_ID", "primary"))
+			ensureServerLeafCompliant(certsDir, hosts, log)
 			return &loaded, certsDir, nil
 		}
 	}
@@ -883,6 +910,8 @@ func runServer(args []string) error {
 	}
 
 	var fallbackIOSJWT string
+	var autoRenewCertsDir string
+	var autoRenewHosts []string
 	if *tlsCert == "" && !*insecureWS && *autoInit {
 		hosts := []string{"localhost", "127.0.0.1"}
 		for _, lanIP := range detectLocalIPv4s() {
@@ -892,12 +921,14 @@ func runServer(args []string) error {
 			hosts = append(hosts, *publicIP)
 		}
 		if *publicHost != "" {
-			hosts = append(hosts, *publicHost)
+			hosts = append(hosts, strings.Split(*publicHost, ":")[0])
 		}
 		creds, certsDir, err := ensureAutoBootstrap(*dataDir, hosts, log)
 		if err != nil {
 			return fmt.Errorf("auto-init bootstrap: %w", err)
 		}
+		autoRenewCertsDir = certsDir
+		autoRenewHosts = hosts
 		*tlsCert = filepath.Join(certsDir, "server.crt")
 		*tlsKey = filepath.Join(certsDir, "server.key")
 		*tlsClientCA = filepath.Join(certsDir, "ca.crt")
@@ -1178,6 +1209,22 @@ func runServer(args []string) error {
 	}
 
 	errCh := make(chan error, 1)
+	stopAutoRenew := make(chan struct{})
+	defer close(stopAutoRenew)
+	if autoRenewCertsDir != "" && len(autoRenewHosts) > 0 {
+		go func() {
+			ticker := time.NewTicker(12 * time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopAutoRenew:
+					return
+				case <-ticker.C:
+					ensureServerLeafCompliant(autoRenewCertsDir, autoRenewHosts, log)
+				}
+			}
+		}()
+	}
 	go func() {
 		if *tlsCert != "" && *tlsKey != "" {
 			// Always use VerifyClientCertIfGiven on the shared :8443 TLS listener so iOS Ed25519 JWT (/ws?role=ios),

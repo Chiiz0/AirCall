@@ -65,6 +65,7 @@ class SignalingClient(
     private val context: Context,
     private val onEnvelopeReceived: (Envelope) -> Unit,
     private val onConnectionChanged: (Boolean) -> Unit,
+    private val isCallActive: () -> Boolean = { false },
     private val onNetworkHandoff: (() -> Unit)? = null
 ) {
 
@@ -141,6 +142,20 @@ class SignalingClient(
                 }
                 reevaluateFasterRegionalNodeOnRouteChange()
             }
+        }
+    }
+
+    // Serialize Telecom callbacks with remote dial/hangup. This also keeps HAL
+    // mode changes and WebRTC teardown off the InCallService main thread.
+    internal fun dispatchCallEvent(block: () -> Unit) {
+        if (!started.get()) return
+        try {
+            inboundDispatchExecutor.execute {
+                if (started.get()) runCatching(block)
+                    .onFailure { Log.e(TAG, "Call event failed", it) }
+            }
+        } catch (e: java.util.concurrent.RejectedExecutionException) {
+            if (started.get()) throw e
         }
     }
 
@@ -261,6 +276,7 @@ class SignalingClient(
         val ecs = ExecutorCompletionService<EndpointProbeWinner?>(raceExecutor)
         val inFlightCalls = ConcurrentHashMap.newKeySet<okhttp3.Call>()
         val nodeIdRegex = Regex(""""node_id"\s*:\s*"([^"]+)"""")
+        val nodeRegionRegex = Regex(""""node_region"\s*:\s*"([^"]+)"""")
 
         for (ep in endpoints) {
             ecs.submit(Callable {
@@ -268,52 +284,96 @@ class SignalingClient(
                 if (baseUrl.isEmpty()) return@Callable null
                 val isTls = baseUrl.startsWith("https://", ignoreCase = true)
                 val probeClient = getOrCreateOkHttpClient(isTls).newBuilder()
-                    .connectTimeout(1800, TimeUnit.MILLISECONDS)
-                    .readTimeout(1800, TimeUnit.MILLISECONDS)
-                    .callTimeout(1900, TimeUnit.MILLISECONDS)
+                    .connectTimeout(3200, TimeUnit.MILLISECONDS)
+                    .readTimeout(2500, TimeUnit.MILLISECONDS)
+                    .callTimeout(3800, TimeUnit.MILLISECONDS)
                     .build()
                 val req = Request.Builder().url("$baseUrl/healthz").get().build()
-                val call = probeClient.newCall(req)
-                inFlightCalls.add(call)
-                val t0 = System.currentTimeMillis()
+                val warmCall = probeClient.newCall(req)
+                inFlightCalls.add(warmCall)
                 try {
-                    call.execute().use { resp ->
-                        if (!resp.isSuccessful) return@Callable null
-                        val rtt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
-                        val body = resp.body?.string().orEmpty()
-                        val nodeId = nodeIdRegex.find(body)?.groupValues?.get(1)?.trim().orEmpty()
-                        val hostPort = baseUrl.substringAfter("://")
-                        val label = if (nodeId.isNotEmpty()) "$nodeId@$hostPort (${rtt}ms)" else "$hostPort (${rtt}ms)"
-                        EndpointProbeWinner(ep, rtt, label)
+                    val tCold = System.currentTimeMillis()
+                    var body = ""
+                    val warmOk = warmCall.execute().use { resp ->
+                        body = resp.body?.string().orEmpty()
+                        resp.isSuccessful
                     }
+                    inFlightCalls.remove(warmCall)
+                    if (!warmOk) return@Callable null
+                    val coldMs = (System.currentTimeMillis() - tCold).coerceAtLeast(1L)
+
+                    // Measure pure 1-RTT wire latency on the warm TLS 1.3 connection pool
+                    val rttCall = probeClient.newCall(req)
+                    inFlightCalls.add(rttCall)
+                    val t0 = System.currentTimeMillis()
+                    val pureRtt = runCatching {
+                        rttCall.execute().use { resp2 ->
+                            if (resp2.isSuccessful) {
+                                body = resp2.body?.string().orEmpty()
+                                (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                            } else {
+                                coldMs
+                            }
+                        }
+                    }.getOrDefault(coldMs)
+                    inFlightCalls.remove(rttCall)
+
+                    val nodeId = nodeIdRegex.find(body)?.groupValues?.get(1)?.trim().orEmpty()
+                    val nodeRegion = nodeRegionRegex.find(body)?.groupValues?.get(1)?.trim().orEmpty().ifEmpty { nodeId }
+                    val hostPort = baseUrl.substringAfter("://")
+                    val regionTitle = when (nodeRegion.lowercase()) {
+                        "cn", "china" -> "国内节点"
+                        "global", "intl", "overseas" -> "国际节点"
+                        else -> nodeId.ifEmpty { "节点" }
+                    }
+                    val label = "$regionTitle · $hostPort (${pureRtt}ms)"
+                    EndpointProbeWinner(ep, pureRtt, label)
                 } catch (_: Throwable) {
                     null
                 } finally {
-                    inFlightCalls.remove(call)
+                    inFlightCalls.remove(warmCall)
                 }
             })
         }
 
-        var winner: EndpointProbeWinner? = null
-        for (k in endpoints.indices) {
-            val res = runCatching { ecs.poll(2000L, TimeUnit.MILLISECONDS)?.get() }.getOrNull()
-            if (res != null) {
-                winner = res
-                break
+        val collected = mutableListOf<EndpointProbeWinner>()
+        var remaining = endpoints.size
+        val first = runCatching { ecs.poll(3900L, TimeUnit.MILLISECONDS)?.get() }.getOrNull()
+        remaining--
+        if (first != null) {
+            collected.add(first)
+            // Short 650ms grace window so sibling regional node with slower cold DNS but far lower pure RTT wins cleanly
+            val deadline = System.currentTimeMillis() + 650L
+            while (remaining > 0) {
+                val waitMs = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
+                val pollRes = ecs.poll(waitMs, TimeUnit.MILLISECONDS) ?: break
+                remaining--
+                runCatching { pollRes.get() }.getOrNull()?.let { collected.add(it) }
+            }
+        } else {
+            while (remaining > 0) {
+                val pollRes = ecs.poll(2000L, TimeUnit.MILLISECONDS) ?: break
+                remaining--
+                val candidate = runCatching { pollRes.get() }.getOrNull()
+                if (candidate != null) {
+                    collected.add(candidate)
+                    break
+                }
             }
         }
-        // Happy-Eyeballs: immediately cancel slower cross-border probe once the fastest regional node responds!
         for (c in inFlightCalls) {
             runCatching { c.cancel() }
         }
-        return winner
+        return collected.minByOrNull { it.rttMs }
     }
 
     private fun reevaluateFasterRegionalNodeOnRouteChange() {
+        if (isCallActive()) return
         val endpoints = config.configuredWsEndpoints()
         if (endpoints.size < 2) return
         scope.launch {
             val winner = raceFastestEndpoint(endpoints) ?: return@launch
+            if (isCallActive()) return@launch
             val curBase = GatewayConfig.normalizeEnrollServerBaseUrl(activeEndpointUrl)
             val winBase = GatewayConfig.normalizeEnrollServerBaseUrl(winner.wsUrl)
             val curRtt = lastRttMs.get()
@@ -331,6 +391,11 @@ class SignalingClient(
         val endpoints = config.configuredWsEndpoints()
         if (endpoints.isEmpty()) return
 
+        // The current relay owns the PeerConnection and the ICE credentials.
+        if (isCallActive() && retryAttempt <= 1 && activeEndpointUrl.isNotBlank()) {
+            openWebSocketToUrl(activeEndpointUrl, activeNodeSummary)
+            return
+        }
         if (endpoints.size == 1) {
             val hostPort = GatewayConfig.normalizeEnrollServerBaseUrl(endpoints[0]).substringAfter("://")
             openWebSocketToUrl(endpoints[0], hostPort)
@@ -601,6 +666,10 @@ class SignalingClient(
             if (caPem.isNotBlank() || (clientCertPem.isNotBlank() && clientKeyPem.isNotBlank())) {
                 val cf = CertificateFactory.getInstance("X.509")
 
+                val systemTm = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                    init(null as KeyStore?)
+                }.trustManagers.filterIsInstance<X509TrustManager>().first()
+
                 val trustManager: X509TrustManager = if (caPem.isNotBlank()) {
                     val caCert = cf.generateCertificate(
                         ByteArrayInputStream(caPem.toByteArray(Charsets.UTF_8))
@@ -609,15 +678,26 @@ class SignalingClient(
                         load(null, null)
                         setCertificateEntry("ca", caCert)
                     }
-                    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                    val pinnedTm = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
                         init(trustStore)
+                    }.trustManagers.filterIsInstance<X509TrustManager>().first()
+                    // Trust both the pinned CellBridge Root CA and public system CAs (e.g. Let's Encrypt ISRG Root X1).
+                    object : X509TrustManager {
+                        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                            pinnedTm.checkClientTrusted(chain, authType)
+                        }
+                        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                            try {
+                                pinnedTm.checkServerTrusted(chain, authType)
+                            } catch (_: Exception) {
+                                systemTm.checkServerTrusted(chain, authType)
+                            }
+                        }
+                        override fun getAcceptedIssuers(): Array<X509Certificate> =
+                            pinnedTm.acceptedIssuers + systemTm.acceptedIssuers
                     }
-                    tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
                 } else {
-                    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
-                        init(null as KeyStore?)
-                    }
-                    tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+                    systemTm
                 }
 
                 var keyManagers: Array<KeyManager>? = null

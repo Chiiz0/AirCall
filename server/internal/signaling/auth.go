@@ -334,6 +334,12 @@ type MTLSBundle struct {
 	SMSAESKeyB64     string
 }
 
+// AppleCompliantServerLeafValidity keeps auto-minted TLS 1.3 server leaf certificates <= 45 days so they satisfy
+// every phase of Apple Root Program / CA-Browser Forum Ballot SC-081v3 kSecPolicyAppleSSL limits (398d -> 200d in
+// 2026 -> 100d in 2027 -> 47d in 2029; iOS 27+ rejects >200d/100d leaves with errSecCertificateValidityPeriodTooLong = -67901).
+// Long-running self-hosted servers hot-rotate server.crt automatically from ca.crt + ca.key every 30 days with zero downtime.
+const AppleCompliantServerLeafValidity = 45 * 24 * time.Hour
+
 // GenerateSecurityBundle generates a self-contained ECDSA P-256 mTLS PKI (100% compatible with ColorOS Android KeyStore,
 // Apple URLSession, and Go TLS 1.3), an Ed25519 iOS JWT keypair, and a 32-byte AES-256-GCM SMS key.
 func GenerateSecurityBundle(hosts []string) (*MTLSBundle, error) {
@@ -364,7 +370,6 @@ func GenerateSecurityBundle(hosts []string) (*MTLSBundle, error) {
 		return nil, err
 	}
 
-	// Server TLS 1.3 leaf cert (ECDSA P-256)
 	srvPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -373,7 +378,7 @@ func GenerateSecurityBundle(hosts []string) (*MTLSBundle, error) {
 		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: "cellbridge-server"},
 		NotBefore:    now,
-		NotAfter:     now.Add(5 * 365 * 24 * time.Hour),
+		NotAfter:     now.Add(AppleCompliantServerLeafValidity),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
@@ -536,7 +541,7 @@ func MintServerLeafCert(caCertPEM, caKeyPEM []byte, hosts []string) (fullChainPE
 		SerialNumber: new(big.Int).SetBytes(serialBytes),
 		Subject:      pkix.Name{CommonName: "cellbridge-server"},
 		NotBefore:    now,
-		NotAfter:     now.Add(5 * 365 * 24 * time.Hour),
+		NotAfter:     now.Add(AppleCompliantServerLeafValidity),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
@@ -569,6 +574,48 @@ func MintServerLeafCert(caCertPEM, caKeyPEM []byte, hosts []string) (fullChainPE
 	fullChain = append(fullChain, leafPEM...)
 	fullChain = append(fullChain, caCertPEM...)
 	return fullChain, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: srvKeyBytes}), nil
+}
+
+// NeedsServerLeafRenewal reports whether an existing server.crt leaf certificate is missing required SANs,
+// expires within 15 days, or exceeds Apple's SC-081v3 kSecPolicyAppleSSL maximum leaf validity window (<= 46 days).
+func NeedsServerLeafRenewal(certPEM []byte, requiredHosts []string) bool {
+	block, _ := pem.Decode(certPEM)
+	if block == nil || len(block.Bytes) == 0 {
+		return true
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return true
+	}
+	validitySpan := leaf.NotAfter.Sub(leaf.NotBefore)
+	if validitySpan > 46*24*time.Hour {
+		return true
+	}
+	if time.Until(leaf.NotAfter) < 15*24*time.Hour {
+		return true
+	}
+	dnsSet := make(map[string]bool, len(leaf.DNSNames))
+	for _, d := range leaf.DNSNames {
+		dnsSet[strings.ToLower(strings.TrimSpace(d))] = true
+	}
+	ipSet := make(map[string]bool, len(leaf.IPAddresses))
+	for _, ip := range leaf.IPAddresses {
+		ipSet[ip.String()] = true
+	}
+	for _, rawH := range requiredHosts {
+		h := strings.TrimSpace(rawH)
+		if h == "" {
+			continue
+		}
+		if ip := net.ParseIP(h); ip != nil {
+			if !ipSet[ip.String()] {
+				return true
+			}
+		} else if !dnsSet[strings.ToLower(h)] {
+			return true
+		}
+	}
+	return false
 }
 
 // MintClusterPeerCert mints a dedicated mTLS certificate exclusively for server-to-server CN <-> Global federation (`/ws/peer`).

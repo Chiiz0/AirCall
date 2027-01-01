@@ -105,17 +105,18 @@ class DualSimTelecomController(private val context: Context) {
             subId >= 0 -> accounts.firstOrNull { it.subId == subId }
             slotIndex >= 0 -> accounts.firstOrNull { it.slotIndex == slotIndex }
             else -> accounts.firstOrNull()
-        } ?: accounts.firstOrNull() ?: return false
+        } ?: return false
 
         val extras = Bundle()
-        target?.accountHandle?.let { handle ->
+        if ((subId >= 0 || slotIndex >= 0) && target.accountHandle == null) return false
+        target.accountHandle?.let { handle ->
             extras.putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle)
         }
 
         return runCatching {
             val uri = Uri.fromParts("tel", cleaned, null)
             telecomManager.placeCall(uri, extras)
-            Log.i(TAG, "Placed outgoing call to $cleaned via subId=${target?.subId} (${target?.simLabel})")
+            Log.i(TAG, "Placed outgoing call via subId=${target.subId} (${target.simLabel})")
             true
         }.getOrElse { err ->
             Log.e(TAG, "placeCall failed: ${err.message}", err)
@@ -170,8 +171,8 @@ class DualSimTelecomController(private val context: Context) {
 
             // 2. Full ICCID match (Samsung OneUI / Xiaomi / Pixel eSIM handles using ICCID strings)
             if (targetIccid.length >= 10) {
-                val byIccid = handleCandidates.indexOfFirst { (id, _) ->
-                    id.contains(targetIccid, ignoreCase = true)
+                val byIccid = handleCandidates.indexOfFirst { (id, resolved) ->
+                    resolved < 0 && id.contains(targetIccid, ignoreCase = true)
                 }
                 if (byIccid >= 0) return byIccid
             }
@@ -180,17 +181,16 @@ class DualSimTelecomController(private val context: Context) {
             if (targetSubId >= 0) {
                 val subStr = targetSubId.toString()
                 val tokenRegex = Regex("""(^|[^0-9])${Regex.escape(subStr)}([^0-9]|$)""")
-                val byToken = handleCandidates.indexOfFirst { (id, _) ->
-                    id.equals(subStr, ignoreCase = true) || (id.length < 15 && tokenRegex.containsMatchIn(id))
+                val byToken = handleCandidates.indexOfFirst { (id, resolved) ->
+                    resolved < 0 && (id.equals(subStr, ignoreCase = true) || (id.length < 15 && tokenRegex.containsMatchIn(id)))
                 }
                 if (byToken >= 0) return byToken
             }
 
-            // 4. Slot-index alignment fallback
-            return if (handleCandidates.size == totalSubs && fallbackOrderIndex in handleCandidates.indices) {
-                fallbackOrderIndex
-            } else {
-                0
+            // Use slot order only when no account reports a conflicting subscription.
+            return fallbackOrderIndex.takeIf {
+                handleCandidates.size == totalSubs && it in handleCandidates.indices &&
+                    handleCandidates[it].second < 0
             }
         }
     }

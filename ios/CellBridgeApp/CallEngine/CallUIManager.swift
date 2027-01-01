@@ -70,6 +70,19 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         return adapter.backendName
     }
 
+    public var hasActiveCall: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !sessionsByUUID.isEmpty
+    }
+
+    public func hasOutgoingCall(_ callID: String) -> Bool {
+        lock.withLock {
+            guard let uuid = uuidByCallID[callID] else { return false }
+            return sessionsByUUID[uuid]?.isOutgoing == true
+        }
+    }
+
     public var wireModeIdentifier: String {
         lock.lock()
         defer { lock.unlock() }
@@ -233,52 +246,50 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
             calleeNumber: calleeNumber,
             displayName: displayTitle
         ) { [weak self] error in
-            guard let self else { return }
-            if error != nil, currentPref == .auto, currentAdapter is CallKitAdapter {
+            guard let self, error != nil else { return }
+            if currentPref == .auto, currentAdapter is CallKitAdapter {
                 // Automatic China CH/A hardware fallback on outgoing calls when CallKit rejects CXStartCallAction!
-                CallUIModePreference.markHardwareCallKitRestricted()
                 self.lock.lock()
-                let stillActive = self.sessionsByUUID[uuid] != nil
-                var nextLCK: LiveCommunicationKitAdapter?
-                if stillActive {
-                    let old = self.adapter
-                    old.eventsDelegate = nil
-                    let lck = LiveCommunicationKitAdapter()
-                    lck.eventsDelegate = self
-                    self.adapter = lck
-                    nextLCK = lck
+                guard self.adapter === currentAdapter, self.sessionsByUUID[uuid] != nil,
+                      !self.dispatchedOutgoingCallIDs.contains(callID) else {
                     self.lock.unlock()
-                    old.invalidate()
-                } else {
-                    self.lock.unlock()
-                }
-                if let nextLCK {
-                    nextLCK.startOutgoingCall(uuid: uuid, calleeNumber: calleeNumber, displayName: displayTitle) { [weak self] lckErr in
-                        if lckErr != nil {
-                            self?.dispatchOutgoingSignalingOnceIfStillActive(uuid: uuid)
-                        }
-                    }
                     return
                 }
-            }
-            if error != nil {
-                // Even if system call controller rejects the action, still dispatch signaling so in-app call & hangup work cleanly!
-                self.dispatchOutgoingSignalingOnceIfStillActive(uuid: uuid)
+                currentAdapter.eventsDelegate = nil
+                let lck = LiveCommunicationKitAdapter()
+                lck.eventsDelegate = self
+                self.adapter = lck
+                self.lock.unlock()
+                CallUIModePreference.markHardwareCallKitRestricted()
+                currentAdapter.invalidate()
+                lck.startOutgoingCall(uuid: uuid, calleeNumber: calleeNumber, displayName: displayTitle) { [weak self] lckErr in
+                    if lckErr != nil {
+                        self?.failOutgoingStart(uuid: uuid)
+                    }
+                }
+            } else {
+                self.failOutgoingStart(uuid: uuid)
             }
         }
         return session
     }
 
-    private func dispatchOutgoingSignalingOnceIfStillActive(uuid: UUID) {
+    // A rejected system start cannot activate manual WebRTC audio. No call has been
+    // registered with the provider or the gateway, so only the local session needs ending.
+    private func failOutgoingStart(uuid: UUID) {
         lock.lock()
-        guard let session = sessionsByUUID[uuid],
+        guard let session = sessionsByUUID[uuid], session.isOutgoing,
               !dispatchedOutgoingCallIDs.contains(session.callID) else {
             lock.unlock()
             return
         }
-        dispatchedOutgoingCallIDs.insert(session.callID)
+        sessionsByUUID.removeValue(forKey: uuid)
+        uuidByCallID.removeValue(forKey: session.callID)
+        recentlyEndedCallIDs[session.callID] = Date()
+        notifySessionLocked()
         lock.unlock()
-        delegate?.callUIManagerDidStartOutgoingCall(session)
+        NSLog("AirCallAudio systemStart=failed")
+        emitCallEndedLog(session: session, reason: .mediaFailure)
     }
 
     public func handleRemoteCallStateChanged(callID: String, state: CallStateWire) {
@@ -469,6 +480,12 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
     public func callUIAdapter(_ adapter: any CallUIAdapter, userDidStartOutgoingCall uuid: UUID, handle: String) {
         let cleaned = handle.trimmingCharacters(in: .whitespacesAndNewlines)
         lock.lock()
+        pruneEndedLocked()
+        // A delayed Start after cancellation must not be mistaken for a fresh system redial.
+        guard adapter === self.adapter, recentlyEndedCallIDs[uuid.uuidString.lowercased()] == nil else {
+            lock.unlock()
+            return
+        }
         var session = sessionsByUUID[uuid]
         if session == nil && !cleaned.isEmpty {
             // Externally initiated redial from iOS System Phone Recents, Siri, or CarPlay!
@@ -543,8 +560,14 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         }
     }
 
-    public func callUIAdapter(_ adapter: any CallUIAdapter, didActivateAudioSession audioSession: AVAudioSession) {}
-    public func callUIAdapter(_ adapter: any CallUIAdapter, didDeactivateAudioSession audioSession: AVAudioSession) {}
+    public func callUIAdapter(_ adapter: any CallUIAdapter, didActivateAudioSession audioSession: AVAudioSession) {
+        guard lock.withLock({ adapter === self.adapter }) else { return }
+        ManualAudioSessionController.shared.handleSystemDidActivate(audioSession)
+    }
+    public func callUIAdapter(_ adapter: any CallUIAdapter, didDeactivateAudioSession audioSession: AVAudioSession) {
+        guard lock.withLock({ adapter === self.adapter }) else { return }
+        ManualAudioSessionController.shared.handleSystemDidDeactivate(audioSession)
+    }
 
     public func callUIAdapterDidReset(_ adapter: any CallUIAdapter) {
         lock.lock()
@@ -563,6 +586,7 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         notifySessionLocked()
         lock.unlock()
 
+        ManualAudioSessionController.shared.handleProviderDidReset()
         for s in orphaned {
             let wasAnswered = (s.connectedAt != nil)
             emitCallEndedLog(session: s, reason: .mediaFailure)

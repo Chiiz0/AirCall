@@ -105,14 +105,17 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
                     )
                 }.getOrNull()
                 if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
-                    if (telephonyIn != null) {
-                        runCatching { candidate.setPreferredDevice(telephonyIn) }
+                    val pinned = telephonyIn != null &&
+                        runCatching { candidate.setPreferredDevice(telephonyIn) }.getOrDefault(false)
+                    if (!pinned && src == MediaRecorder.AudioSource.VOICE_RECOGNITION) {
+                        candidate.release()
+                        continue
                     }
                     val startedOk = runCatching {
                         candidate.startRecording()
                         candidate.recordingState == AudioRecord.RECORDSTATE_RECORDING
                     }.getOrDefault(false)
-                    if (startedOk) {
+                    if (startedOk && candidate.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY) {
                         record = candidate
                         break
                     }
@@ -149,7 +152,18 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
                 track.release()
                 return false
             }
-            track.setPreferredDevice(telephonyOut)
+            val routed = runCatching {
+                track.setPreferredDevice(telephonyOut) && run {
+                    track.play()
+                    track.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY
+                }
+            }.getOrDefault(false)
+            if (!routed) {
+                runCatching { record.stop() }
+                record.release()
+                track.release()
+                return false
+            }
 
             if (!audioManager.isStreamMute(AudioManager.STREAM_VOICE_CALL)) {
                 audioManager.adjustStreamVolume(
@@ -165,8 +179,6 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
                     wasMicMutedByUs = true
                 }
             }
-
-            track.play()
 
             this.sampleRateHz = rate
             this.downlinkRecord = record
@@ -208,7 +220,9 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
     override fun writeUplinkFrame(pcm20ms: ByteArray): Boolean {
         if (!running.get()) return false
         val track = uplinkTrack ?: return false
-        val written = track.write(pcm20ms, 0, pcm20ms.size, AudioTrack.WRITE_BLOCKING)
+        val written = runCatching {
+            track.write(pcm20ms, 0, pcm20ms.size, AudioTrack.WRITE_BLOCKING)
+        }.getOrDefault(-1)
         return written == pcm20ms.size
     }
 

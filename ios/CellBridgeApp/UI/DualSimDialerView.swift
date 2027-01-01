@@ -354,16 +354,16 @@ public struct DualSimDialerView: View {
             .frame(height: 48)
             .contentShape(Rectangle())
             .contextMenu {
-                if let clip = UIPasteboard.general.string {
-                    let filtered = clip.filter { $0.isNumber || $0 == "+" || $0 == "*" || $0 == "#" }
-                    if !filtered.isEmpty {
-                        Button {
+                Button {
+                    if let clip = UIPasteboard.general.string {
+                        let filtered = clip.filter { $0.isNumber || $0 == "+" || $0 == "*" || $0 == "#" }
+                        if !filtered.isEmpty {
                             DialerFeedbackEngine.shared.playSelectionTick()
                             dialedNumber = filtered
-                        } label: {
-                            Label("粘贴 \(filtered)", systemImage: "doc.on.clipboard")
                         }
                     }
+                } label: {
+                    Label("粘贴号码", systemImage: "doc.on.clipboard")
                 }
                 if !dialedNumber.isEmpty {
                     Button {

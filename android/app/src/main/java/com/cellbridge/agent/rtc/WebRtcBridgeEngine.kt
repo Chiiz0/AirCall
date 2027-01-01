@@ -2,6 +2,7 @@ package com.cellbridge.agent.rtc
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFormat
 import android.media.MediaRecorder
 import android.os.Process
 import android.util.Log
@@ -43,6 +44,7 @@ import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * WebRTC Opus voice bridge for OnePlus 11 (SM8550):
@@ -80,9 +82,6 @@ class WebRtcBridgeEngine(
     private var nativeDataIsRecordedMethod: Method? = null
 
     @Volatile
-    private var admSampleRateHz: Int = 48000
-
-    @Volatile
     private var currentCallId: String? = null
 
     @Volatile
@@ -95,6 +94,9 @@ class WebRtcBridgeEngine(
     private val digitalBridgeActive = AtomicBoolean(false)
     private val admRecordingActive = AtomicBoolean(false)
     private val detachingDefaultMic = AtomicBoolean(false)
+    private val bridgeFrames = AtomicLong()
+    private val nonSilentBridgeFrames = AtomicLong()
+    private val injectedChunks = AtomicLong()
 
     // Single persistent high-priority OS thread (`tid`) feeding AudioRecordJni::OnDataIsRecorded so libwebrtc's
     // C++ `RTC_DCHECK_RUN_ON(&race_checker_)` never aborts across strategy hot-swaps or call transitions.
@@ -231,9 +233,6 @@ class WebRtcBridgeEngine(
                 .createInitializationOptions()
         )
 
-        val configuredRate = gatewayConfig.sampleRateHz
-        admSampleRateHz = configuredRate
-
         val dummyPlayoutAttrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -247,29 +246,44 @@ class WebRtcBridgeEngine(
             .setUseStereoOutput(false)
             .setEnableVolumeLogger(false)
             .setAudioAttributes(dummyPlayoutAttrs)
-            .setSampleRate(configuredRate)
-            // Always detach default physical MIC capture immediately upon start so OnePlus 11 never
-            // opens the physical room microphone during standby ringing or active calls!
+            // The modem rate can change during fallback. Keep the ADM at 10 ms / 480 mono samples.
+            .setSampleRate(ADM_SAMPLE_RATE_HZ)
+            .setAudioFormat(AudioFormat.ENCODING_PCM_16BIT)
             .setAudioSource(MediaRecorder.AudioSource.MIC)
+            .setAudioRecordErrorCallback(object : JavaAudioDeviceModule.AudioRecordErrorCallback {
+                override fun onWebRtcAudioRecordInitError(errorMessage: String) = failAdm("init")
+
+                override fun onWebRtcAudioRecordStartError(
+                    errorCode: JavaAudioDeviceModule.AudioRecordStartErrorCode,
+                    errorMessage: String
+                ) = failAdm("start $errorCode")
+
+                override fun onWebRtcAudioRecordError(errorMessage: String) = failAdm("record")
+            })
             .setAudioRecordStateCallback(object : JavaAudioDeviceModule.AudioRecordStateCallback {
                 override fun onWebRtcAudioRecordStart() {
-                    // Stop WebRtcAudioRecord's physical MIC AudioRecordThread before it ever reads or calls
-                    // nativeDataIsRecorded, so AirCall-WebRtcADM is the sole JNI recording thread!
-                    detachDefaultMicCaptureThread()
+                    // In stream-webrtc 1.3.10 this runs on AudioRecordThread after its recording-state
+                    // assertion and before its first read. Stopping the recorder earlier races that assertion.
+                    val detached = runCatching {
+                        val thread = Thread.currentThread()
+                        check(audioThreadField?.get(admAudioInputObj) === thread)
+                        thread.javaClass.getDeclaredMethod("stopThread").apply { isAccessible = true }.invoke(thread)
+                    }.isSuccess
+                    detachingDefaultMic.set(detached)
+                    if (!detached || nativeDataIsRecordedMethod == null) {
+                        failAdm("mic detach or missing JNI binding")
+                        return
+                    }
                     synchronized(admJniLock) {
+                        if (currentCallId == null) return
                         admRecordingActive.set(true)
                     }
                     Log.i(TAG, "WebRtcAudioRecord JNI recording active (physical MIC detached)")
                 }
 
                 override fun onWebRtcAudioRecordStop() {
-                    // When detachDefaultMicCaptureThread() sets keepAlive=false on AudioRecordThread,
-                    // AudioRecordThread stops physical MIC and fires onWebRtcAudioRecordStop() ~9ms later
-                    // while C++ AudioRecordJni remains active for the entire call. Ignore that 1-for-1 stop event!
-                    if (detachingDefaultMic.getAndSet(false) && (digitalBridgeActive.get() || peerConnection != null)) {
-                        Log.i(TAG, "Physical MIC capture thread exited cleanly; keeping digital JNI recording active")
-                        return
-                    }
+                    // stopThread() exits the Java mic loop only. The native recorder still accepts PCM.
+                    if (detachingDefaultMic.getAndSet(false)) return
                     synchronized(admJniLock) {
                         admRecordingActive.set(false)
                     }
@@ -278,8 +292,8 @@ class WebRtcBridgeEngine(
             })
             .createAudioDeviceModule()
 
-        // Keep JavaAudioDeviceModule's default speaker muted permanently; uplink audio goes exclusively
-        // through AudioTrackSink -> AdaptiveCallAudioEngine (CallRedirection / TYPE_TELEPHONY).
+        // The Java mute applies only to the default mic read loop, never to our direct JNI writes.
+        // Keep both physical paths muted even when a reflection hook is unavailable.
         adm.setSpeakerMute(true)
         adm.setMicrophoneMute(true)
         bindWebRtcAudioRecordReflection(adm)
@@ -315,37 +329,9 @@ class WebRtcBridgeEngine(
         }
     }
 
-    /**
-     * Stops WebRtcAudioRecord's default physical-mic capture loop (leaving the Thread reference non-null
-     * so WebRtcAudioRecord.stopRecording() joins cleanly in 0ms) so AdaptiveCallAudioEngine is the sole
-     * producer into WebRTC's direct JNI ByteBuffer.
-     */
-    private fun detachDefaultMicCaptureThread() {
-        val wrar = admAudioInputObj ?: return
-        runCatching {
-            val threadObj = audioThreadField?.get(wrar) as? Thread
-            val onRecordThreadItself = threadObj === Thread.currentThread()
-            if (threadObj != null && threadObj.isAlive) {
-                detachingDefaultMic.set(true)
-                val stopMethod = threadObj.javaClass.getDeclaredMethod("stopThread").apply {
-                    isAccessible = true
-                }
-                stopMethod.invoke(threadObj)
-                // Never self-join when invoked from AudioRecordThread's onWebRtcAudioRecordStart()!
-                if (!onRecordThreadItself) {
-                    threadObj.join(250)
-                }
-            }
-            if (!onRecordThreadItself) {
-                val micRecord = rawAudioRecordField?.get(wrar) as? android.media.AudioRecord
-                if (micRecord?.recordingState == android.media.AudioRecord.RECORDSTATE_RECORDING) {
-                    micRecord.stop()
-                }
-            }
-            Log.i(TAG, "Detached default WebRtcAudioRecord mic thread; digital CallAudioTap owns uplink")
-        }.onFailure { err ->
-            Log.w(TAG, "detachDefaultMicCaptureThread warning: ${err.message}")
-        }
+    private fun failAdm(stage: String) {
+        admRecordingActive.set(false)
+        Log.e(TAG, "ADM recording unavailable ($stage)")
     }
 
     /**
@@ -355,10 +341,19 @@ class WebRtcBridgeEngine(
     private fun pushDigitalDownlinkPcm20msToWebRtc(pcm20ms: ByteArray) {
         if (!digitalBridgeActive.get()) return
         lastDownlinkRms = WavPcmToolkit.computeRms(pcm20ms)
+        // Includes synthetic ringback during alerting. This measures the bridge input, not raw modem RX.
+        if (lastDownlinkRms > 0.00045) nonSilentBridgeFrames.incrementAndGet()
+        val frames = bridgeFrames.incrementAndGet()
+        if (frames == 1L || frames % 250L == 0L) {
+            Log.i(TAG, "Bridge rx20ms=$frames nonSilent=${nonSilentBridgeFrames.get()} " +
+                "adm=${admRecordingActive.get()} jni10ms=${injectedChunks.get()}")
+        }
         if (!admRecordingActive.get()) return
 
-        val srcRate = audioEngine.activeSampleRateHz
-        val dstRate = admSampleRateHz
+        // A new tap can deliver its first frame before activeTap is swapped. Use the exact
+        // 20 ms mono PCM16 frame length to identify the producer's rate even during that handoff.
+        val srcRate = pcm20ms.size / 2 * (1000 / WavPcmToolkit.FRAME_DURATION_MS)
+        val dstRate = ADM_SAMPLE_RATE_HZ
         val frameCopy = pcm20ms.copyOf()
 
         admJniExecutor.execute {
@@ -384,8 +379,11 @@ class WebRtcBridgeEngine(
                 val recordMethod = nativeDataIsRecordedMethod ?: return@execute
                 if (nativePtr == 0L) return@execute
 
-                val chunkBytes = directBuf.capacity() // 10ms = 960 bytes @ 48kHz (or 320 bytes @ 16kHz)
-                if (chunkBytes <= 0 || resampled.size < chunkBytes) return@execute
+                val chunkBytes = directBuf.capacity()
+                if (chunkBytes != ADM_SAMPLE_RATE_HZ / 100 * 2 || resampled.size != 2 * chunkBytes) {
+                    failAdm("unexpected frame size: 10ms=$chunkBytes 20ms=${resampled.size}")
+                    return@execute
+                }
 
                 // Pace monotonic 10ms capture timestamps so splitting a 20ms frame into two 10ms JNI slices
                 // never injects artificial +-10ms sawtooth clock jitter into WebRTC's Opus packetizer.
@@ -404,7 +402,15 @@ class WebRtcBridgeEngine(
                     directBuf.put(resampled, offset, chunkBytes)
                     directBuf.rewind()
                     val ts = baseTs + chunkIdx * stepNs
-                    recordMethod.invoke(wrar, nativePtr, chunkBytes, ts)
+                    try {
+                        recordMethod.invoke(wrar, nativePtr, chunkBytes, ts)
+                    } catch (e: ReflectiveOperationException) {
+                        failAdm("JNI ${e.javaClass.simpleName}")
+                        return@execute
+                    }
+                    if (injectedChunks.incrementAndGet() == 1L) {
+                        Log.i(TAG, "First digital JNI injection srcHz=$srcRate admHz=$dstRate")
+                    }
                     offset += chunkBytes
                     chunkIdx++
                 }
@@ -422,12 +428,12 @@ class WebRtcBridgeEngine(
         closeActiveSession()
 
         val pc = buildPeerConnection(callId) ?: return
-        synchronized(stateLock) {
+        val track = synchronized(stateLock) {
             currentCallId = callId
             peerConnection = pc
-            localAudioTrack?.setEnabled(false)
+            localAudioTrack
         }
-        audioDeviceModule?.setMicrophoneMute(true)
+        setTrackEnabled(track, false)
 
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
@@ -451,7 +457,7 @@ class WebRtcBridgeEngine(
         }, constraints)
     }
 
-    fun acceptServerOffer(callId: String, sdpOffer: String, startMuted: Boolean = true) {
+    fun acceptServerOffer(callId: String, sdpOffer: String, startMuted: Boolean = true): Boolean {
         ensureInitialized()
         val needNewSession = synchronized(stateLock) {
             currentCallId != callId || peerConnection == null
@@ -464,11 +470,10 @@ class WebRtcBridgeEngine(
                 peerConnection = freshPc
             }
         }
-        val pc = synchronized(stateLock) {
-            localAudioTrack?.setEnabled(!startMuted)
-            peerConnection
-        } ?: return
-        audioDeviceModule?.setMicrophoneMute(startMuted)
+        val (pc, track) = synchronized(stateLock) {
+            (peerConnection ?: return false) to localAudioTrack
+        }
+        setTrackEnabled(track, !startMuted)
 
         val remote = SessionDescription(SessionDescription.Type.OFFER, sdpOffer)
         // Invoke JNI setRemoteDescription outside stateLock because libjingle synchronously dispatches onTrack on SignalingThread!
@@ -493,6 +498,7 @@ class WebRtcBridgeEngine(
                 }, MediaConstraints())
             }
         }, remote)
+        return true
     }
 
     fun acceptServerAnswer(callId: String, sdpAnswer: String) {
@@ -502,6 +508,7 @@ class WebRtcBridgeEngine(
         val remote = SessionDescription(SessionDescription.Type.ANSWER, sdpAnswer)
         pc.setRemoteDescription(object : SimpleSdpObserver("setRemoteAnswer") {
             override fun onSetSuccess() {
+                if (synchronized(stateLock) { currentCallId != callId || peerConnection !== pc }) return
                 remoteDescReady.set(true)
                 flushQueuedIceCandidates(pc)
             }
@@ -536,18 +543,13 @@ class WebRtcBridgeEngine(
      * for outbound early media (STATE_DIALING) and connected calls (STATE_ACTIVE), automatically restarting
      * if a vendor HAL vocoder stalled during early-media ringback.
      */
-    fun activateDigitalCallAudio(callConnected: Boolean = false) {
+    fun activateDigitalCallAudio(callConnected: Boolean = false): Boolean {
         audioEngine.notifyCallConnected(callConnected)
-        if (audioEngine.isPhase0ProbeRunning) return
-        if (digitalBridgeActive.get() && audioEngine.isCallAudioActive) return
+        if (audioEngine.isPhase0ProbeRunning) return false
+        if (digitalBridgeActive.get() && audioEngine.isCallAudioActive) return true
         digitalBridgeActive.set(true)
 
-        detachDefaultMicCaptureThread()
-        audioDeviceModule?.setSpeakerMute(true)
-        audioDeviceModule?.setMicrophoneMute(false)
-        synchronized(stateLock) {
-            localAudioTrack?.setEnabled(true)
-        }
+        setTrackEnabled(synchronized(stateLock) { localAudioTrack }, true)
 
         val started = audioEngine.startCallBridge(gatewayConfig.sampleRateHz) { pcm20ms ->
             pushDigitalDownlinkPcm20msToWebRtc(pcm20ms)
@@ -557,6 +559,16 @@ class WebRtcBridgeEngine(
             uplinkPcmQueue.clear()
             nextDownlinkCaptureNs = 0L
             Log.e(TAG, "AdaptiveCallAudioEngine failed to start digital call bridge")
+        }
+        return started
+    }
+
+    // setEnabled synchronously waits on libwebrtc's signalling thread, whose SDP
+    // callbacks also acquire stateLock. Only serialize it with disposing this track.
+    private fun setTrackEnabled(track: AudioTrack?, enabled: Boolean) {
+        if (track == null) return
+        synchronized(track) {
+            if (synchronized(stateLock) { localAudioTrack === track }) track.setEnabled(enabled)
         }
     }
 
@@ -595,9 +607,14 @@ class WebRtcBridgeEngine(
         val oldSrc: AudioSource?
         digitalBridgeActive.set(false)
         uplinkPcmQueue.clear()
-        nextDownlinkCaptureNs = 0L
         synchronized(admJniLock) {
             admRecordingActive.set(false)
+            admJniExecutor.queue.clear()
+            nextDownlinkCaptureNs = 0L
+            bridgeFrames.set(0L)
+            nonSilentBridgeFrames.set(0L)
+            injectedChunks.set(0L)
+            lastDownlinkRms = 0.0
         }
         synchronized(stateLock) {
             disconnectedIceJob?.cancel()
@@ -627,11 +644,15 @@ class WebRtcBridgeEngine(
         }
 
         runCatching { oldRemote?.removeSink(uplinkFrameAccumulator) }
-        runCatching { oldTrack?.setEnabled(false) }
-        runCatching { oldTrack?.dispose() }
+        if (oldTrack != null) synchronized(oldTrack) {
+            runCatching { oldTrack.setEnabled(false) }
+            runCatching { oldTrack.dispose() }
+        }
         runCatching { oldSrc?.dispose() }
-        runCatching { oldPc?.close() }
-        runCatching { oldPc?.dispose() }
+        if (oldPc != null) synchronized(oldPc) {
+            runCatching { oldPc.close() }
+            runCatching { oldPc.dispose() }
+        }
     }
 
     private fun buildPeerConnection(callId: String): PeerConnection? {
@@ -656,6 +677,7 @@ class WebRtcBridgeEngine(
         val pc = f.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                if (currentCallId != callId) return
                 Log.i(TAG, "ICE state ($callId): $state")
                 when (state) {
                     PeerConnection.IceConnectionState.CONNECTED,
@@ -735,6 +757,25 @@ class WebRtcBridgeEngine(
             pendingIce.addAll(buffered)
         }
 
+        // Sample only the start of the call. JNI input counts alone cannot tell
+        // us whether the encoder sent packets or whether the relay received them.
+        recoveryScope.launch {
+            repeat(12) {
+                delay(2_000L)
+                synchronized(pc) {
+                    if (synchronized(stateLock) { peerConnection !== pc }) return@launch
+                    pc.getStats { report ->
+                        if (currentCallId != callId) return@getStats
+                        val stats = report.statsMap.values
+                        val sent = stats.firstOrNull { it.type == "outbound-rtp" }?.members
+                        val incoming = stats.firstOrNull { it.type == "inbound-rtp" }?.members
+                        val remote = stats.firstOrNull { it.type == "remote-inbound-rtp" }?.members
+                        Log.i(TAG, "RTP outbound=${sent?.get("packetsSent")} bytes=${sent?.get("bytesSent")} " +
+                            "inbound=${incoming?.get("packetsReceived")} remoteLost=${remote?.get("packetsLost")}")
+                    }
+                }
+            }
+        }
         return pc
     }
 
@@ -850,6 +891,7 @@ class WebRtcBridgeEngine(
 
     companion object {
         private const val TAG = "WebRtcBridge"
+        private const val ADM_SAMPLE_RATE_HZ = 48_000
         private const val ICE_DISCONNECTED_RECOVERY_MS = 3_500L
         private const val ICE_RESTART_COOLDOWN_MS = 8_000L
     }

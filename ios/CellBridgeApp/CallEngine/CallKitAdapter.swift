@@ -109,7 +109,6 @@ public final class CallKitAdapter: NSObject, CallUIAdapter, CXProviderDelegate, 
     // MARK: - CXProviderDelegate
 
     public func providerDidReset(_ provider: CXProvider) {
-        ManualAudioSessionController.shared.handleProviderDidReset()
         eventsDelegate?.callUIAdapterDidReset(self)
     }
 
@@ -150,12 +149,10 @@ public final class CallKitAdapter: NSObject, CallUIAdapter, CXProviderDelegate, 
     }
 
     public func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
-        ManualAudioSessionController.shared.handleSystemDidActivate(audioSession)
         eventsDelegate?.callUIAdapter(self, didActivateAudioSession: audioSession)
     }
 
     public func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
-        ManualAudioSessionController.shared.handleSystemDidDeactivate(audioSession)
         eventsDelegate?.callUIAdapter(self, didDeactivateAudioSession: audioSession)
     }
 }
