@@ -77,9 +77,13 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
     }
 
     public func hasOutgoingCall(_ callID: String) -> Bool {
+        session(for: callID)?.isOutgoing == true
+    }
+
+    func session(for callID: String) -> ActiveCallSession? {
         lock.withLock {
-            guard let uuid = uuidByCallID[callID] else { return false }
-            return sessionsByUUID[uuid]?.isOutgoing == true
+            guard let uuid = uuidByCallID[callID] else { return nil }
+            return sessionsByUUID[uuid]
         }
     }
 
@@ -211,7 +215,7 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         }
     }
 
-    public func startOutgoingCall(calleeNumber: String, subID: Int32, simLabel: String) -> ActiveCallSession {
+    public func startOutgoingCall(calleeNumber: String, subID: Int32, simLabel: String) -> ActiveCallSession? {
         let callID = UUID().uuidString.lowercased()
         let uuid = Self.deterministicUUID(for: callID)
         let resolvedName = ContactResolver.shared.displayName(for: calleeNumber)
@@ -233,6 +237,11 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         )
 
         lock.lock()
+        // Keep the current PeerConnection intact across double taps and system redial.
+        guard sessionsByUUID.isEmpty else {
+            lock.unlock()
+            return nil
+        }
         sessionsByUUID[uuid] = session
         uuidByCallID[callID] = uuid
         let currentAdapter = adapter
@@ -488,6 +497,11 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         }
         var session = sessionsByUUID[uuid]
         if session == nil && !cleaned.isEmpty {
+            guard sessionsByUUID.isEmpty else {
+                lock.unlock()
+                adapter.reportRemoteCallEnded(uuid: uuid, isCancelledBeforeAnswer: true)
+                return
+            }
             // Externally initiated redial from iOS System Phone Recents, Siri, or CarPlay!
             let simFallback = defaultOutgoingSimProvider?() ?? (subID: 1, simLabel: "SIM1")
             let callID = uuid.uuidString.lowercased()

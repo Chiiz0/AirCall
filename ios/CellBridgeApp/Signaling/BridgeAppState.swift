@@ -175,6 +175,9 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         ws.isCallActiveProvider = { [weak callMgr] in
             callMgr?.hasActiveCall ?? false
         }
+        ws.isOutgoingCallPending = { [weak callMgr] id in
+            callMgr?.hasOutgoingCall(id) ?? false
+        }
 
         ws.onActiveNodeUpdated = { [weak self] label in
             Task { @MainActor in
@@ -706,13 +709,16 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
     public func placeCall(to number: String, subID: Int32? = nil) {
         let cleaned = number.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return }
+        guard !cleaned.isEmpty, !callUIManager.hasActiveCall else { return }
         let chosenSub = subID ?? selectedDialSubID
-        let simMeta = sims.first(where: { $0.sub_id == chosenSub }) ?? sims.first
-        let resolvedSub = simMeta?.sub_id ?? chosenSub
+        let simMeta = sims.first(where: { $0.sub_id == chosenSub })
+        if !sims.isEmpty && simMeta == nil {
+            pairingBannerMessage = "所选 SIM 卡不可用，请重新选卡"
+            return
+        }
         let label = simMeta?.displayLabel ?? "SIM1"
-        updateOutgoingSimHint(subID: resolvedSub, simLabel: label)
-        _ = callUIManager.startOutgoingCall(calleeNumber: cleaned, subID: resolvedSub, simLabel: label)
+        updateOutgoingSimHint(subID: chosenSub, simLabel: label)
+        _ = callUIManager.startOutgoingCall(calleeNumber: cleaned, subID: chosenSub, simLabel: label)
     }
 
     public func sendDTMF(_ digit: String) {
@@ -853,6 +859,10 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
                         self.webRTCClient.close(callID: session.callID)
                         self.callUIManager.handleRemoteHangup(callID: session.callID, reason: .mediaFailure)
                         return
+                    }
+                    // Mute may have been requested while CallKit was still starting.
+                    if let current = self.callUIManager.session(for: session.callID) {
+                        self.webRTCClient.setMuted(current.isMuted, onHold: current.isOnHold, callID: current.callID)
                     }
                     var env = BridgeEnvelope(type: "call.dial")
                     env.call_dial = CallDialWire(
@@ -1067,14 +1077,18 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         if let changed = env.call_state_changed, let st = changed.state {
             callUIManager.handleRemoteCallStateChanged(callID: changed.call_id, state: st)
             if st == .holding || st == .active {
-                webRTCClient.setMuted(activeCall?.isMuted ?? false, onHold: st == .holding, callID: changed.call_id)
+                if let current = callUIManager.session(for: changed.call_id) {
+                    webRTCClient.setMuted(current.isMuted, onHold: st == .holding, callID: changed.call_id)
+                }
             }
         }
 
         if let hold = env.call_hold {
             let held = hold.on_hold ?? false
             callUIManager.handleRemoteCallHold(callID: hold.call_id, onHold: held)
-            webRTCClient.setMuted(activeCall?.isMuted ?? false, onHold: held, callID: hold.call_id)
+            if let current = callUIManager.session(for: hold.call_id) {
+                webRTCClient.setMuted(current.isMuted, onHold: held, callID: hold.call_id)
+            }
         }
 
         if let hangup = env.call_hangup {

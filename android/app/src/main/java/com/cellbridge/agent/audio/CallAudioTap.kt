@@ -16,6 +16,8 @@ interface CallAudioTap {
     val strategyName: String
     val sampleRateHz: Int
     val isRunning: Boolean
+    val downlinkSource: Int?
+        get() = null
     val consecutiveReadErrors: Int
         get() = 0
 

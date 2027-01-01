@@ -11,6 +11,7 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
     public var onPingRTTUpdated: (@Sendable (Int) -> Void)?
     public var onActiveNodeUpdated: (@Sendable (String) -> Void)?
     public var isCallActiveProvider: (@Sendable () -> Bool)?
+    public var isOutgoingCallPending: (@Sendable (String) -> Bool)?
 
     private let lock = NSLock()
     private var session: URLSession?
@@ -191,6 +192,12 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
         queueIfOffline: Bool,
         completion: (@Sendable (Bool) -> Void)?
     ) {
+        // A reconnect can flush an old dial after CallKit already ended it.
+        // Always deliver the hangup, but never place the cancelled call again.
+        if let dial = envelope.call_dial, isOutgoingCallPending?(dial.call_id) == false {
+            completion?(false)
+            return
+        }
         lock.lock()
         var outgoing = envelope
         nextSeq += 1

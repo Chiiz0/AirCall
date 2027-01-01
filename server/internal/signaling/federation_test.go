@@ -1,6 +1,7 @@
 package signaling
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -45,6 +46,7 @@ func TestDualNodeCNGlobalCrossConnectedFederationAndZeroTranscodeRTP(t *testing.
 
 	var glHub *Hub
 	glMedia, err := media.NewBridgeManager(media.BridgeManagerConfig{
+		UDPListenAddr: "127.0.0.1:0",
 		OnLocalICE: func(callID string, leg media.Leg, ice *bridgev1.RtcIce) {
 			if glHub != nil {
 				glHub.HandleLocalICE(callID, leg, ice)
@@ -123,6 +125,7 @@ func TestDualNodeCNGlobalCrossConnectedFederationAndZeroTranscodeRTP(t *testing.
 
 	var cnHub *Hub
 	cnMedia, err := media.NewBridgeManager(media.BridgeManagerConfig{
+		UDPListenAddr: "127.0.0.1:0",
 		OnLocalICE: func(callID string, leg media.Leg, ice *bridgev1.RtcIce) {
 			if cnHub != nil {
 				cnHub.HandleLocalICE(callID, leg, ice)
@@ -204,7 +207,8 @@ func TestDualNodeCNGlobalCrossConnectedFederationAndZeroTranscodeRTP(t *testing.
 	defer iosConn.Close()
 
 	// Wait until Global Node knows Android is online via CN Node!
-	for time.Now().Before(time.Now().Add(2 * time.Second)) {
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
 		if glHub.isAndroidOnline() {
 			break
 		}
@@ -262,11 +266,12 @@ func TestDualNodeCNGlobalCrossConnectedFederationAndZeroTranscodeRTP(t *testing.
 	_ = readAndroidEnv("sms.ack")
 	rxSMS := readIOSEnv("sms.inbound")
 	if rxSMS.GetSmsInbound().GetBody() != "【招商银行】验证码 612904" {
-		t.Fatalf("unexpected cross-node SMS body on Global iOS: %+v", rxSMS)
+		t.Fatal("unexpected cross-node SMS body on Global iOS")
 	}
 
 	// 4. Cross-Node Outbound Call + Zero-Transcode Opus RTP Trunk Relay:
-	//    iPhone @ Global dials "+8618165251159" -> Global Server -> mTLS Trunk -> CN Server -> Android @ CN!
+	//    iPhone @ Global -> Global Server -> mTLS Trunk -> CN Server -> Android @ CN
+	const callID = "call-cross-cn-global-1"
 	iosPC, iosTrack := createTestOpusPeer(t)
 	defer iosPC.Close()
 	iosOffer, err := iosPC.CreateOffer(nil)
@@ -274,7 +279,9 @@ func TestDualNodeCNGlobalCrossConnectedFederationAndZeroTranscodeRTP(t *testing.
 		t.Fatalf("iosPC.CreateOffer: %v", err)
 	}
 	iosGather := webrtc.GatheringCompletePromise(iosPC)
-	_ = iosPC.SetLocalDescription(iosOffer)
+	if err := iosPC.SetLocalDescription(iosOffer); err != nil {
+		t.Fatalf("iosPC.SetLocalDescription: %v", err)
+	}
 	<-iosGather
 
 	dialEnv := &bridgev1.Envelope{
@@ -282,17 +289,14 @@ func TestDualNodeCNGlobalCrossConnectedFederationAndZeroTranscodeRTP(t *testing.
 		Type: "call.dial",
 		Payload: &bridgev1.Envelope_CallDial{
 			CallDial: &bridgev1.CallDial{
-				CallId:       "call-cross-cn-global-1",
+				CallId:       callID,
 				SubId:        2,
 				CalleeNumber: "+8618165251159",
 				SdpOffer:     iosPC.LocalDescription().SDP,
 			},
 		},
 	}
-	dialJSON, _ := pb.EncodeEnvelope(dialEnv, pb.WireFormatJSON)
-	if err := iosConn.WriteMessage(websocket.TextMessage, dialJSON); err != nil {
-		t.Fatalf("write call.dial on Global: %v", err)
-	}
+	writeEnv(t, iosConn, dialEnv, pb.WireFormatJSON)
 
 	// Global Server answers iOS WebRTC locally, while CN Server generates CN-local SDP Offer for Android!
 	iosAnsEnv := readIOSEnv("rtc.sdp")
@@ -303,43 +307,22 @@ func TestDualNodeCNGlobalCrossConnectedFederationAndZeroTranscodeRTP(t *testing.
 		t.Fatalf("iosPC.SetRemoteDescription: %v", err)
 	}
 
-	andDialEnv := readAndroidEnv("call.dial")
-	if andDialEnv.GetCallDial().GetCalleeNumber() != "+8618165251159" || andDialEnv.GetCallDial().GetSdpOffer() == "" {
-		t.Fatalf("Android on CN did not receive cross-node call.dial with CN SDP Offer: %+v", andDialEnv)
+	dial := readAndroidEnv("call.dial").GetCallDial()
+	if dial.GetCallId() != callID || dial.GetCalleeNumber() != dialEnv.GetCallDial().GetCalleeNumber() || dial.GetSdpOffer() == "" {
+		t.Fatal("Android on CN did not receive cross-node call.dial with CN SDP offer")
 	}
 
 	andPC, andTrack := createTestOpusPeer(t)
 	defer andPC.Close()
-	andRxCh := make(chan uint16, 16)
-	andPC.OnTrack(func(tr *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-		for {
-			pkt, _, rErr := tr.ReadRTP()
-			if rErr != nil {
-				return
-			}
-			select {
-			case andRxCh <- pkt.SequenceNumber:
-			default:
-			}
-		}
-	})
-	iosRxCh := make(chan uint16, 16)
-	iosPC.OnTrack(func(tr *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-		for {
-			pkt, _, rErr := tr.ReadRTP()
-			if rErr != nil {
-				return
-			}
-			select {
-			case iosRxCh <- pkt.SequenceNumber:
-			default:
-			}
-		}
-	})
+	// Use distinct payloads so a loopback cannot pass as a cross-node relay.
+	uplink := []byte{0xF8, 0xFF, 0xFE, 0x10, 0x20}
+	downlink := []byte{0xF8, 0xFF, 0xFE, 0x30, 0x40}
+	andRxCh := receiveFederatedRTP(andPC, uplink)
+	iosRxCh := receiveFederatedRTP(iosPC, downlink)
 
 	if err := andPC.SetRemoteDescription(webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,
-		SDP:  andDialEnv.GetCallDial().GetSdpOffer(),
+		SDP:  dial.GetSdpOffer(),
 	}); err != nil {
 		t.Fatalf("andPC.SetRemoteDescription: %v", err)
 	}
@@ -348,65 +331,112 @@ func TestDualNodeCNGlobalCrossConnectedFederationAndZeroTranscodeRTP(t *testing.
 		t.Fatalf("andPC.CreateAnswer: %v", err)
 	}
 	andGather := webrtc.GatheringCompletePromise(andPC)
-	_ = andPC.SetLocalDescription(andAns)
+	if err := andPC.SetLocalDescription(andAns); err != nil {
+		t.Fatalf("andPC.SetLocalDescription: %v", err)
+	}
 	<-andGather
 
-	andSdpBytes, _ := pb.EncodeEnvelope(&bridgev1.Envelope{
+	writeEnv(t, andConn, &bridgev1.Envelope{
 		Seq:  3,
 		Type: "rtc.sdp",
 		Payload: &bridgev1.Envelope_RtcSdp{
 			RtcSdp: &bridgev1.RtcSdp{
-				CallId:  "call-cross-cn-global-1",
+				CallId:  callID,
 				SdpType: bridgev1.SdpType_SDP_TYPE_ANSWER,
 				Sdp:     andPC.LocalDescription().SDP,
 			},
 		},
 	}, pb.WireFormatProtobuf)
-	_ = andConn.WriteMessage(websocket.BinaryMessage, andSdpBytes)
 
-	// Wait for both local ICE connections (iOS <-> Global Server, Android <-> CN Server) to connect,
-	// then pump bidirectional 20ms Opus RTP packets across the CN <-> Global :8443 mTLS trunk!
-	stopPump := make(chan struct{})
-	defer close(stopPump)
-	go func() {
-		var seq uint16 = 100
-		var ts uint32 = 960
-		tkr := time.NewTicker(20 * time.Millisecond)
-		defer tkr.Stop()
-		for {
+	// Ignore duplicates and packets still in flight from the preceding call state.
+	seq := uint16(100)
+	pump := func(stage string, want int) {
+		t.Helper()
+		lastAndroid, lastIOS := seq, seq
+		gotAndroid, gotIOS := 0, 0
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		timeout := time.NewTimer(5 * time.Second)
+		defer timeout.Stop()
+		for gotAndroid < want || gotIOS < want {
 			select {
-			case <-stopPump:
-				return
-			case <-tkr.C:
+			case <-timeout.C:
+				t.Fatalf("%s RTP stalled: Android=%d iOS=%d, want at least %d valid packets each", stage, gotAndroid, gotIOS, want)
+			case n := <-andRxCh:
+				if n > lastAndroid {
+					lastAndroid = n
+					gotAndroid++
+				}
+			case n := <-iosRxCh:
+				if n > lastIOS {
+					lastIOS = n
+					gotIOS++
+				}
+			case <-tick.C:
 				seq++
-				ts += 960
-				pkt := &rtp.Packet{
+				pkt := rtp.Packet{
 					Header: rtp.Header{
 						Version:        2,
 						PayloadType:    111,
 						SequenceNumber: seq,
-						Timestamp:      ts,
+						Timestamp:      uint32(seq) * 960,
 						SSRC:           0x11223344,
 					},
-					Payload: []byte{0xF8, 0xFF, 0xFE, 0x10, 0x20},
+					Payload: uplink,
 				}
-				_ = iosTrack.WriteRTP(pkt)
-				pkt2 := *pkt
-				pkt2.SSRC = 0x55667788
-				_ = andTrack.WriteRTP(&pkt2)
+				if err := iosTrack.WriteRTP(&pkt); err != nil {
+					t.Fatalf("%s iOS WriteRTP: %v", stage, err)
+				}
+				pkt.SSRC = 0x55667788
+				pkt.Payload = downlink
+				if err := andTrack.WriteRTP(&pkt); err != nil {
+					t.Fatalf("%s Android WriteRTP: %v", stage, err)
+				}
 			}
 		}
-	}()
-
-	select {
-	case <-andRxCh:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for iOS@Global -> GlobalSrv -> mTLS Trunk -> CNSrv -> Android@CN Opus RTP")
 	}
-	select {
-	case <-iosRxCh:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for Android@CN -> CNSrv -> mTLS Trunk -> GlobalSrv -> iOS@Global Opus RTP")
+
+	pump("DIALING", 15)
+	writeEnv(t, andConn, &bridgev1.Envelope{
+		Seq:  4,
+		Type: "call.state_changed",
+		Payload: &bridgev1.Envelope_CallStateChanged{
+			CallStateChanged: &bridgev1.CallStateChanged{CallId: callID, State: bridgev1.CallState_CALL_STATE_ACTIVE},
+		},
+	}, pb.WireFormatProtobuf)
+	active := readIOSEnv("call.state_changed").GetCallStateChanged()
+	if active.GetCallId() != callID || active.GetState() != bridgev1.CallState_CALL_STATE_ACTIVE {
+		t.Fatal("iOS did not receive ACTIVE for the dialed call")
+	}
+	// Exercise both directions past the first second (50 packets) after answer.
+	pump("ACTIVE", 80)
+	nodes := map[string]*Hub{"CN": cnHub, "Global": glHub}
+	for node, hub := range nodes {
+		hub.mu.RLock()
+		call := hub.calls[callID]
+		isActive := call != nil && call.state == bridgev1.CallState_CALL_STATE_ACTIVE && call.answeredAtMs > 0
+		hub.mu.RUnlock()
+		if !isActive {
+			t.Fatalf("%s did not retain ACTIVE state after answer", node)
+		}
+	}
+
+	const reason = bridgev1.HangupReason_HANGUP_REASON_IOS_HANGUP
+	writeEnv(t, iosConn, &bridgev1.Envelope{
+		Seq:  3,
+		Type: "call.hangup",
+		Payload: &bridgev1.Envelope_CallHangup{
+			CallHangup: &bridgev1.CallHangup{CallId: callID, Reason: reason},
+		},
+	}, pb.WireFormatJSON)
+	ended := readAndroidEnv("call.hangup").GetCallHangup()
+	if ended.GetCallId() != callID || ended.GetReason() != reason {
+		t.Fatal("Android did not receive the iOS hangup for the dialed call")
+	}
+	for node, hub := range nodes {
+		if _, exists := hub.cfg.Media.GetSession(callID); exists || hub.RuntimeStatus()["active_calls"] != 0 {
+			t.Fatalf("%s retained a call or media session after hangup", node)
+		}
 	}
 
 	// Verify single-use enrollment token synchronization across CN <-> Global!
@@ -419,6 +449,26 @@ func TestDualNodeCNGlobalCrossConnectedFederationAndZeroTranscodeRTP(t *testing.
 	if err != nil || !redeemedOnGlobal {
 		t.Fatalf("expected pairing code minted on CN to be redeemable on Global, redeemed=%v err=%v", redeemedOnGlobal, err)
 	}
+}
+
+func receiveFederatedRTP(pc *webrtc.PeerConnection, wantPayload []byte) <-chan uint16 {
+	received := make(chan uint16, 16)
+	pc.OnTrack(func(tr *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		for {
+			pkt, _, err := tr.ReadRTP()
+			if err != nil {
+				return
+			}
+			if pkt.Timestamp != uint32(pkt.SequenceNumber)*960 || !bytes.Equal(pkt.Payload, wantPayload) {
+				continue
+			}
+			select {
+			case received <- pkt.SequenceNumber:
+			default:
+			}
+		}
+	})
+	return received
 }
 
 func createTestOpusPeer(t *testing.T) (*webrtc.PeerConnection, *webrtc.TrackLocalStaticRTP) {

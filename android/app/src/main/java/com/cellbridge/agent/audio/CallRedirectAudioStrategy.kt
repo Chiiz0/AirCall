@@ -43,7 +43,8 @@ import kotlin.concurrent.thread
  */
 class CallRedirectAudioStrategy(
     private val appContext: Context,
-    private val allowInCallModeCompat: Boolean = false
+    private val allowInCallModeCompat: Boolean = false,
+    private val allowMixedProbe: Boolean = false
 ) : CallAudioTap {
 
     private val audioManager = appContext.getSystemService(AudioManager::class.java)
@@ -84,7 +85,7 @@ class CallRedirectAudioStrategy(
     override var consecutiveReadErrors: Int = 0
         private set
 
-    val downlinkSource: Int?
+    override val downlinkSource: Int?
         get() = downlinkRecord?.audioSource
 
     val isRoutedToTelephony: Boolean
@@ -122,7 +123,7 @@ class CallRedirectAudioStrategy(
                 if (!allowInCallModeCompat) {
                     registerContinuousModeGuard()
                 }
-                registerVoiceStreamMuteGuard()
+                if (allowInCallModeCompat) registerVoiceStreamMuteGuard()
                 return true
             }
         }
@@ -186,7 +187,9 @@ class CallRedirectAudioStrategy(
 
     @Synchronized
     private fun enforceVoiceStreamMuted() {
-        if (!running.get()) return
+        // MODE_CALL_REDIRECT isolates the transducers. Muting the voice stream
+        // as well can mute the modem's RX gain. Telecom tones have their own route.
+        if (!allowInCallModeCompat || !running.get()) return
         if (!audioManager.isStreamMute(AudioManager.STREAM_VOICE_CALL)) {
             runCatching {
                 audioManager.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_MUTE, 0)
@@ -236,7 +239,6 @@ class CallRedirectAudioStrategy(
                     if (audioManager.mode != MODE_CALL_REDIRECT &&
                         !commitCallRedirectMode(waitTimeoutMs = 1_000L)
                     ) return@execute
-                    enforceVoiceStreamMuted()
                     if (!isRoutedToTelephony) {
                         Log.i(TAG, "Rebinding CallRedirect streams ($routedSummary)")
                         rebindStreamsInPlace(sampleRateHz)
@@ -253,23 +255,56 @@ class CallRedirectAudioStrategy(
     // A pre-dial AudioRecord can stay on TELEPHONY_RX but deliver only zeros after
     // the modem switches to an active voice session. Reopen only RX, leaving TX intact.
     @Synchronized
-    fun reopenDownlink(useVoiceCall: Boolean): Boolean {
+    fun reopenDownlink(direct: Boolean): Boolean {
         if (!running.get() || !rebuilding.compareAndSet(false, true)) return false
         try {
-            val rate = sampleRateHz
-            val buffer = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(WavPcmToolkit.frameBytesForRate(rate) * 4)
             val old = downlinkRecord
             downlinkRecord = null
             runCatching { old?.stop() }
             runCatching { old?.release() }
-            downlinkRecord = buildAndStartCallRedirectRecord(rate, buffer, useVoiceCall)
+            // Wideband and narrowband modem paths may differ from the pre-dial
+            // 48 kHz stream. Keep the working TX and its clock throughout.
+            val rates = if (direct) listOf(sampleRateHz, 16000, 8000)
+                else listOf(16000, sampleRateHz, 32000, 8000)
+            for (rate in rates.distinct()) {
+                val next = openIsolatedRx(rate, direct) ?: continue
+                downlinkRecord = next
+                break
+            }
+            if (direct && downlinkRecord == null) {
+                downlinkRecord = openIsolatedRx(sampleRateHz, direct = false)
+            }
             consecutiveReadErrors = 0
-            Log.i(TAG, "Reopened cellular RX ($routedSummary)")
+            Log.i(TAG, "Reopened cellular RX (rate=${downlinkRecord?.sampleRate},direct=$direct,$routedSummary)")
             return downlinkRecord != null
         } finally {
             rebuilding.set(false)
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openIsolatedRx(rate: Int, direct: Boolean): AudioRecord? {
+        val buffer = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(WavPcmToolkit.frameBytesForRate(rate) * 4)
+        if (!direct) return buildAndStartCallRedirectRecord(rate, buffer)
+        // Strategy B on RX alone. Do not interrupt the active redirect TX.
+        val input = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+            .firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY } ?: return null
+        val record = runCatching {
+            AudioRecord(MediaRecorder.AudioSource.VOICE_DOWNLINK, rate, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, buffer)
+        }.getOrNull() ?: return null
+        val ok = runCatching {
+            check(record.audioSource == MediaRecorder.AudioSource.VOICE_DOWNLINK)
+            check(record.setPreferredDevice(input))
+            record.startRecording()
+            record.recordingState == AudioRecord.RECORDSTATE_RECORDING &&
+                record.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY
+        }.getOrDefault(false)
+        if (ok) return record
+        runCatching { record.stop() }
+        record.release()
+        return null
     }
 
     @SuppressLint("MissingPermission")
@@ -286,7 +321,7 @@ class CallRedirectAudioStrategy(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(frameBytes * 4)
 
-        val newRec = buildAndStartCallRedirectRecord(rate, minRecBuf, downlinkSource == MediaRecorder.AudioSource.VOICE_CALL) ?: return
+        val newRec = buildAndStartCallRedirectRecord(rate, minRecBuf) ?: return
         val newTrack = buildAndPlayCallRedirectTrack(rate, minPlayBuf)
         if (newTrack == null || newTrack.routedDevice?.type != AudioDeviceInfo.TYPE_TELEPHONY) {
             runCatching { newTrack?.release() }
@@ -385,17 +420,20 @@ class CallRedirectAudioStrategy(
 
             captureThread = thread(start = true, name = "CellBridge-CallRedirect-RX") {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-                val frameBuf = ByteArray(frameBytes)
+                var frameBuf = ByteArray(frameBytes)
                 while (running.get()) {
                     val activeRec = downlinkRecord
                     if (activeRec == null) {
                         runCatching { Thread.sleep(10L) }
                         continue
                     }
+                    val captureRate = activeRec.sampleRate
+                    val captureBytes = WavPcmToolkit.frameBytesForRate(captureRate)
+                    if (frameBuf.size != captureBytes) frameBuf = ByteArray(captureBytes)
                     var offset = 0
-                    while (offset < frameBytes && running.get()) {
+                    while (offset < captureBytes && running.get() && activeRec === downlinkRecord) {
                         val n = runCatching {
-                            activeRec.read(frameBuf, offset, frameBytes - offset)
+                            activeRec.read(frameBuf, offset, captureBytes - offset)
                         }.getOrDefault(-1)
                         if (n <= 0) {
                             // If streams are mid-rebind, avoid counting transient stop as a fatal error
@@ -407,8 +445,10 @@ class CallRedirectAudioStrategy(
                         consecutiveReadErrors = 0
                         offset += n
                     }
-                    if (offset == frameBytes && running.get() && activeRec === downlinkRecord) {
-                        onDownlinkFrame(frameBuf.copyOf())
+                    if (offset == captureBytes && running.get() && activeRec === downlinkRecord) {
+                        val pcm = if (captureRate == rate) frameBuf.copyOf()
+                            else WavPcmToolkit.resamplePcm16Mono(frameBuf, captureRate, rate)
+                        onDownlinkFrame(pcm)
                     } else if (running.get()) {
                         if (consecutiveReadErrors >= 60) {
                             Log.e(TAG, "Strategy A stalled with $consecutiveReadErrors read errors; exiting capture loop")
@@ -487,7 +527,7 @@ class CallRedirectAudioStrategy(
     }
 
     @SuppressLint("MissingPermission")
-    private fun buildAndStartCallRedirectRecord(rate: Int, bufferBytes: Int, preferVoiceCall: Boolean = false): AudioRecord? {
+    private fun buildAndStartCallRedirectRecord(rate: Int, bufferBytes: Int): AudioRecord? {
         val format = AudioFormat.Builder()
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setSampleRate(rate)
@@ -500,10 +540,10 @@ class CallRedirectAudioStrategy(
 
         var fallbackInitialized: AudioRecord? = null
 
-        // Prefer isolated RX. Only probe mixed VOICE_CALL after verified silence, or if
-        // the firmware rejects VOICE_DOWNLINK. Never open a handset microphone here.
-        val sources = intArrayOf(MediaRecorder.AudioSource.VOICE_DOWNLINK, MediaRecorder.AudioSource.VOICE_CALL)
-        if (preferVoiceCall) sources.reverse()
+        // VOICE_CALL contains the injected TX on PHB110. Keep it out of all
+        // live sessions, including initial opens, rebinds and fallback.
+        val sources = if (allowMixedProbe) intArrayOf(MediaRecorder.AudioSource.VOICE_DOWNLINK, MediaRecorder.AudioSource.VOICE_CALL)
+            else intArrayOf(MediaRecorder.AudioSource.VOICE_DOWNLINK)
         for (preset in sources) {
             val record = runCatching {
                 val attrBuilder = AudioAttributes.Builder()
@@ -537,7 +577,7 @@ class CallRedirectAudioStrategy(
                         runCatching { fallbackInitialized?.stop(); fallbackInitialized?.release() }
                         return record
                     }
-                    if (fallbackInitialized == null) {
+                    if (record.routedDevice == null && fallbackInitialized == null) {
                         fallbackInitialized = record
                         continue
                     }

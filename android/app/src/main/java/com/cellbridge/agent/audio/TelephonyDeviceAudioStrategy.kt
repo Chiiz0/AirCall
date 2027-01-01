@@ -1,7 +1,10 @@
 package com.cellbridge.agent.audio
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -18,7 +21,10 @@ import kotlin.concurrent.thread
  * Strategy B (Fallback): Direct AudioDeviceInfo.TYPE_TELEPHONY device binding for customized ROM builds.
  * Routes uplink PCM frames to TYPE_TELEPHONY output, reads VOICE_DOWNLINK input, and mutes physical handset output.
  */
-class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
+class TelephonyDeviceAudioStrategy(
+    private val context: Context,
+    private val allowMixedProbe: Boolean = false
+) : CallAudioTap {
 
     private val audioManager = context.getSystemService(AudioManager::class.java)
 
@@ -32,11 +38,62 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
     override val isRunning: Boolean
         get() = running.get()
 
+    @Volatile
     private var downlinkRecord: AudioRecord? = null
+    override val downlinkSource: Int?
+        get() = downlinkRecord?.audioSource
     private var uplinkTrack: AudioTrack? = null
     private var captureThread: Thread? = null
     private var wasVoiceStreamMutedByUs: Boolean = false
     private var wasMicMutedByUs: Boolean = false
+    private var protecting = false
+    private val volumeGuard = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1) == AudioManager.STREAM_VOICE_CALL) {
+                synchronized(this@TelephonyDeviceAudioStrategy) {
+                    if (protecting) muteVoiceOutput()
+                }
+            }
+        }
+    }
+
+    // Telecom can restore the call volume on DIALING -> ACTIVE. Listen for
+    // that change until the last RX/TX stream has been released.
+    @Synchronized
+    internal fun protectHandset() {
+        if (!protecting) {
+            protecting = true
+            runCatching {
+                val filter = IntentFilter("android.media.VOLUME_CHANGED_ACTION").apply {
+                    addAction("android.media.STREAM_MUTE_CHANGED_ACTION")
+                }
+                context.registerReceiver(volumeGuard, filter, Context.RECEIVER_EXPORTED)
+            }.onFailure { Log.w(TAG, "Voice volume guard unavailable", it) }
+        }
+        recheckHandsetMute()
+    }
+
+    // A delayed check cannot re-register the receiver or mute a later call.
+    @Synchronized
+    internal fun recheckHandsetMute() {
+        if (!protecting) return
+        muteVoiceOutput()
+        runCatching {
+            if (!audioManager.isMicrophoneMute) {
+                audioManager.isMicrophoneMute = true
+                wasMicMutedByUs = true
+            }
+        }
+    }
+
+    private fun muteVoiceOutput() {
+        runCatching {
+            if (!audioManager.isStreamMute(AudioManager.STREAM_VOICE_CALL)) {
+                audioManager.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_MUTE, 0)
+                wasVoiceStreamMutedByUs = true
+            }
+        }
+    }
 
     @Volatile
     override var consecutiveReadErrors: Int = 0
@@ -85,10 +142,10 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(frameBytes * 4)
 
-            // Try VOICE_DOWNLINK first, then VOICE_CALL (for Xiaomi/Samsung/MTK HALs); only allow VOICE_RECOGNITION when bound to telephonyIn.
+            // Only the standalone Phase 0 probe may explicitly open mixed call audio.
             val candidateSources = buildList {
                 add(MediaRecorder.AudioSource.VOICE_DOWNLINK)
-                add(MediaRecorder.AudioSource.VOICE_CALL)
+                if (allowMixedProbe) add(MediaRecorder.AudioSource.VOICE_CALL)
                 if (telephonyIn != null) {
                     add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
                 }
@@ -115,7 +172,7 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
                         candidate.startRecording()
                         candidate.recordingState == AudioRecord.RECORDSTATE_RECORDING
                     }.getOrDefault(false)
-                    if (startedOk && candidate.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY) {
+                    if (startedOk && candidate.audioSource == src && candidate.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY) {
                         record = candidate
                         break
                     }
@@ -165,21 +222,7 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
                 return false
             }
 
-            if (!audioManager.isStreamMute(AudioManager.STREAM_VOICE_CALL)) {
-                audioManager.adjustStreamVolume(
-                    AudioManager.STREAM_VOICE_CALL,
-                    AudioManager.ADJUST_MUTE,
-                    0
-                )
-                wasVoiceStreamMutedByUs = true
-            }
-            if (!audioManager.isMicrophoneMute) {
-                runCatching {
-                    audioManager.isMicrophoneMute = true
-                    wasMicMutedByUs = true
-                }
-            }
-
+            protectHandset()
             this.sampleRateHz = rate
             this.downlinkRecord = record
             this.uplinkTrack = track
@@ -209,7 +252,7 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
                 }
             }
 
-            Log.i(TAG, "Started Strategy B ($strategyName) @ ${rate}Hz")
+            Log.i(TAG, "Started Strategy B ($strategyName) @ ${rate}Hz src=${record.audioSource}")
             true
         }.getOrElse { err ->
             Log.w(TAG, "Strategy B start failed @ ${rate}Hz: ${err.message}")
@@ -226,6 +269,7 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
         return written == pcm20ms.size
     }
 
+    @Synchronized
     override fun stop() {
         running.set(false)
         // Stop native AudioRecord/AudioTrack BEFORE joining captureThread so blocked JNI read/write unblocks in 0ms!
@@ -247,6 +291,10 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
             runCatching { uplinkTrack?.release() }
             uplinkTrack = null
 
+            if (protecting) {
+                protecting = false
+                runCatching { context.unregisterReceiver(volumeGuard) }
+            }
             if (wasVoiceStreamMutedByUs) {
                 wasVoiceStreamMutedByUs = false
                 runCatching {

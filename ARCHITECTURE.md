@@ -43,6 +43,8 @@ flowchart LR
     APNs -->|"Wake Sealed Ciphertext"| iPhone
 ```
 
+See [Outbound call audio and OnePlus 11 verification](OUTBOUND_AUDIO.md) for the ringback route, cellular audio capture, RTP diagnostics and call teardown.
+
 ---
 
 ## 2. Three-Pillar Distribution & Trust Model
