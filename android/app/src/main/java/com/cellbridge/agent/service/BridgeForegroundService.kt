@@ -217,6 +217,7 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
             if (::oemHarassmentSync.isInitialized) {
                 oemHarassmentSync.start()
             }
+            displayGuard.checkAccess()
         }.start()
 
         smsObserver.register()
@@ -388,35 +389,40 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         disconnectCode: Int,
         reasonDetail: String,
         wasActive: Boolean
-    ) = signalingClient.dispatchCallEvent {
-        // Remote cancellations have already ended the bridge. Never forget their IDs
-        // when Telecom confirms removal, or a replayed dial could place a second call.
-        if (!calls.owns(callId)) return@dispatchCallEvent
-        endBridge(callId)
+    ) {
+        // Only onCallRemoved confirms a cellular disconnect. The iPhone may already
+        // have ended our bridge, with its RTC teardown still blocking the FIFO.
+        displayGuard.removed(callId) { activeBridgedCallId == null }
+        signalingClient.dispatchCallEvent {
+            // Remote cancellations have already ended the bridge. Never forget their IDs
+            // when Telecom confirms removal, or a replayed dial could place a second call.
+            if (!calls.owns(callId)) return@dispatchCallEvent
+            endBridge(callId)
 
-        val reason = when {
-            !wasActive && (disconnectCode == DisconnectCause.MISSED || disconnectCode == DisconnectCause.REMOTE) ->
-                HangupReason.HANGUP_REASON_REMOTE_CANCEL
-            disconnectCode == DisconnectCause.BUSY ->
-                HangupReason.HANGUP_REASON_USER_BUSY
-            disconnectCode == DisconnectCause.ERROR ||
-                disconnectCode == DisconnectCause.RESTRICTED ||
-                disconnectCode == DisconnectCause.CONNECTION_MANAGER_NOT_SUPPORTED ->
-                HangupReason.HANGUP_REASON_NO_CARRIER
-            disconnectCode == DisconnectCause.REMOTE ->
-                HangupReason.HANGUP_REASON_REMOTE_HANGUP
-            else ->
-                HangupReason.HANGUP_REASON_NORMAL_CLEARING
-        }
+            val reason = when {
+                !wasActive && (disconnectCode == DisconnectCause.MISSED || disconnectCode == DisconnectCause.REMOTE) ->
+                    HangupReason.HANGUP_REASON_REMOTE_CANCEL
+                disconnectCode == DisconnectCause.BUSY ->
+                    HangupReason.HANGUP_REASON_USER_BUSY
+                disconnectCode == DisconnectCause.ERROR ||
+                    disconnectCode == DisconnectCause.RESTRICTED ||
+                    disconnectCode == DisconnectCause.CONNECTION_MANAGER_NOT_SUPPORTED ->
+                    HangupReason.HANGUP_REASON_NO_CARRIER
+                disconnectCode == DisconnectCause.REMOTE ->
+                    HangupReason.HANGUP_REASON_REMOTE_HANGUP
+                else ->
+                    HangupReason.HANGUP_REASON_NORMAL_CLEARING
+            }
 
-        signalingClient.sendReliableControlEnvelope("call.hangup") {
-            setCallHangup(
-                CallHangup.newBuilder()
-                    .setCallId(callId)
-                    .setReason(reason)
-                    .setDetail(reasonDetail)
-                    .build()
-            )
+            signalingClient.sendReliableControlEnvelope("call.hangup") {
+                setCallHangup(
+                    CallHangup.newBuilder()
+                        .setCallId(callId)
+                        .setReason(reason)
+                        .setDetail(reasonDetail)
+                        .build()
+                )
+            }
         }
     }
 
@@ -612,6 +618,8 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
     // --- Helpers ---
 
     fun getAudioEngine(): AdaptiveCallAudioEngine = audioEngine
+    internal fun checkDisplayAccess() = displayGuard.checkAccess()
+    internal fun displayAccessReady(): Boolean? = displayGuard.accessReady
     fun getTelecomController(): DualSimTelecomController = telecomController
     fun isSignalingOnline(): Boolean = ::signalingClient.isInitialized && signalingClient.isConnected
     fun getSignalingRttMs(): Long? = if (::signalingClient.isInitialized) signalingClient.currentRttMs else null
@@ -623,7 +631,6 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         // Keep a placed but unmatched request until onCallAdded or TTL. No handset
         // call can be selected merely because its ID was supplied by the peer.
         if (disconnect && BridgeInCallService.isCallAlive(callId)) BridgeInCallService.rejectOrHangup(callId)
-        displayGuard.ended(callId) { activeBridgedCallId == null }
         runCatching { rtcEngine.closeActiveSession() }.onFailure { Log.e(TAG, "Media teardown failed", it) }
         promoteForegroundCallMode(inCall = false)
         releaseCallWakeLock()

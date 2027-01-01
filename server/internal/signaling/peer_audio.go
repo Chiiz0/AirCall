@@ -19,14 +19,18 @@ const (
 // Each endpoint of the trunk records only what it can observe. Sent means
 // written to the WebSocket, not received or played by the remote handset.
 type peerAudioDirectionSnapshot struct {
-	Queued        uint64 `json:"queued"`
-	Sent          uint64 `json:"sent"`
-	Dropped       uint64 `json:"dropped"`
-	WriteErrors   uint64 `json:"write_errors"`
-	Received      uint64 `json:"received"`
-	InjectErrors  uint64 `json:"inject_errors"`
-	MaxQueueMs    uint32 `json:"max_queue_ms"`
-	WindowQueueMs uint32 `json:"window_queue_ms"`
+	Queued              uint64 `json:"queued"`
+	Sent                uint64 `json:"sent"`
+	Dropped             uint64 `json:"dropped"`
+	DroppedFull         uint64 `json:"dropped_full"`
+	DroppedExpired      uint64 `json:"dropped_expired"`
+	DroppedDisconnected uint64 `json:"dropped_disconnected"`
+	PeakEnqueued10Ms    uint32 `json:"peak_enqueued_10ms"`
+	WriteErrors         uint64 `json:"write_errors"`
+	Received            uint64 `json:"received"`
+	InjectErrors        uint64 `json:"inject_errors"`
+	MaxQueueMs          uint32 `json:"max_queue_ms"`
+	WindowQueueMs       uint32 `json:"window_queue_ms"`
 }
 
 type peerAudioSnapshot struct {
@@ -41,9 +45,29 @@ type peerAudioCounters struct {
 }
 
 type peerAudioDirection struct {
-	ended atomic.Bool
-	mu    sync.Mutex
-	stats peerAudioDirectionSnapshot
+	ended        atomic.Bool
+	mu           sync.Mutex
+	stats        peerAudioDirectionSnapshot
+	burstStart   time.Time
+	burstPackets uint32
+}
+
+// Count arrivals in non-overlapping 10 ms windows anchored at the first
+// packet. A normal 20 ms Opus stream peaks at one, even across DTX gaps.
+func (d *peerAudioDirection) recordEnqueue(now time.Time, closed bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.stats.Queued++
+	if closed {
+		d.stats.Dropped++
+		d.stats.DroppedDisconnected++
+		return
+	}
+	if age := now.Sub(d.burstStart); age < 0 || age >= 10*time.Millisecond {
+		d.burstStart, d.burstPackets = now, 0
+	}
+	d.burstPackets++
+	d.stats.PeakEnqueued10Ms = max(d.stats.PeakEnqueued10Ms, d.burstPackets)
 }
 
 func (d *peerAudioDirection) snapshot() peerAudioDirectionSnapshot {
@@ -104,12 +128,7 @@ func (q *peerAudioQueue) enqueue(f peerAudioFrame) {
 	if f.direction.ended.Load() {
 		return
 	}
-	f.direction.mu.Lock()
-	f.direction.stats.Queued++
-	if q.closed {
-		f.direction.stats.Dropped++
-	}
-	f.direction.mu.Unlock()
+	f.direction.recordEnqueue(f.enqueued, q.closed)
 	if q.closed {
 		return
 	}
@@ -134,6 +153,14 @@ func (q *peerAudioQueue) removeFirst(now time.Time, drop bool) peerAudioFrame {
 	d.stats.MaxQueueMs = max(d.stats.MaxQueueMs, age)
 	if drop {
 		d.stats.Dropped++
+		switch {
+		case q.closed:
+			d.stats.DroppedDisconnected++
+		case now.Sub(f.enqueued) >= peerAudioMaxAge:
+			d.stats.DroppedExpired++
+		default:
+			d.stats.DroppedFull++
+		}
 	}
 	d.mu.Unlock()
 	return f
@@ -188,6 +215,7 @@ func (h *Hub) ForwardLocalTrackRTP(callID string, fromLeg media.Leg, rawRTP []by
 	if peer == nil {
 		d.mu.Lock()
 		d.stats.Dropped++
+		d.stats.DroppedDisconnected++
 		d.mu.Unlock()
 		return
 	}

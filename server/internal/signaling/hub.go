@@ -334,7 +334,13 @@ func (h *Hub) HandleLocalICE(callID string, leg media.Leg, ice *bridgev1.RtcIce)
 
 // HandleLegState logs WebRTC PeerConnection state transitions and triggers server-side ICE Restart on Failed legs.
 func (h *Hub) HandleLegState(callID string, leg media.Leg, state webrtc.PeerConnectionState) {
-	h.log.Info("WebRTC leg state changed", "call_id", callID, "leg", leg.String(), "state", state.String())
+	log := h.log
+	if state == webrtc.PeerConnectionStateConnected && h.cfg.Media != nil {
+		if sess, ok := h.cfg.Media.GetSession(callID); ok {
+			log = log.With("media_protocol", sess.MediaProtocol(leg))
+		}
+	}
+	log.Info("WebRTC leg state changed", "call_id", callID, "leg", leg.String(), "state", state.String())
 	if state != webrtc.PeerConnectionStateFailed || h.cfg.Media == nil || h.closed.Load() {
 		return
 	}

@@ -20,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Native iOS Phone Keypad & In-Call Auto-DTMF OTP**: Full-screen frosted-glass in-call UI with collapsible status pill, Taptic haptics, smart number formatting, dual-SIM `1`/`2` carrier badges, and 1-tap sequential DTMF transmission for fresh OTP codes received during a call.
 
 ### Fixed
+- On a locked OnePlus 11, wait for Telecom to remove the call before checking for a disconnect wake. Verify the gateway's own root access and skip sleep after user interaction or a new call.
+- iOS can recover earlier when audio stalls and connectivity checks also stop receiving replies. Relay logs distinguish bursts, expired audio and peer disconnects.
 - Congested relay and Android queues now discard stale audio first. Federated peers can interleave RTP with large control messages when both support chunking.
 - **Physical Ringback Isolation (`TelecomRingbackRoute`)**: Redirected Android UID `1000` Telecom signaling `ToneGenerator` streams into `REMOTE_SUBMIX` so outbound calls no longer ring aloud on the physical Android gateway speaker while streaming carrier early media or `450 Hz` digital ringback to iPhone.
 - **Adaptive Downlink Recovery & Anti-Aliasing Uplink Filter**: Excluded `VOICE_CALL` mixed sources from live WebRTC bridging to eliminate self-echo, added proactive pre-answer mute + `TYPE_TELEPHONY` switching heuristics and stuck-RX self-recovery (`TelephonyRxRecovery`), and added a continuous low-pass anti-aliasing filter (`<= 1.5 ms` group delay) when downsampling `48 kHz` WebRTC audio to `32 / 16 / 8 kHz` cellular uplink.

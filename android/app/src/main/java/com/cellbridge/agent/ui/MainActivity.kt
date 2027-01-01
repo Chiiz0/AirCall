@@ -400,6 +400,9 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshDiagnostics()
+        if (quietSettings.enabled) CoroutineScope(Dispatchers.IO).launch {
+            BridgeForegroundService.instance?.checkDisplayAccess()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -438,6 +441,11 @@ class MainActivity : AppCompatActivity() {
         val zh = chinese
         val active = quietSettings.enabled
         val restoring = active || quietSettings.needsRestore
+        val access = when (BridgeForegroundService.instance?.displayAccessReady()) {
+            true -> if (zh) "已验证" else "Verified"
+            false -> if (zh) "未通过，请检查 AirCall 的超级用户授权" else "Check superuser access for AirCall"
+            null -> if (zh) "待检测" else "Pending"
+        }
         val state = if (active) (if (zh) "已开启" else "On") else (if (zh) "已关闭" else "Off")
         val vibration = when (quietSettings.vibration()) {
             null -> if (zh) "请查看系统设置" else "Check system settings"
@@ -454,10 +462,12 @@ class MainActivity : AppCompatActivity() {
             .setMessage(buildString {
                 if (zh) {
                     appendLine("对方接通或挂断时振动  ·  $vibration")
+                    if (active) appendLine("熄屏所需的 root 权限  ·  $access")
                     appendLine()
                     append("开启后关闭整台手机的接通和挂断振动。关闭模式时恢复原设置，保留你后续的手动更改。一加 11 锁屏时，若系统电话在远程挂断后唤醒屏幕，将尝试通过 root 恢复熄屏。系统仍可能短暂亮屏并显示通话隐私提示。")
                 } else {
                     appendLine("Vibrate on answer or disconnect  ·  $vibration")
+                    if (active) appendLine("Root access for sleep  ·  $access")
                     appendLine()
                     append("This mode turns off call connection and disconnect vibration for the entire phone. Turning it off restores the previous settings unless you changed them. On a locked OnePlus 11, root may restore sleep after a Telecom wake on disconnect. Brief wakes and privacy indicators may still occur.")
                 }
@@ -470,7 +480,11 @@ class MainActivity : AppCompatActivity() {
     private fun editQuietSettings(enable: Boolean) {
         quietSettingsButton.isEnabled = false
         CoroutineScope(Dispatchers.Main).launch {
-            val ok = withContext(Dispatchers.IO) { quietSettings.setEnabled(enable) }
+            val ok = withContext(Dispatchers.IO) {
+                quietSettings.setEnabled(enable).also {
+                    if (enable && it) BridgeForegroundService.instance?.checkDisplayAccess()
+                }
+            }
             if (isFinishing || isDestroyed) return@launch
             quietSettingsButton.isEnabled = true
             refreshDiagnostics()

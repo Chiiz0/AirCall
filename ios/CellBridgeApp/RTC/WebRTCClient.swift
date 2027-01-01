@@ -79,11 +79,12 @@ struct OfferRecovery {
     }
 }
 
-/// A quiet Opus stream can still be healthy. Require four seconds of increasing
-/// concealment without a single new RTP packet on an established stream.
+/// Silence is normal with Opus DTX. Accelerate recovery only if independent
+/// connectivity checks on the same path also went unanswered.
 struct InboundAudioWatchdog {
-    private var last: (packets: UInt64, concealed: UInt64, time: TimeInterval)?
+    private var last: (packets: UInt64, concealed: UInt64, time: TimeInterval, checks: RTCQualityMeter.Checks?)?
     private var stalledSince: TimeInterval?
+    private var unansweredSince: (sent: UInt64, time: TimeInterval)?
     private var lastRestart: TimeInterval?
     var needsHandoff = false
     var disconnectedAt: TimeInterval?
@@ -95,22 +96,33 @@ struct InboundAudioWatchdog {
     mutating func resetSamples() {
         last = nil
         stalledSince = nil
+        unansweredSince = nil
     }
 
-    mutating func observe(packets: UInt64?, concealed: UInt64?, playing: Bool, now: TimeInterval) -> Bool {
+    mutating func observe(packets: UInt64?, concealed: UInt64?, playing: Bool, now: TimeInterval,
+                          checks: RTCQualityMeter.Checks? = nil) -> Bool {
         guard playing, !onHold, let packets, packets > 0, let concealed else {
             resetSamples()
             return false
         }
-        defer { last = (packets, concealed, now) }
+        defer { last = (packets, concealed, now, checks) }
         guard let last, last.packets == packets, concealed > last.concealed,
-              now - last.time < 3.5 else {
+              now > last.time, now - last.time < 3.5 else {
             stalledSince = nil
+            unansweredSince = nil
             return false
         }
-        if let stalledSince { return now - stalledSince >= 4 }
-        stalledSince = last.time
-        return false
+        if let checks, let previous = last.checks, checks.pairID == previous.pairID,
+           checks.answered == previous.answered, checks.sent >= previous.sent {
+            if unansweredSince == nil { unansweredSince = (previous.sent, last.time) }
+            if let start = unansweredSince, now - start.time >= 2, checks.sent - start.sent >= 2 {
+                return true
+            }
+        } else {
+            unansweredSince = nil
+        }
+        if stalledSince == nil { stalledSince = last.time }
+        return stalledSince.map { now - $0 >= 4 } ?? false
     }
 
     mutating func beginRestart(negotiated: Bool, now: TimeInterval) -> Bool {
@@ -123,7 +135,7 @@ struct InboundAudioWatchdog {
 
     // Re-check deferred handoffs and disconnects after hold, negotiation or cooldown ends.
     func needsRestart(failed: Bool, now: TimeInterval) -> Bool {
-        !onHold && (needsHandoff || failed || disconnectedAt.map { now - $0 >= 3.5 } == true)
+        !onHold && (needsHandoff || failed || disconnectedAt.map { now - $0 >= 1.25 } == true)
     }
 }
 
@@ -181,6 +193,10 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         config.sdpSemantics = .unifiedPlan
         config.enableImplicitRollback = true
         config.continualGatheringPolicy = .gatherContinually
+        // Keep backup pairs reachable during an established call. Preserve TCP
+        // fallback and the user's selected signaling node across ICE restarts.
+        config.iceCheckIntervalStrongConnectivity = 1000
+        config.iceBackupCandidatePairPingInterval = 1500
         config.audioJitterBufferMaxPackets = 20
         config.audioJitterBufferFastAccelerate = true
         if let creds, let urls = creds.urls, !urls.isEmpty {
@@ -544,7 +560,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
 
     // Keep sampling while the call is active, logging only startup and stalls.
     private func sampleInboundAudio(generation: UInt64, initialLogs: Int) {
-        pathQueue.asyncAfter(deadline: .now() + (initialLogs > 0 ? 1.0 : 2.0)) { [weak self] in
+        pathQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard let self else { return }
             let pc = self.lock.withLock {
                 self.sessionGeneration == generation ? self.peerConnection : nil
@@ -570,7 +586,8 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
                 self.lock.lock()
                 guard self.peerConnection === pc, let callID = self.activeCallID else { self.lock.unlock(); return }
                 let active = playing && self.remoteDescriptionReady && !self.watchdog.onHold
-                let stalled = self.watchdog.observe(packets: packets, concealed: concealed, playing: active, now: now)
+                let stalled = self.watchdog.observe(packets: packets, concealed: concealed, playing: active,
+                                                    now: now, checks: reading.checks)
                 let sample: CallQuality?
                 if active {
                     sample = self.qualityMeter.sample(reading, callID: callID)
@@ -634,6 +651,11 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
             return proto
         }
         let path = [describe("localCandidateId"), describe("remoteCandidateId")].compactMap { $0 }.joined(separator: "->")
+        let checks: RTCQualityMeter.Checks? = pair.flatMap { selected in
+            guard let sent = selected.values["requestsSent"] as? NSNumber,
+                  let answered = selected.values["responsesReceived"] as? NSNumber else { return nil }
+            return .init(pairID: selected.id, sent: sent.uint64Value, answered: answered.uint64Value)
+        }
         let rxStream = inboundID.map { $0 + "/" + ((inbound?.values["ssrc"] as? NSNumber)?.stringValue ?? "") }
         let txStream = outbound.map { $0.key + "/" + (($0.value.values["ssrc"] as? NSNumber)?.stringValue ?? "") }
         return RTCQualityMeter.Reading(
@@ -650,7 +672,8 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
             bufferDelay: (inbound?.values["jitterBufferDelay"] as? NSNumber)?.doubleValue,
             emitted: (inbound?.values["jitterBufferEmittedCount"] as? NSNumber)?.doubleValue,
             targetDelay: (inbound?.values["jitterBufferTargetDelay"] as? NSNumber)?.doubleValue,
-            removed: (inbound?.values["removedSamplesForAcceleration"] as? NSNumber)?.doubleValue
+            removed: (inbound?.values["removedSamplesForAcceleration"] as? NSNumber)?.doubleValue,
+            checks: checks
         )
     }
     #endif

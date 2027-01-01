@@ -109,6 +109,9 @@ func TestEmbeddedTURNAndZeroTranscodeOpusBridge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetOrCreateSession: %v", err)
 	}
+	if got := sess.MediaProtocol(LegIOS); got != "unknown" {
+		t.Fatalf("protocol before ICE selection = %q", got)
+	}
 
 	// Client PeerConnections use their own ephemeral UDP sockets (not sharing server's ICEUDPMux).
 	clientMedia := &webrtc.MediaEngine{}
@@ -287,6 +290,12 @@ func TestEmbeddedTURNAndZeroTranscodeOpusBridge(t *testing.T) {
 	if iosReceived.Load() < 5 || androidReceived.Load() < 5 {
 		t.Fatalf("bidirectional zero-copy RTP relay stalled: iosReceived=%d androidReceived=%d",
 			iosReceived.Load(), androidReceived.Load())
+	}
+
+	for _, leg := range []Leg{LegAndroid, LegIOS} {
+		if got := sess.MediaProtocol(leg); got != "udp" {
+			t.Fatalf("%s selected protocol = %q, want udp", leg, got)
+		}
 	}
 
 	// 3. Verify Phase 3 ICE Restart re-offer on iOS leg (Wi-Fi -> 5G seamless handoff)
@@ -497,5 +506,10 @@ func TestSinglePortHTTPAndWebRTCICETCPDemux(t *testing.T) {
 	}
 	if iosGot.Load() < 5 || andGot.Load() < 5 {
 		t.Fatalf("ICE-TCP single-port RTP relay failed: iosGot=%d andGot=%d", iosGot.Load(), andGot.Load())
+	}
+	for _, leg := range []Leg{LegAndroid, LegIOS} {
+		if got := sess.MediaProtocol(leg); got != "tcp" {
+			t.Fatalf("%s selected protocol = %q, want tcp", leg, got)
+		}
 	}
 }

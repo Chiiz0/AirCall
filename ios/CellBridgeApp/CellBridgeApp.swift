@@ -7,6 +7,11 @@ public final class CellBridgeAppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         BridgeAppState.shared.bootstrap()
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["AIRCALL_DIAGNOSE_QUALITY"] == "1" {
+            DispatchQueue.global(qos: .utility).async { LocalBridgeStore.shared.printRecentQuality() }
+        }
+        #endif
         return true
     }
 

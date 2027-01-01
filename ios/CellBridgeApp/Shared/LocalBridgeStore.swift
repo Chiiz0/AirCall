@@ -374,8 +374,7 @@ public final class LocalBridgeStore: @unchecked Sendable {
         }
     }
 
-    /// At four directions sampled every two seconds, 72,000 samples cover about
-    /// ten hours. Use the rowid index for pruning, even before a call log arrives.
+    /// Use the rowid index for pruning, even before a call log arrives.
     public func saveCallQuality(_ sample: CallQuality, maxRows: Int = 72_000) {
         guard !sample.call_id.isEmpty, sample.call_id.utf8.count <= 256, !sample.call_id.utf8.contains(0),
               let time = sample.sampled_at_ms, time > 0, maxRows > 0,
@@ -431,6 +430,33 @@ public final class LocalBridgeStore: @unchecked Sendable {
         }
         return history
     }
+
+    #if DEBUG
+    /// Explicit local Xcode diagnostics only. Query telemetry, never the SMS or call log tables.
+    func printRecentQuality() {
+        let ids: [String] = lock.withLock {
+            guard let db else { return [] }
+            let sql = "SELECT call_id FROM local_call_quality GROUP BY call_id ORDER BY MAX(rowid) DESC LIMIT 2"
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(statement) }
+            var result: [String] = []
+            while sqlite3_step(statement) == SQLITE_ROW { result.append(colString(statement, 0)) }
+            return result
+        }
+        let encoder = JSONEncoder()
+        for (index, id) in ids.enumerated() {
+            for var row in callQualityHistory(callID: id).suffix(600) {
+                row.call_id = String(index)
+                row.transport = CallQuality.safeTransport(row.transport)
+                if let data = try? encoder.encode(row) {
+                    print("AirCallQuality " + String(decoding: data, as: UTF8.self))
+                }
+            }
+        }
+        print("AirCallQuality End")
+    }
+    #endif
 
     public func loadRecentCalls(limit: Int = 150) -> [CallLogEntryWire] {
         lock.lock()

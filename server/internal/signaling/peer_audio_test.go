@@ -31,8 +31,35 @@ func TestPeerAudioDropsOldestAndExpiresWithoutNewTraffic(t *testing.T) {
 	if _, ok := q.take(start.Add(peerAudioMaxAge)); ok {
 		t.Fatal("a frame at the playout deadline must not be replayed")
 	}
-	if s := d.snapshot(); s.Dropped != 3 || s.MaxQueueMs != uint32(peerAudioMaxAge.Milliseconds()) {
+	if s := d.snapshot(); s.Dropped != 3 || s.DroppedFull != 2 || s.DroppedExpired != 1 ||
+		s.DroppedDisconnected != 0 || s.MaxQueueMs != uint32(peerAudioMaxAge.Milliseconds()) {
 		t.Fatalf("missing expiration counters: %+v", s)
+	}
+}
+
+func TestPeerAudioBurstAfterGap(t *testing.T) {
+	var q peerAudioQueue
+	var d peerAudioDirection
+	start := time.Now()
+	for i := range 3 {
+		now := start.Add(time.Duration(i) * 20 * time.Millisecond)
+		q.enqueue(peerAudioFrame{nil, now, &d})
+		q.take(now)
+	}
+	if s := d.snapshot(); s.PeakEnqueued10Ms != 1 {
+		t.Fatalf("ordinary 20 ms stream counted as burst: %+v", s)
+	}
+	start = start.Add(4 * time.Second)
+	for i := range 194 {
+		q.enqueue(peerAudioFrame{nil, start.Add(time.Duration(i) * time.Microsecond), &d})
+	}
+	if s := d.snapshot(); s.PeakEnqueued10Ms != 194 || s.DroppedFull != 188 ||
+		s.Dropped != 188 || s.MaxQueueMs != 0 || len(q.frames) != peerAudioCapacity {
+		t.Fatalf("missing sub-millisecond capacity drops: %+v", s)
+	}
+	q.enqueue(peerAudioFrame{nil, start.Add(10 * time.Millisecond), &d})
+	if s := d.snapshot(); s.PeakEnqueued10Ms != 194 {
+		t.Fatalf("10 ms boundary changed previous peak: %+v", s)
 	}
 }
 
@@ -54,9 +81,13 @@ func TestPeerAudioPerCallCleanupAndReconnect(t *testing.T) {
 		t.Fatal("hangup must purge only its own audio")
 	}
 	h.clusterPeer.audio.close()
-	h.clusterPeer = &clusterPeerConn{}
 	h.ForwardLocalTrackRTP("b", media.LegAndroid, []byte{3})
-	if s := h.peerAudioSnapshot("b").AndroidToIOS; s.Queued != 2 || s.Dropped != 1 {
+	h.clusterPeer = nil
+	h.ForwardLocalTrackRTP("b", media.LegAndroid, []byte{4})
+	h.clusterPeer = &clusterPeerConn{}
+	h.ForwardLocalTrackRTP("b", media.LegAndroid, []byte{5})
+	if s := h.peerAudioSnapshot("b").AndroidToIOS; s.Queued != 3 || s.Dropped != 3 ||
+		s.DroppedDisconnected != 3 || s.DroppedFull != 0 || s.DroppedExpired != 0 {
 		t.Fatalf("call counters were not preserved across reconnect: %+v", s)
 	}
 	if s := h.peerAudioSnapshot("a"); s != (peerAudioSnapshot{}) {

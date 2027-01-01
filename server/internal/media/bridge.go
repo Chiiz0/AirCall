@@ -551,6 +551,24 @@ func (s *BridgeSession) RelayStats() (androidToIOS, iosToAndroid uint64) {
 	return s.androidToIOSPackets.Load(), s.iosToAndroidPackets.Load()
 }
 
+// MediaProtocol reports only the selected ICE protocol, never candidate addresses.
+func (s *BridgeSession) MediaProtocol(leg Leg) string {
+	for _, sender := range s.pcForLeg(leg).GetSenders() {
+		transport := sender.Transport()
+		if transport == nil || transport.ICETransport() == nil {
+			continue
+		}
+		pair, err := transport.ICETransport().GetSelectedCandidatePair()
+		if err == nil && pair != nil && pair.Local != nil {
+			switch pair.Local.Protocol {
+			case webrtc.ICEProtocolUDP, webrtc.ICEProtocolTCP:
+				return pair.Local.Protocol.String()
+			}
+		}
+	}
+	return "unknown"
+}
+
 // AcceptRemoteOffer applies a client-generated SDP Offer (including ICE Restart offers) and returns the Server's SDP Answer.
 func (s *BridgeSession) AcceptRemoteOffer(leg Leg, offerSDP string) (string, error) {
 	s.mu.Lock()

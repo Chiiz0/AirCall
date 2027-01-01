@@ -75,12 +75,70 @@ struct InboundAudioWatchdogTests {
         #expect(watch.beginRestart(negotiated: true, now: 10) == true)
         #expect(!watch.needsRestart(failed: false, now: 11))
         watch.disconnectedAt = 11
-        #expect(!watch.needsRestart(failed: false, now: 14))
+        #expect(!watch.needsRestart(failed: false, now: 12.2))
+        #expect(watch.needsRestart(failed: false, now: 12.25))
         #expect(watch.needsRestart(failed: false, now: 15))
         #expect(watch.beginRestart(negotiated: true, now: 15) == false)
         #expect(watch.needsRestart(failed: false, now: 18))
         watch.disconnectedAt = nil
         #expect(!watch.needsRestart(failed: false, now: 19))
+    }
+
+    @Test("Only stalled audio and two unanswered probes on the same path can restart early")
+    func probeEvidence() {
+        var watch = InboundAudioWatchdog()
+        func sample(_ time: Int, _ sent: UInt64, _ answers: UInt64, pair: String = "wifi",
+                    packets: UInt64 = 42) -> Bool {
+            watch.observe(packets: packets, concealed: UInt64(time) * 48_000, playing: true, now: Double(time),
+                          checks: .init(pairID: pair, sent: sent, answered: answers))
+        }
+        #expect(!sample(0, 20, 18))
+        #expect(!sample(1, 21, 18))
+        #expect(sample(2, 22, 18))
+        #expect(watch.beginRestart(negotiated: true, now: 2) == true)
+        #expect(!sample(3, 24, 20))
+        #expect(!sample(4, 25, 20))
+        #expect(!sample(5, 26, 21))
+        #expect(!sample(6, 27, 21, packets: 43))
+        #expect(!sample(7, 28, 21, packets: 43))
+        #expect(!sample(8, 29, 21, pair: "other", packets: 43))
+        #expect(!sample(9, 30, 21, pair: "other", packets: 43))
+        watch.resetSamples()
+        #expect(!sample(10, 31, 21))
+        #expect(!sample(11, 32, 21))
+        #expect(!sample(12, 32, 21))
+        #expect(!sample(13, 0, 0))
+    }
+
+    @Test("Short disconnects clear before the next recovery attempt")
+    func transientDisconnect() {
+        var watch = InboundAudioWatchdog()
+        watch.disconnectedAt = 2
+        #expect(!watch.needsRestart(failed: false, now: 3))
+        watch.disconnectedAt = nil
+        #expect(!watch.needsRestart(failed: false, now: 4))
+        watch.disconnectedAt = 5
+        watch.onHold = true
+        #expect(!watch.needsRestart(failed: false, now: 8))
+    }
+
+    @Test("Bursty reception and a stats gap cannot alone trigger an audio stall restart")
+    func burstThenGap() {
+        // Relative times and packet deltas from an affected stream. Exercise even
+        // the conservative case where concealment grows and probes go unanswered.
+        let trace: [(Double, UInt64)] = [
+            (0, 116), (1.07, 121), (2.13, 183), (3.17, 187), (4.20, 194),
+            (9.52, 363), (10.58, 389), (11.65, 422), (12.72, 422), (14.85, 532)
+        ]
+        for stride in [1, 2] {
+            var watch = InboundAudioWatchdog()
+            for (index, point) in trace.enumerated() where index.isMultiple(of: stride) {
+                let stalled = watch.observe(packets: point.1, concealed: UInt64(index * 4800),
+                                            playing: true, now: point.0,
+                                            checks: .init(pairID: "a", sent: UInt64(index), answered: 0))
+                #expect(!stalled)
+            }
+        }
     }
 
     @Test("Frozen RTP with four seconds of growing concealment triggers recovery")

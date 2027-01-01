@@ -242,6 +242,13 @@ public struct CallQualitySummary: Sendable {
 /// RTCStatistics values are cumulative except jitter and RTT (seconds). Stream
 /// identifiers stay in memory and never leave this reducer.
 struct RTCQualityMeter {
+    // Transient evidence for the local recovery logic. Never persist candidate IDs.
+    struct Checks {
+        let pairID: String
+        let sent: UInt64
+        let answered: UInt64
+    }
+
     struct Reading {
         var inboundID: String?
         var outboundID: String?
@@ -259,6 +266,7 @@ struct RTCQualityMeter {
         var emitted: Double?
         var targetDelay: Double?
         var removed: Double?
+        var checks: Checks?
     }
 
     private struct Stream {
