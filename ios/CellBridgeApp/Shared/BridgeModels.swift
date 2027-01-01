@@ -947,6 +947,7 @@ public struct BridgeEnvelope: Codable, Sendable {
     public var call_dtmf: CallDtmfWire?
     public var call_hangup: CallHangupWire?
     public var call_hold: CallHoldWire?
+    public var call_quality: CallQuality?
     public var call_state_changed: CallStateChangedWire?
     public var rtc_sdp: RtcSdpWire?
     public var rtc_ice: RtcIceWire?

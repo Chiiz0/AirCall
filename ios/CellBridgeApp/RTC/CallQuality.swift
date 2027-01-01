@@ -1,0 +1,231 @@
+import Foundation
+
+/// One observation of one direction. The iPhone supplies the arrival time locally.
+public struct CallQuality: Codable, Equatable, Sendable {
+    public var call_id: String
+    public var source: String
+    public var transport: String?
+    public var rtt_ms: Int?
+    public var jitter_ms: Int?
+    public var packets_received: Int?
+    public var packets_lost: Int?
+    public var packets_sent: Int?
+    public var remote_lost: Int?
+    public var buffer_ms: Int?
+    public var concealment_pct: Double?
+    public var queue_ms: Int?
+    public var dropped: Int?
+    public var write_errors: Int?
+    public var tx_queue_ms: Int?
+    public var tx_dropped: Int?
+    public var rx_errors: Int?
+    public var remote_rtt_ms: Int?
+    public var stream_epoch: Int?
+    public var outbound_epoch: Int?
+    public var sampled_at_ms: Int64?
+
+    public var effectiveRttMs: Int? { counter(rtt_ms) ?? counter(remote_rtt_ms) }
+
+    public func lossPct(since previous: CallQuality) -> Double? {
+        loss(since: previous, sent: false)
+    }
+
+    public func remoteLossPct(since previous: CallQuality) -> Double? {
+        loss(since: previous, sent: true)
+    }
+
+    private func loss(since previous: CallQuality, sent: Bool) -> Double? {
+        guard call_id == previous.call_id, source == previous.source,
+              (sent ? outbound_epoch == previous.outbound_epoch : stream_epoch == previous.stream_epoch),
+              let count = counter(sent ? packets_sent : packets_received),
+              let before = counter(sent ? previous.packets_sent : previous.packets_received),
+              let lost = counter(sent ? remote_lost : packets_lost),
+              let lostBefore = counter(sent ? previous.remote_lost : previous.packets_lost),
+              count >= before, lost >= lostBefore else { return nil }
+        return packetLoss(count: count - before, lost: lost - lostBefore, sent: sent)
+    }
+
+    // Do not persist addresses, candidate IDs or arbitrary text from the signaling channel.
+    static func safeTransport(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty, raw.utf8.count <= 48 else { return nil }
+        let value = raw.lowercased()
+        let endpoints = value.components(separatedBy: "->")
+        guard endpoints.count <= 2 else { return nil }
+        for endpoint in endpoints {
+            let parts = endpoint.components(separatedBy: "/")
+            guard parts.last == "udp" || parts.last == "tcp" || parts.last == "unknown" else { return nil }
+            if parts.count == 1 { continue }
+            guard parts.count == 2, ["host", "srflx", "prflx", "relay", "unknown"].contains(parts[0]) else { return nil }
+        }
+        return value
+    }
+}
+
+private func counter(_ value: Int?) -> Int? {
+    guard let value, (0...Int(Int32.max)).contains(value) else { return nil }
+    return value
+}
+
+private func packetLoss(count: Int, lost: Int, sent: Bool) -> Double? {
+    // Sent already includes missing packets. Received excludes them.
+    let expected = sent ? count : count + lost
+    guard expected > 0, lost <= expected else { return nil }
+    return Double(lost) * 100 / Double(expected)
+}
+
+/// Pass a single source in chronological order. Counter totals use the latest values
+/// in each stream, so a repeat observation does not count packets twice.
+public struct CallQualitySummary: Sendable {
+    public let latest: CallQuality?
+    public let lossPct, remoteLossPct: Double?
+    public let avgRttMs, maxRttMs, avgJitterMs, maxJitterMs: Double?
+    public let avgBufferMs, avgConcealmentPct: Double?
+    public let received, lost, sent, remoteLost: Int?
+    public let dropped, txDropped, writeErrors, rxErrors: Int?
+
+    public init(samples: [CallQuality]) {
+        let rows = samples.filter { $0.call_id == samples.first?.call_id && $0.source == samples.first?.source }
+        latest = rows.last
+        typealias Field = KeyPath<CallQuality, Int?>
+        // packetsLost can decrease when a late packet arrives. Only a changed epoch
+        // or a rollback in received/sent packets is a new baseline for that direction.
+        func total(_ field: Field, resetsWith clock: Field? = nil, pairedWith other: Field? = nil) -> Int? {
+            let direction = clock ?? field
+            // Queue and write counters are call-wide. Only RTP counters have stream epochs.
+            let epochKey: Field?
+            if direction == \CallQuality.packets_received { epochKey = \.stream_epoch }
+            else if direction == \CallQuality.packets_sent { epochKey = \.outbound_epoch }
+            else { epochKey = nil }
+            var sum: Int?
+            var previous: Int?
+            var lastCount: Int?
+            var epoch: Int?
+            for row in rows {
+                let count = counter(row[keyPath: direction])
+                let nextEpoch = epochKey.flatMap { row[keyPath: $0] }
+                if (nextEpoch != nil && epoch != nil && nextEpoch != epoch) || (count.map { $0 < (lastCount ?? 0) } == true) {
+                    previous = nil
+                    lastCount = nil
+                }
+                if let nextEpoch { epoch = nextEpoch }
+                if let count { lastCount = count }
+                if let other, counter(row[keyPath: other]) == nil { continue }
+                guard let next = counter(row[keyPath: field]) else { continue }
+                sum = (sum ?? 0) + next - (previous ?? 0)
+                previous = next
+            }
+            return sum
+        }
+        func ratio(_ count: Field, _ lost: Field, sent: Bool) -> Double? {
+            guard let n = total(count, pairedWith: lost),
+                  let l = total(lost, resetsWith: count, pairedWith: count) else { return nil }
+            return packetLoss(count: n, lost: l, sent: sent)
+        }
+        func average(_ values: [Double]) -> Double? {
+            values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
+        }
+        received = total(\.packets_received)
+        lost = total(\.packets_lost, resetsWith: \.packets_received)
+        sent = total(\.packets_sent)
+        remoteLost = total(\.remote_lost, resetsWith: \.packets_sent)
+        lossPct = ratio(\.packets_received, \.packets_lost, sent: false)
+        remoteLossPct = ratio(\.packets_sent, \.remote_lost, sent: true)
+        dropped = total(\.dropped)
+        txDropped = total(\.tx_dropped)
+        writeErrors = total(\.write_errors)
+        rxErrors = total(\.rx_errors)
+        let rtt = rows.compactMap(\.effectiveRttMs).map(Double.init)
+        let jitter = rows.compactMap { counter($0.jitter_ms) }.map(Double.init)
+        avgRttMs = average(rtt)
+        maxRttMs = rtt.max()
+        avgJitterMs = average(jitter)
+        maxJitterMs = jitter.max()
+        avgBufferMs = average(rows.compactMap { counter($0.buffer_ms) }.map(Double.init))
+        avgConcealmentPct = average(rows.compactMap(\.concealment_pct).filter { (0...100).contains($0) })
+    }
+}
+
+/// RTCStatistics values are cumulative except jitter and RTT (seconds). Stream
+/// identifiers stay in memory and never leave this reducer.
+struct RTCQualityMeter {
+    struct Reading {
+        var inboundID: String?
+        var outboundID: String?
+        var transport: String?
+        var rtt: Double?
+        var remoteRtt: Double?
+        var jitter: Double?
+        var received: Int?
+        var lost: Int?
+        var sent: Int?
+        var remoteLost: Int?
+        var concealed: Double?
+        var totalSamples: Double?
+        var bufferDelay: Double?
+        var emitted: Double?
+    }
+
+    private struct Stream {
+        private var id: String?
+        private var packets: Int?
+        private(set) var epoch = 1
+
+        // Do not turn a missing or first observation into a new stream.
+        mutating func observe(_ newID: String?, _ count: Int?) {
+            let replaced = id != nil && newID != nil && id != newID
+            let rolledBack = count.map { $0 < (packets ?? 0) } == true
+            if replaced || rolledBack {
+                epoch += 1
+                packets = nil
+            }
+            if let newID { id = newID }
+            if let count { packets = count }
+        }
+    }
+
+    private var previous: Reading?
+    private var inbound = Stream()
+    private var outbound = Stream()
+
+    mutating func pause() {
+        previous = nil
+    }
+
+    mutating func sample(_ input: Reading, callID: String) -> CallQuality? {
+        guard input.received != nil || input.sent != nil || input.rtt != nil || input.remoteRtt != nil else {
+            pause()
+            return nil
+        }
+        let previousEpoch = inbound.epoch
+        inbound.observe(input.inboundID, counter(input.received))
+        outbound.observe(input.outboundID, counter(input.sent))
+        let last = previousEpoch == inbound.epoch ? previous : nil
+        previous = input
+        func milliseconds(_ seconds: Double?) -> Int? {
+            guard let seconds, seconds.isFinite, seconds >= 0, seconds * 1000 <= Double(Int32.max) else { return nil }
+            return Int((seconds * 1000).rounded())
+        }
+        func window(_ field: KeyPath<Reading, Double?>, per units: KeyPath<Reading, Double?>) -> Double? {
+            guard let last, let value = input[keyPath: field], let before = last[keyPath: field],
+                  let count = input[keyPath: units], let prior = last[keyPath: units],
+                  value.isFinite, before >= 0, value >= before, count.isFinite, prior >= 0, count > prior else { return nil }
+            return (value - before) / (count - prior)
+        }
+        var result = CallQuality(call_id: callID, source: "ios")
+        result.stream_epoch = inbound.epoch
+        result.outbound_epoch = outbound.epoch
+        result.transport = CallQuality.safeTransport(input.transport)
+        result.rtt_ms = milliseconds(input.rtt)
+        result.remote_rtt_ms = milliseconds(input.remoteRtt)
+        result.jitter_ms = milliseconds(input.jitter)
+        result.packets_received = counter(input.received)
+        result.packets_lost = counter(input.lost)
+        result.packets_sent = counter(input.sent)
+        result.remote_lost = counter(input.remoteLost)
+        result.buffer_ms = milliseconds(window(\.bufferDelay, per: \.emitted))
+        if let ratio = window(\.concealed, per: \.totalSamples), ratio <= 1 {
+            result.concealment_pct = ratio * 100
+        }
+        return result
+    }
+}

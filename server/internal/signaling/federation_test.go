@@ -410,6 +410,30 @@ func TestDualNodeCNGlobalCrossConnectedFederationAndZeroTranscodeRTP(t *testing.
 	}
 	// Exercise both directions past the first second (50 packets) after answer.
 	pump("ACTIVE", 80)
+	// Diagnostics follow the same authenticated path, preserving optional zeros
+	// through binary Android, federated protobuf and the iPhone JSON codec.
+	zero := int32(0)
+	writeEnv(t, andConn, qualityEnvelope(&bridgev1.CallQuality{
+		CallId: callID, Source: "android", PacketsLost: &zero,
+	}), pb.WireFormatProtobuf)
+	got := make(map[string]*bridgev1.CallQuality)
+	for range 3 {
+		env := readIOSEnv("call.quality")
+		q := env.GetCallQuality()
+		if q.GetCallId() != callID || env.GetSenderRole() != bridgev1.DeviceRole_DEVICE_ROLE_SERVER {
+			t.Fatal("misrouted quality report")
+		}
+		got[q.Source] = q
+	}
+	if q := got["android"]; q == nil || q.PacketsLost == nil || q.RttMs != nil {
+		t.Fatal("lost measured zero or invented RTT")
+	}
+	for _, source := range []string{"relay_android", "relay_ios"} {
+		q := got[source]
+		if q.GetPacketsSent() < 1 || q.GetPacketsReceived() < 1 || q.Dropped == nil {
+			t.Fatalf("%s missing RTP counters: %v", source, q)
+		}
+	}
 	nodes := map[string]*Hub{"CN": cnHub, "Global": glHub}
 	for node, hub := range nodes {
 		hub.mu.RLock()

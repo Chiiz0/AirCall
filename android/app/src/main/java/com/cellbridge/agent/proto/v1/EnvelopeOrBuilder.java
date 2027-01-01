@@ -399,5 +399,16 @@ public interface EnvelopeOrBuilder extends
    */
   com.cellbridge.agent.proto.v1.ShieldIntelReport getShieldIntelReport();
 
+  /**
+   * <code>.cellbridge.v1.CallQuality call_quality = 38;</code>
+   * @return Whether the callQuality field is set.
+   */
+  boolean hasCallQuality();
+  /**
+   * <code>.cellbridge.v1.CallQuality call_quality = 38;</code>
+   * @return The callQuality.
+   */
+  com.cellbridge.agent.proto.v1.CallQuality getCallQuality();
+
   public com.cellbridge.agent.proto.v1.Envelope.PayloadCase getPayloadCase();
 }

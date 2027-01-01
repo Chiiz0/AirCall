@@ -1,0 +1,285 @@
+import SwiftUI
+import Charts
+
+private enum QualityMetric: String, CaseIterable {
+    case rtt = "往返", loss = "丢包", jitter = "抖动", buffer = "缓冲"
+
+    var unit: String { self == .loss ? "%" : "ms" }
+
+    func value(_ row: CallQuality, previous: CallQuality?) -> Double? {
+        switch self {
+        case .rtt: return row.effectiveRttMs.map(Double.init)
+        case .loss: return previous.flatMap { row.lossPct(since: $0) }
+        case .jitter: return row.jitter_ms.map(Double.init)
+        case .buffer: return row.buffer_ms.map(Double.init)
+        }
+    }
+}
+
+private struct QualityPoint: Identifiable {
+    let id: Int
+    let seconds: Double
+    let value: Double
+    let series: Int
+}
+
+// Process all samples for the summary. Keep each time bucket's worst observation
+// in the plot so a short burst is still visible in a long call.
+private struct QualityLeg {
+    let summary: CallQualitySummary
+    let peakQueue: Int?
+    let peakTX: Int?
+    let points: [QualityMetric: [QualityPoint]]
+
+    init(_ rows: [CallQuality], origin: Int64) {
+        summary = CallQualitySummary(samples: rows)
+        peakQueue = rows.compactMap(\.queue_ms).max()
+        peakTX = rows.compactMap(\.tx_queue_ms).max()
+        var series: [QualityMetric: [QualityPoint]] = [:]
+        let width = max(1, (rows.count + 239) / 240)
+        for metric in QualityMetric.allCases {
+            var points: [QualityPoint] = []
+            var previous: CallQuality?
+            var segment = 0
+            for (index, row) in rows.enumerated() {
+                defer { previous = row }
+                guard let time = row.sampled_at_ms, let y = metric.value(row, previous: previous) else {
+                    segment += 1
+                    continue
+                }
+                if let prev = previous, time - (prev.sampled_at_ms ?? time) > 5500 || row.stream_epoch != prev.stream_epoch {
+                    segment += 1
+                }
+                let point = QualityPoint(id: index, seconds: Double(time - origin) / 1000, value: y, series: segment)
+                if let last = points.last, last.id / width == index / width {
+                    if y > last.value { points[points.count - 1] = point }
+                } else {
+                    points.append(point)
+                }
+            }
+            series[metric] = points
+        }
+        points = series
+    }
+}
+
+private struct QualityReport {
+    let phone, gateway, fromPhone, fromGateway: QualityLeg
+    let start: Int64
+    let end: Int64
+    var crossNode: Bool { fromPhone.summary.latest != nil || fromGateway.summary.latest != nil }
+
+    init(_ rows: [CallQuality]) {
+        let groups = Dictionary(grouping: rows, by: \.source)
+        let origin = rows.first?.sampled_at_ms ?? 0
+        start = origin
+        end = rows.last?.sampled_at_ms ?? 0
+        phone = QualityLeg(groups["ios"] ?? [], origin: origin)
+        gateway = QualityLeg(groups["android"] ?? [], origin: origin)
+        fromPhone = QualityLeg(groups["relay_ios"] ?? [], origin: origin)
+        fromGateway = QualityLeg(groups["relay_android"] ?? [], origin: origin)
+    }
+}
+
+struct CallQualityView: View {
+    let state: BridgeAppState
+    let callID: String
+    let live: Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var report: QualityReport?
+    @State private var metric: QualityMetric = .rtt
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let report, report.start > 0 {
+                    List {
+                        trend(report)
+                        receivers(report)
+                        if report.crossNode { trunk(report) }
+                        if report.gateway.summary.latest != nil { gatewayAudio(report.gateway) }
+                    }
+                    .listStyle(.insetGrouped)
+                } else if report == nil {
+                    ProgressView()
+                } else {
+                    ContentUnavailableView(live ? "等待媒体采样" : "暂无质量记录",
+                        systemImage: "waveform.path.ecg",
+                        description: Text(live ? "建立音频连接后约每两秒更新一次。" : "仅显示此 iPhone 在通话期间保存的样本。"))
+                }
+            }
+            .navigationTitle(live ? "实时通话质量" : "通话质量")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .task(id: callID) { await loadHistory() }
+        }
+    }
+
+    private func loadHistory() async {
+        var rows: [CallQuality] = []
+        repeat {
+            // Several sources can arrive in the same millisecond. Replace that entire
+            // timestamp on the next read instead of skipping one or counting it twice.
+            let since = rows.last?.sampled_at_ms ?? 0
+            let batch = await state.qualityHistory(for: callID, since: since)
+            guard !Task.isCancelled else { return }
+            if !batch.isEmpty || report == nil {
+                while rows.last?.sampled_at_ms == since { rows.removeLast() }
+                rows.append(contentsOf: batch)
+                report = QualityReport(rows)
+            }
+            guard live else { return }
+            try? await Task.sleep(for: .seconds(2))
+        } while !Task.isCancelled
+    }
+
+    private func trend(_ report: QualityReport) -> some View {
+        Section {
+            Picker("趋势指标", selection: $metric) {
+                ForEach(QualityMetric.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .listRowSeparator(.hidden)
+            QualityTrend(report: report, metric: metric)
+                .frame(height: 180)
+        } header: {
+            HStack {
+                Text("质量趋势 · " + metric.unit).textCase(nil)
+                Spacer()
+                Text("采样跨度 \((report.end - report.start) / 1000) 秒")
+            }
+        } footer: {
+            Text(metric == .loss
+                 ? "曲线按相邻样本的收包与丢包增量计算。下方列出累计丢包率。"
+                 : "横轴为首次采样后的秒数，包含回铃阶段。往返时间分段测量，无法直接代表听到声音的延迟。")
+        }
+    }
+
+    private func receivers(_ report: QualityReport) -> some View {
+        let a = report.phone.summary
+        let b = report.gateway.summary
+        return Section {
+            tableHeader("接收端", "iPhone", "安卓网关")
+            row("平均往返", ms(a.avgRttMs), ms(b.avgRttMs))
+            row("最高往返", ms(a.maxRttMs), ms(b.maxRttMs))
+            row("接收丢包率", pct(a.lossPct), pct(b.lossPct))
+            row("收到的包", count(a.received), count(b.received))
+            row("丢失的包", count(a.lost), count(b.lost))
+            row("平均抖动", ms(a.avgJitterMs), ms(b.avgJitterMs))
+            row("平均缓冲", ms(a.avgBufferMs), ms(b.avgBufferMs))
+            row("音频补偿", pct(a.avgConcealmentPct), pct(b.avgConcealmentPct))
+            row("发送端反馈丢包", pct(a.remoteLossPct), pct(b.remoteLossPct))
+            path("iPhone", a.latest?.transport)
+            path("安卓网关", b.latest?.transport)
+        } header: {
+            Text("两端音频")
+        } footer: {
+            Text("iPhone 接收对方的声音，安卓网关接收你的声音。音频补偿是接收端补齐的采样比例。发送端反馈来自相邻中继的接收报告。横线表示缺少数据。")
+        }
+    }
+
+    private func trunk(_ report: QualityReport) -> some View {
+        let a = report.fromPhone.summary
+        let b = report.fromGateway.summary
+        return Section {
+            tableHeader("跨节点转发", "往安卓", "往 iPhone")
+            row("平均往返", ms(a.avgRttMs), ms(b.avgRttMs))
+            row("最长排队", time(report.fromPhone.peakQueue), time(report.fromGateway.peakQueue))
+            row("已发送", count(a.sent), count(b.sent))
+            row("队列丢弃", count(a.dropped), count(b.dropped))
+            row("发送失败", count(a.writeErrors), count(b.writeErrors))
+            row("接收写入失败", count(b.rxErrors), count(a.rxErrors))
+        } header: {
+            Text("节点间链路")
+        } footer: {
+            Text("排队时间只计算中继内部等待。队列主动丢弃过期音频，避免播放积压的声音。")
+        }
+    }
+
+    private func gatewayAudio(_ leg: QualityLeg) -> some View {
+        Section("安卓音频队列") {
+            tableHeader("方向", "往 iPhone", "往蜂窝")
+            row("最长排队", time(leg.peakQueue), time(leg.peakTX))
+            row("丢弃帧数", count(leg.summary.dropped), count(leg.summary.txDropped))
+            LabeledContent("蜂窝写入异常", value: count(leg.summary.writeErrors))
+                .font(.subheadline)
+        }
+    }
+
+    private func tableHeader(_ title: String, _ a: String, _ b: String) -> some View {
+        row(title, a, b).fontWeight(.semibold).foregroundStyle(.secondary)
+    }
+
+    private func row(_ title: String, _ a: String, _ b: String) -> some View {
+        HStack(spacing: 5) {
+            Text(title).frame(maxWidth: .infinity, alignment: .leading)
+            Text(a).frame(maxWidth: .infinity, alignment: .trailing)
+            Text(b).frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .font(.subheadline)
+        .monospacedDigit()
+    }
+
+    @ViewBuilder private func path(_ device: String, _ route: String?) -> some View {
+        if let route {
+            LabeledContent(device + " 路径", value: route.replacingOccurrences(of: "->", with: " → "))
+                .font(.footnote)
+        }
+    }
+
+    private func pct(_ n: Double?) -> String { n.map { String(format: "%.2f%%", $0) } ?? "—" }
+    private func ms(_ n: Double?) -> String { n.map { String(format: "%.0f ms", $0) } ?? "—" }
+    private func time(_ n: Int?) -> String { n.map { "\($0) ms" } ?? "—" }
+    private func count(_ n: Int?) -> String { n.map(String.init) ?? "—" }
+}
+
+private struct QualityTrend: View {
+    let report: QualityReport
+    let metric: QualityMetric
+
+    var body: some View {
+        let phone = report.phone.points[metric] ?? []
+        let gateway = report.gateway.points[metric] ?? []
+        let peer = metric == .rtt ? (report.fromPhone.points[metric] ?? []) : []
+        if phone.isEmpty && gateway.isEmpty && peer.isEmpty {
+            ContentUnavailableView("暂无可用样本", systemImage: "chart.xyaxis.line")
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                Chart {
+                    line(phone, name: "iPhone")
+                    line(gateway, name: "安卓网关")
+                    line(peer, name: "节点间")
+                }
+                .chartForegroundStyleScale(["iPhone": Color.blue, "安卓网关": Color.orange, "节点间": Color.teal])
+                .chartXScale(domain: 0...max(2, Double(report.end - report.start) / 1000))
+                .chartLegend(.hidden)
+                HStack(spacing: 12) {
+                    if !phone.isEmpty { legend("iPhone", .blue) }
+                    if !gateway.isEmpty { legend("安卓网关", .orange) }
+                    if !peer.isEmpty { legend("节点间", .teal) }
+                }
+            }
+        }
+    }
+
+    private func legend(_ title: String, _ color: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 8, height: 8)
+            Text(title).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    @ChartContentBuilder private func line(_ points: [QualityPoint], name: String) -> some ChartContent {
+        ForEach(points) { point in
+            LineMark(x: .value("秒", point.seconds), y: .value(metric.rawValue, point.value),
+                     series: .value("分段", name + String(point.series)))
+                .foregroundStyle(by: .value("来源", name))
+                .symbol(.circle)
+                .symbolSize(points.count < 40 ? 16 : 4)
+        }
+    }
+}

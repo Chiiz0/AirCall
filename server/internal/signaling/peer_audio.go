@@ -1,0 +1,268 @@
+package signaling
+
+import (
+	"encoding/binary"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/cellbridge/server/internal/media"
+)
+
+const (
+	peerAudioCapacity = 6 // 20 ms Opus packets
+	peerAudioMaxAge   = 120 * time.Millisecond
+	peerPingInterval  = 3 * time.Second
+)
+
+// Each endpoint of the trunk records only what it can observe. Sent means
+// written to the WebSocket, not received or played by the remote handset.
+type peerAudioDirectionSnapshot struct {
+	Queued        uint64 `json:"queued"`
+	Sent          uint64 `json:"sent"`
+	Dropped       uint64 `json:"dropped"`
+	WriteErrors   uint64 `json:"write_errors"`
+	Received      uint64 `json:"received"`
+	InjectErrors  uint64 `json:"inject_errors"`
+	MaxQueueMs    uint32 `json:"max_queue_ms"`
+	WindowQueueMs uint32 `json:"window_queue_ms"`
+}
+
+type peerAudioSnapshot struct {
+	RTTMs        uint32
+	AndroidToIOS peerAudioDirectionSnapshot
+	IOSToAndroid peerAudioDirectionSnapshot
+}
+
+type peerAudioCounters struct {
+	androidToIOS peerAudioDirection
+	iosToAndroid peerAudioDirection
+}
+
+type peerAudioDirection struct {
+	ended atomic.Bool
+	mu    sync.Mutex
+	stats peerAudioDirectionSnapshot
+}
+
+func (d *peerAudioDirection) snapshot() peerAudioDirectionSnapshot {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := d.stats
+	d.stats.WindowQueueMs = 0
+	return out
+}
+
+func (h *Hub) peerAudioSnapshot(callID string) peerAudioSnapshot {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.peerAudioSnapshotLocked(h.calls[callID])
+}
+
+func (h *Hub) peerAudioSnapshotLocked(c *activeCall) peerAudioSnapshot {
+	if c == nil {
+		return peerAudioSnapshot{}
+	}
+	out := peerAudioSnapshot{
+		AndroidToIOS: c.peerAudio.androidToIOS.snapshot(),
+		IOSToAndroid: c.peerAudio.iosToAndroid.snapshot(),
+	}
+	if peer := h.clusterPeer; peer != nil {
+		out.RTTMs = peer.ping.rtt(time.Now())
+	}
+	return out
+}
+
+func (h *Hub) finishPeerAudioLocked(c *activeCall) peerAudioSnapshot {
+	c.peerAudio.androidToIOS.ended.Store(true)
+	c.peerAudio.iosToAndroid.ended.Store(true)
+	if peer := h.clusterPeer; peer != nil {
+		peer.audio.purgeEnded()
+	}
+	return h.peerAudioSnapshotLocked(c)
+}
+
+type peerAudioFrame struct {
+	data      []byte
+	enqueued  time.Time
+	direction *peerAudioDirection
+}
+
+// Capacity protects against bursts. The separate monotonic deadline also
+// removes stale packets after a write stalls during a period of silence.
+type peerAudioQueue struct {
+	mu     sync.Mutex
+	frames []peerAudioFrame
+	ready  chan struct{}
+	closed bool
+}
+
+func (q *peerAudioQueue) enqueue(f peerAudioFrame) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if f.direction.ended.Load() {
+		return
+	}
+	f.direction.mu.Lock()
+	f.direction.stats.Queued++
+	if q.closed {
+		f.direction.stats.Dropped++
+	}
+	f.direction.mu.Unlock()
+	if q.closed {
+		return
+	}
+	for len(q.frames) > 0 && (len(q.frames) >= peerAudioCapacity || f.enqueued.Sub(q.frames[0].enqueued) >= peerAudioMaxAge) {
+		q.removeFirst(f.enqueued, true)
+	}
+	q.frames = append(q.frames, f)
+	select {
+	case q.ready <- struct{}{}:
+	default:
+	}
+}
+
+// removeFirst runs under q.mu. Never hold this lock over network I/O.
+func (q *peerAudioQueue) removeFirst(now time.Time, drop bool) peerAudioFrame {
+	f := q.frames[0]
+	q.frames = slices.Delete(q.frames, 0, 1)
+	age := uint32(max(0, now.Sub(f.enqueued).Milliseconds()))
+	d := f.direction
+	d.mu.Lock()
+	d.stats.WindowQueueMs = max(d.stats.WindowQueueMs, age)
+	d.stats.MaxQueueMs = max(d.stats.MaxQueueMs, age)
+	if drop {
+		d.stats.Dropped++
+	}
+	d.mu.Unlock()
+	return f
+}
+
+func (q *peerAudioQueue) take(now time.Time) (peerAudioFrame, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for len(q.frames) > 0 {
+		expired := now.Sub(q.frames[0].enqueued) >= peerAudioMaxAge
+		f := q.removeFirst(now, expired)
+		if !expired && !f.direction.ended.Load() {
+			return f, true
+		}
+	}
+	return peerAudioFrame{}, false
+}
+
+func (q *peerAudioQueue) purgeEnded() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.frames = slices.DeleteFunc(q.frames, func(f peerAudioFrame) bool { return f.direction.ended.Load() })
+}
+
+func (q *peerAudioQueue) close() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.closed = true
+	now := time.Now()
+	for len(q.frames) > 0 {
+		q.removeFirst(now, true)
+	}
+}
+
+// ForwardLocalTrackRTP preserves the existing binary frame format. Counters
+// belong to the call, so replacing the trunk does not reset them.
+func (h *Hub) ForwardLocalTrackRTP(callID string, fromLeg media.Leg, rawRTP []byte) {
+	if len(callID) == 0 || len(callID) > 250 || len(rawRTP) == 0 {
+		return
+	}
+	now := time.Now()
+	h.mu.RLock()
+	c, peer := h.calls[callID], h.clusterPeer
+	h.mu.RUnlock()
+	if c == nil {
+		return
+	}
+	d, direction := &c.peerAudio.androidToIOS, peerRTPDirAndroidToIOS
+	if fromLeg == media.LegIOS {
+		d, direction = &c.peerAudio.iosToAndroid, peerRTPDirIOSToAndroid
+	}
+	if peer == nil {
+		d.mu.Lock()
+		d.stats.Dropped++
+		d.mu.Unlock()
+		return
+	}
+	buf := make([]byte, 3+len(callID)+len(rawRTP))
+	buf[0], buf[1], buf[2] = peerRTPMagicByte, direction, byte(len(callID))
+	copy(buf[3:], callID)
+	copy(buf[3+len(callID):], rawRTP)
+	peer.audio.enqueue(peerAudioFrame{data: buf, enqueued: now, direction: d})
+}
+
+func (h *Hub) handlePeerBinaryRTP(data []byte) {
+	if len(data) < 5 || data[0] != peerRTPMagicByte || h.cfg.Media == nil {
+		return
+	}
+	offset := 3 + int(data[2])
+	if offset <= 3 || len(data) <= offset {
+		return
+	}
+	callID := string(data[3:offset])
+	h.mu.RLock()
+	c := h.calls[callID]
+	h.mu.RUnlock()
+	if c == nil {
+		return
+	}
+	d, leg := &c.peerAudio.androidToIOS, media.LegIOS
+	if data[1] == peerRTPDirIOSToAndroid {
+		d, leg = &c.peerAudio.iosToAndroid, media.LegAndroid
+	} else if data[1] != peerRTPDirAndroidToIOS {
+		return
+	}
+	sess, ok := h.cfg.Media.GetSession(callID)
+	failed := !ok || sess.InjectRemotePeerRTP(leg, data[offset:]) != nil
+	d.mu.Lock()
+	d.stats.Received++
+	if failed {
+		d.stats.InjectErrors++
+	}
+	d.mu.Unlock()
+}
+
+// An opaque sequence in a standard WebSocket ping also works with older
+// peers. Elapsed time is local and monotonic, independent of clock skew.
+type peerPing struct {
+	mu       sync.Mutex
+	sequence uint64
+	sentAt   time.Time
+	sampleAt time.Time
+	rttMs    uint32
+}
+
+func (p *peerPing) start(now time.Time) []byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.sentAt = now
+	p.sequence++
+	return binary.BigEndian.AppendUint64(nil, p.sequence)
+}
+
+func (p *peerPing) pong(payload string, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(payload) != 8 || binary.BigEndian.Uint64([]byte(payload)) != p.sequence || p.sentAt.IsZero() {
+		return
+	}
+	p.rttMs = uint32(max(1, now.Sub(p.sentAt).Round(time.Millisecond).Milliseconds()))
+	p.sampleAt = now
+	p.sentAt = time.Time{}
+}
+
+func (p *peerPing) rtt(now time.Time) uint32 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if now.Sub(p.sampleAt) > 3*peerPingInterval {
+		return 0
+	}
+	return p.rttMs
+}

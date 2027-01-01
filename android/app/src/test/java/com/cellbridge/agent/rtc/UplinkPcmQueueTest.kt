@@ -23,7 +23,8 @@ class UplinkPcmQueueTest {
     }
 
     private var tap = Tap()
-    private val queue = UplinkPcmQueue { tap }
+    private var ns = 0L
+    private val queue = UplinkPcmQueue(nowNs = { ns }) { tap }
     private val sink = queue.attach()
 
     private fun AudioTrackSink.half(value: Int) {
@@ -105,8 +106,24 @@ class UplinkPcmQueueTest {
     @Test
     fun stalledWriterDropsOldestCompleteFrame() {
         for (value in 1..11) repeat(2) { sink.half(value) }
-        assertEquals(10, queue.queuedFrames)
-        repeat(10) { queue.takeWrite().run() }
-        assertEquals((2..11).toList(), tap.writes.map { it.first().toInt() })
+        assertEquals(2, queue.queuedFrames)
+        repeat(2) { queue.takeWrite().run() }
+        assertEquals(listOf(10, 11), tap.writes.map { it.first().toInt() })
+        assertEquals(9, queue.snapshot().dropped)
+    }
+
+    @Test
+    fun staleHalfAndDequeuedFramesNeverReachModem() {
+        repeat(3) { sink.half(1) }
+        val held = queue.takeWrite()
+        ns += RealtimePcmQueue.MAX_AGE_NS + 1
+        held.run()
+        sink.half(2)
+        assertEquals(0, queue.queuedFrames)
+        sink.half(3)
+        ns += 7_000_000L
+        queue.takeWrite().run()
+        assertArrayEquals(ByteArray(960) { 2 } + ByteArray(960) { 3 }, tap.writes.single())
+        assertEquals(RealtimePcmQueue.Sample(7, 1, 0), queue.snapshot())
     }
 }

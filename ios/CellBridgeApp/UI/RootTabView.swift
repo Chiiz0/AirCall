@@ -195,6 +195,7 @@ private struct ActiveCallOverlayView: View {
     let onOpenCallerSms: () -> Void
 
     @State private var showKeypad = false
+    @State private var showQuality = false
     @State private var dtmfHistory = ""
     @State private var isSendingOtpDtmf = false
 
@@ -263,6 +264,9 @@ private struct ActiveCallOverlayView: View {
         }
         .foregroundStyle(.white)
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $showQuality) {
+            CallQualityView(state: state, callID: call.callID, live: true)
+        }
     }
 
     // MARK: - Ambient Backdrop
@@ -334,9 +338,14 @@ private struct ActiveCallOverlayView: View {
 
             Spacer()
 
-            // Symmetric balance spacer matching 36pt minimize button
-            Color.clear
-                .frame(width: 36, height: 36)
+            Button { showQuality = true } label: {
+                Image(systemName: "chart.xyaxis.line")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 36, height: 36)
+                    .background(Color.white.opacity(0.14), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("实时通话质量")
         }
     }
 

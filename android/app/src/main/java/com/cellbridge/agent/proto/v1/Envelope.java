@@ -56,6 +56,7 @@ public  final class Envelope extends
     SHIELD_LOOKUP_REQUEST(35),
     SHIELD_LOOKUP_RESPONSE(36),
     SHIELD_INTEL_REPORT(37),
+    CALL_QUALITY(38),
     PAYLOAD_NOT_SET(0);
     private final int value;
     private PayloadCase(int value) {
@@ -99,6 +100,7 @@ public  final class Envelope extends
         case 35: return SHIELD_LOOKUP_REQUEST;
         case 36: return SHIELD_LOOKUP_RESPONSE;
         case 37: return SHIELD_INTEL_REPORT;
+        case 38: return CALL_QUALITY;
         case 0: return PAYLOAD_NOT_SET;
         default: return null;
       }
@@ -1881,6 +1883,58 @@ public  final class Envelope extends
     }
   }
 
+  public static final int CALL_QUALITY_FIELD_NUMBER = 38;
+  /**
+   * <code>.cellbridge.v1.CallQuality call_quality = 38;</code>
+   */
+  @java.lang.Override
+  public boolean hasCallQuality() {
+    return payloadCase_ == 38;
+  }
+  /**
+   * <code>.cellbridge.v1.CallQuality call_quality = 38;</code>
+   */
+  @java.lang.Override
+  public com.cellbridge.agent.proto.v1.CallQuality getCallQuality() {
+    if (payloadCase_ == 38) {
+       return (com.cellbridge.agent.proto.v1.CallQuality) payload_;
+    }
+    return com.cellbridge.agent.proto.v1.CallQuality.getDefaultInstance();
+  }
+  /**
+   * <code>.cellbridge.v1.CallQuality call_quality = 38;</code>
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void setCallQuality(com.cellbridge.agent.proto.v1.CallQuality value) {
+    value.getClass();  // minimal bytecode null check
+    payload_ = value;
+    payloadCase_ = 38;
+  }
+  /**
+   * <code>.cellbridge.v1.CallQuality call_quality = 38;</code>
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void mergeCallQuality(com.cellbridge.agent.proto.v1.CallQuality value) {
+    value.getClass();  // minimal bytecode null check
+    if (payloadCase_ == 38 &&
+        payload_ != com.cellbridge.agent.proto.v1.CallQuality.getDefaultInstance()) {
+      payload_ = com.cellbridge.agent.proto.v1.CallQuality.newBuilder((com.cellbridge.agent.proto.v1.CallQuality) payload_)
+          .mergeFrom(value).buildPartial();
+    } else {
+      payload_ = value;
+    }
+    payloadCase_ = 38;
+  }
+  /**
+   * <code>.cellbridge.v1.CallQuality call_quality = 38;</code>
+   */
+  private void clearCallQuality() {
+    if (payloadCase_ == 38) {
+      payloadCase_ = 0;
+      payload_ = null;
+    }
+  }
+
   public static com.cellbridge.agent.proto.v1.Envelope parseFrom(
       java.nio.ByteBuffer data)
       throws com.google.protobuf.InvalidProtocolBufferException {
@@ -3657,6 +3711,54 @@ public  final class Envelope extends
       return this;
     }
 
+    /**
+     * <code>.cellbridge.v1.CallQuality call_quality = 38;</code>
+     */
+    @java.lang.Override
+    public boolean hasCallQuality() {
+      return instance.hasCallQuality();
+    }
+    /**
+     * <code>.cellbridge.v1.CallQuality call_quality = 38;</code>
+     */
+    @java.lang.Override
+    public com.cellbridge.agent.proto.v1.CallQuality getCallQuality() {
+      return instance.getCallQuality();
+    }
+    /**
+     * <code>.cellbridge.v1.CallQuality call_quality = 38;</code>
+     */
+    public Builder setCallQuality(com.cellbridge.agent.proto.v1.CallQuality value) {
+      copyOnWrite();
+      instance.setCallQuality(value);
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.CallQuality call_quality = 38;</code>
+     */
+    public Builder setCallQuality(
+        com.cellbridge.agent.proto.v1.CallQuality.Builder builderForValue) {
+      copyOnWrite();
+      instance.setCallQuality(builderForValue.build());
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.CallQuality call_quality = 38;</code>
+     */
+    public Builder mergeCallQuality(com.cellbridge.agent.proto.v1.CallQuality value) {
+      copyOnWrite();
+      instance.mergeCallQuality(value);
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.CallQuality call_quality = 38;</code>
+     */
+    public Builder clearCallQuality() {
+      copyOnWrite();
+      instance.clearCallQuality();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:cellbridge.v1.Envelope)
   }
   @java.lang.Override
@@ -3710,14 +3812,15 @@ public  final class Envelope extends
             com.cellbridge.agent.proto.v1.ShieldLookupRequest.class,
             com.cellbridge.agent.proto.v1.ShieldLookupResponse.class,
             com.cellbridge.agent.proto.v1.ShieldIntelReport.class,
+            com.cellbridge.agent.proto.v1.CallQuality.class,
           };
           java.lang.String info =
-              "\u0000#\u0001\u0000\u0001%#\u0000\u0000\u0000\u0001\u0003\u0002\u0003\u0003\u0208" +
+              "\u0000$\u0001\u0000\u0001&$\u0000\u0000\u0000\u0001\u0003\u0002\u0003\u0003\u0208" +
               "\u0004\u0208\u0005\u0002\u0006\f\u0007\u0208\n<\u0000\u000b<\u0000\f<\u0000\r<\u0000" +
               "\u000e<\u0000\u000f<\u0000\u0010<\u0000\u0011<\u0000\u0012<\u0000\u0013<\u0000\u0014" +
               "<\u0000\u0015<\u0000\u0016<\u0000\u0017<\u0000\u0018<\u0000\u0019<\u0000\u001a<\u0000" +
               "\u001b<\u0000\u001c<\u0000\u001d<\u0000\u001e<\u0000\u001f<\u0000 <\u0000!<\u0000" +
-              "\"<\u0000#<\u0000$<\u0000%<\u0000";
+              "\"<\u0000#<\u0000$<\u0000%<\u0000&<\u0000";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

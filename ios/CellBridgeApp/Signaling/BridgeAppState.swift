@@ -74,6 +74,26 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     @ObservationIgnored nonisolated(unsafe) private var cachedOutgoingSimHint: (subID: Int32, simLabel: String) = (1, "SIM1")
     public var activeCall: ActiveCallSession?
     public var recentCalls: [CallLogEntryWire] = []
+    private let qualityQueue = DispatchQueue(label: "com.cellbridge.quality", qos: .utility)
+
+    // Receipt time on a single clock keeps the two phones' charts aligned even
+    // when device wall clocks differ. Never replay diagnostics across calls.
+    private func recordQuality(_ sample: CallQuality) {
+        guard let session = callUIManager.session(for: sample.call_id), !session.isOnHold else { return }
+        var stamped = sample
+        stamped.sampled_at_ms = Int64(Date().timeIntervalSince1970 * 1000)
+        qualityQueue.async { [stamped] in
+            LocalBridgeStore.shared.saveCallQuality(stamped)
+        }
+    }
+
+    func qualityHistory(for callID: String, since: Int64) async -> [CallQuality] {
+        await withCheckedContinuation { continuation in
+            qualityQueue.async {
+                continuation.resume(returning: LocalBridgeStore.shared.callQualityHistory(callID: callID, since: since))
+            }
+        }
+    }
     public var allMessages: [StoredSMSItem] = []
     public var smsSearchQuery: String = ""
 
@@ -99,6 +119,9 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
         callMgr.delegate = self
         rtc.delegate = self
+        rtc.onQuality = { [weak self] sample in
+            Task { @MainActor in self?.recordQuality(sample) }
+        }
 
         callMgr.onSessionUpdated = { [weak self] session in
             Task { @MainActor in
@@ -721,7 +744,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         clearGatewayStatus()
         wsClient.stop()
         SharedKeychain.clearAllCredentials()
-        LocalBridgeStore.shared.clearAllLocalData()
+        qualityQueue.sync { LocalBridgeStore.shared.clearAllLocalData() }
         callShieldPolicy = .defaultPolicy()
         unreadInterceptCount = 0
         serverConnected = false
@@ -1022,6 +1045,13 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     }
 
     private func handleIncomingEnvelope(_ env: BridgeEnvelope) {
+        if let quality = env.call_quality {
+            if env.sender_role == .server, env.type == "call.quality",
+               ["android", "relay_ios", "relay_android"].contains(quality.source) {
+                recordQuality(quality)
+            }
+            return
+        }
         if let snap = env.sync_snapshot {
             androidOnline = snap.android_online ?? false
             if let turn = snap.turn_credentials {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cellbridge/server/internal/media"
@@ -25,7 +26,6 @@ const (
 	peerRTPDirAndroidToIOS      byte = 1
 	peerRTPDirIOSToAndroid      byte = 2
 	peerControlChanBuffer            = 256
-	peerRTPChanBuffer                = 512
 	peerReconnectInitialBackoff      = 1 * time.Second
 	peerReconnectMaxBackoff          = 15 * time.Second
 )
@@ -54,13 +54,17 @@ type peerWireFrame struct {
 	Snapshot           *store.ClusterSyncSnapshot `json:"snapshot,omitempty"`
 	EnvelopeProto      []byte                     `json:"envelope_proto,omitempty"`
 	PushDelegated      bool                       `json:"push_delegated,omitempty"`
+	ControlChunks      bool                       `json:"control_chunks,omitempty"`
 }
 
 type clusterPeerConn struct {
 	id                 string
 	ws                 *websocket.Conn
 	ctrlCh             chan []byte
-	rtpCh              chan []byte
+	audio              peerAudioQueue
+	ping               peerPing
+	controlChunks      atomic.Bool
+	largeControlBytes  atomic.Int64
 	closedCh           chan struct{}
 	closeOnce          sync.Once
 	mu                 sync.RWMutex
@@ -75,6 +79,7 @@ type clusterPeerConn struct {
 func (p *clusterPeerConn) close() {
 	p.closeOnce.Do(func() {
 		close(p.closedCh)
+		p.audio.close()
 		_ = p.ws.Close()
 	})
 }
@@ -277,7 +282,7 @@ func (h *Hub) runClusterPeerSession(ctx context.Context, ws *websocket.Conn) {
 		id:       "peer-" + time.Now().UTC().Format("150405.000"),
 		ws:       ws,
 		ctrlCh:   make(chan []byte, peerControlChanBuffer),
-		rtpCh:    make(chan []byte, peerRTPChanBuffer),
+		audio:    peerAudioQueue{ready: make(chan struct{}, 1)},
 		closedCh: make(chan struct{}),
 	}
 
@@ -307,66 +312,21 @@ func (h *Hub) runClusterPeerSession(ctx context.Context, ws *websocket.Conn) {
 
 	go h.writeClusterPeerPump(peer)
 
-	// Immediately exchange Hello + Full SQLite State Snapshot upon trunk establishment!
+	// Exchange hello before snapshot so both sides can negotiate chunking.
 	h.sendPeerHello(peer)
-	h.sendPeerClusterSnapshot(context.Background(), peer)
-
-	ws.SetReadLimit(16 << 20)
-	_ = ws.SetReadDeadline(time.Now().Add(wsPongWait))
-	ws.SetPongHandler(func(string) error {
-		_ = ws.SetReadDeadline(time.Now().Add(wsPongWait))
-		return nil
-	})
-
-	for {
-		msgType, data, err := ws.ReadMessage()
-		if err != nil {
-			return
-		}
-		_ = ws.SetReadDeadline(time.Now().Add(wsPongWait))
-
-		if msgType == websocket.BinaryMessage {
-			h.handlePeerBinaryRTP(data)
-			continue
-		}
-
+	sentSnapshot := false
+	h.readClusterPeerPump(ctx, peer, func(data []byte) {
 		var frame peerWireFrame
 		if err := json.Unmarshal(data, &frame); err != nil {
-			continue
+			return
+		}
+		if frame.Kind == "hello" && !sentSnapshot {
+			peer.controlChunks.Store(frame.ControlChunks)
+			sentSnapshot = true
+			h.sendPeerClusterSnapshot(ctx, peer)
 		}
 		h.handlePeerControlFrame(ctx, peer, &frame)
-	}
-}
-
-func (h *Hub) writeClusterPeerPump(peer *clusterPeerConn) {
-	pingTicker := time.NewTicker(wsPingPeriod)
-	defer func() {
-		pingTicker.Stop()
-		peer.close()
-	}()
-
-	for {
-		// Prioritize draining control frames and low-latency RTP voice packets
-		select {
-		case <-peer.closedCh:
-			return
-		case ctrlData := <-peer.ctrlCh:
-			_ = peer.ws.SetWriteDeadline(time.Now().Add(wsWriteWait))
-			if err := peer.ws.WriteMessage(websocket.TextMessage, ctrlData); err != nil {
-				return
-			}
-		case rtpFrame := <-peer.rtpCh:
-			_ = peer.ws.SetWriteDeadline(time.Now().Add(wsWriteWait))
-			if err := peer.ws.WriteMessage(websocket.BinaryMessage, rtpFrame); err != nil {
-				return
-			}
-		case <-pingTicker.C:
-			_ = peer.ws.SetWriteDeadline(time.Now().Add(wsWriteWait))
-			if err := peer.ws.WriteMessage(websocket.PingMessage, nil); err != nil {
-				return
-			}
-		}
-	}
+	})
 }
 
 func (h *Hub) sendPeerControl(peer *clusterPeerConn, frame *peerWireFrame) bool {
@@ -377,14 +337,7 @@ func (h *Hub) sendPeerControl(peer *clusterPeerConn, frame *peerWireFrame) bool 
 	if err != nil {
 		return false
 	}
-	select {
-	case <-peer.closedCh:
-		return false
-	case peer.ctrlCh <- raw:
-		return true
-	default:
-		return false
-	}
+	return peer.queueControl(raw)
 }
 
 func (h *Hub) broadcastPeerControl(frame *peerWireFrame) bool {
@@ -406,6 +359,7 @@ func (h *Hub) sendPeerHello(peer *clusterPeerConn) {
 
 	h.sendPeerControl(peer, &peerWireFrame{
 		Kind:               "hello",
+		ControlChunks:      true,
 		NodeID:             h.nodeID(),
 		Region:             h.cfg.Cluster.Region,
 		AdvertisedHostPort: h.cfg.Cluster.AdvertisedHostPort,
@@ -488,61 +442,6 @@ func (h *Hub) sendPeerEnvelope(peer *clusterPeerConn, env *bridgev1.Envelope, pu
 	})
 }
 
-// ForwardLocalTrackRTP streams raw zero-transcode 20ms Opus RTP packets across the CN <-> Global `:8443` mTLS trunk.
-func (h *Hub) ForwardLocalTrackRTP(callID string, fromLeg media.Leg, rawRTP []byte) {
-	if len(callID) == 0 || len(callID) > 250 || len(rawRTP) == 0 {
-		return
-	}
-	h.mu.RLock()
-	peer := h.clusterPeer
-	h.mu.RUnlock()
-	if peer == nil {
-		return
-	}
-
-	dirByte := peerRTPDirAndroidToIOS
-	if fromLeg == media.LegIOS {
-		dirByte = peerRTPDirIOSToAndroid
-	}
-	idLen := len(callID)
-	frame := make([]byte, 3+idLen+len(rawRTP))
-	frame[0] = peerRTPMagicByte
-	frame[1] = dirByte
-	frame[2] = byte(idLen)
-	copy(frame[3:3+idLen], callID)
-	copy(frame[3+idLen:], rawRTP)
-
-	select {
-	case <-peer.closedCh:
-	case peer.rtpCh <- frame:
-	default:
-		// Drop oldest RTP voice frame rather than stalling Pion real-time audio loop on transient TCP jitter
-	}
-}
-
-func (h *Hub) handlePeerBinaryRTP(data []byte) {
-	if len(data) < 5 || data[0] != peerRTPMagicByte || h.cfg.Media == nil {
-		return
-	}
-	dirByte := data[1]
-	idLen := int(data[2])
-	if len(data) <= 3+idLen {
-		return
-	}
-	callID := string(data[3 : 3+idLen])
-	rawRTP := data[3+idLen:]
-
-	sess, ok := h.cfg.Media.GetSession(callID)
-	if !ok || sess == nil {
-		return
-	}
-	toLeg := media.LegIOS
-	if dirByte == peerRTPDirIOSToAndroid {
-		toLeg = media.LegAndroid
-	}
-	_ = sess.InjectRemotePeerRTP(toLeg, rawRTP)
-}
-
 func (h *Hub) handlePeerControlFrame(ctx context.Context, peer *clusterPeerConn, frame *peerWireFrame) {
 	switch frame.Kind {
 	case "hello":
@@ -593,9 +492,9 @@ func (h *Hub) handlePeerControlFrame(ctx context.Context, peer *clusterPeerConn,
 		h.EnforceRevocations(ctx)
 		if updatedPol != nil {
 			san := SanitizeCallShieldPolicy(updatedPol)
+			h.attachSpamIntelTelemetry(ctx, san)
 			h.mu.Lock()
 			h.shieldPolicy = san
-			h.attachSpamIntelTelemetry(ctx, h.shieldPolicy)
 			copyPol := proto.Clone(h.shieldPolicy).(*bridgev1.CallShieldPolicy)
 			h.mu.Unlock()
 
@@ -713,6 +612,9 @@ func (h *Hub) nodeID() string {
 // on the receiving cluster node WITHOUT re-forwarding back across the peer trunk.
 func (h *Hub) handlePeerForwardedEnvelope(ctx context.Context, env *bridgev1.Envelope, pushDelegated bool) {
 	switch payload := env.Payload.(type) {
+	case *bridgev1.Envelope_CallQuality:
+		h.handlePeerQuality(payload.CallQuality)
+
 	case *bridgev1.Envelope_SimStatusSync:
 		st := payload.SimStatusSync
 		if st == nil {

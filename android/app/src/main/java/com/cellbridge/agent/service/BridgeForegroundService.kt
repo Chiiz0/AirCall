@@ -130,6 +130,12 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         rtcEngine = WebRtcBridgeEngine(
             context = this,
             audioEngine = audioEngine,
+            onCallQuality = { sample ->
+                // A stale sample is useless after reconnect. Never enqueue it for replay.
+                if (activeBridgedCallId == sample.callId && signalingClient.isConnected) {
+                    signalingClient.sendEnvelope("call.quality") { setCallQuality(sample) }
+                }
+            },
             onLocalIceCandidate = { _, ice ->
                 signalingClient.sendEnvelope("rtc.ice") { setRtcIce(ice) }
             },
@@ -241,7 +247,7 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         }
         simStateMonitor.stop()
         hardwareGuardian.stop()
-        rtcEngine.closeActiveSession()
+        rtcEngine.shutdown()
         audioEngine.stopCallBridge()
         signalingClient.stop()
         releaseCallWakeLock()

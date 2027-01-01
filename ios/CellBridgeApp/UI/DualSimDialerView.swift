@@ -736,6 +736,7 @@ private struct SignalBarsMiniView: View {
 // MARK: - Recent Calls & Contact Picker Sheets
 
 private struct CallHistorySheetView: View {
+    @State private var qualityCall: CallLogEntryWire?
     let state: BridgeAppState
     let onSelect: (String, Int32?) -> Void
     let onOpenSms: (String) -> Void
@@ -781,6 +782,17 @@ private struct CallHistorySheetView: View {
                             }
                             .buttonStyle(.plain)
 
+                            if !item.isIntercepted {
+                                Button { qualityCall = item } label: {
+                                    Image(systemName: "chart.xyaxis.line")
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(.blue)
+                                        .frame(width: 34, height: 44)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("通话质量")
+                            }
+
                             if let num = item.remote_number, !num.isEmpty {
                                 Button {
                                     onOpenSms(num)
@@ -812,6 +824,9 @@ private struct CallHistorySheetView: View {
                 }
             }
             .navigationTitle("最近通话")
+            .sheet(item: $qualityCall) { item in
+                CallQualityView(state: state, callID: item.call_id, live: false)
+            }
         }
     }
 

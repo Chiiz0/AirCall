@@ -74,6 +74,8 @@ type activeCall struct {
 	iosDeviceID       string // Local iPhone that answered or dialed (empty while ringing)
 	remoteAndroidLeg  bool
 	remoteIOSLeg      bool
+	peerAudio         peerAudioCounters
+	lastQualityAt     time.Time
 }
 
 func (c *activeCall) cancelTimersLocked() {
@@ -294,7 +296,7 @@ func (h *Hub) RuntimeStatus() map[string]any {
 		peer.mu.RUnlock()
 	}
 
-	return map[string]any{
+	status := map[string]any{
 		"node_id":        h.nodeID(),
 		"node_region":    h.cfg.Cluster.Region,
 		"peer_connected": peerConnected,
@@ -307,6 +309,13 @@ func (h *Hub) RuntimeStatus() map[string]any {
 		"ios_peers":      localIOS,
 		"active_calls":   activeCalls,
 	}
+	if peer != nil {
+		status["peer_control_chunks"] = peer.controlChunks.Load()
+		if rtt := peer.ping.rtt(time.Now()); rtt > 0 {
+			status["peer_rtt_ms"] = rtt
+		}
+	}
+	return status
 }
 
 // HandleLocalICE forwards server-gathered Pion Trickle ICE candidates over WebSocket to the matching endpoint.
@@ -899,6 +908,9 @@ func (h *Hub) sendToPeer(p *peerConn, env *bridgev1.Envelope) bool {
 	case p.sendCh <- encoded:
 		return true
 	default:
+		if env.GetCallQuality() != nil {
+			return false // Low-priority diagnostics never disconnect a busy phone.
+		}
 		h.log.Warn("Peer send buffer full, dropping slow client", "device_id", p.deviceID)
 		p.close()
 		return false
@@ -992,6 +1004,9 @@ func (h *Hub) dispatchEnvelope(ctx context.Context, sender *peerConn, env *bridg
 
 	case *bridgev1.Envelope_CallDtmf:
 		h.handleCallDTMF(sender, payload.CallDtmf)
+
+	case *bridgev1.Envelope_CallQuality:
+		h.handleCallQuality(sender, payload.CallQuality)
 
 	case *bridgev1.Envelope_CallHold:
 		h.handleCallHold(ctx, sender, payload.CallHold)
@@ -2245,6 +2260,11 @@ func (h *Hub) handleCallHold(ctx context.Context, sender *peerConn, msg *bridgev
 // A dial can be retried even after a timeout or an offline cleanup, without
 // either endpoint sending an explicit hangup.
 func (h *Hub) removeEndedCallLocked(c *activeCall) {
+	stats := h.finishPeerAudioLocked(c)
+	if c.remoteAndroidLeg || c.remoteIOSLeg {
+		h.log.Info("Cross-node audio summary", "rtt_ms", stats.RTTMs,
+			"android_to_ios", stats.AndroidToIOS, "ios_to_android", stats.IOSToAndroid)
+	}
 	delete(h.calls, c.callID)
 	if c.direction == "outbound" {
 		h.rememberHangupLocked(c.callID, c.endedAtMs)

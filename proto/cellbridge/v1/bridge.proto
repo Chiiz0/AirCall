@@ -111,7 +111,33 @@ message Envelope {
     ShieldLookupRequest shield_lookup_request = 35;
     ShieldLookupResponse shield_lookup_response = 36;
     ShieldIntelReport shield_intel_report = 37;
+    CallQuality call_quality = 38;
   }
+}
+
+// Per-call observations only. Omitted fields are unavailable, never inferred zeros.
+// Counts accumulate from stream start. Timing and ratios describe the latest sample window.
+message CallQuality {
+  string call_id = 1;
+  string source = 2; // ios, android, relay_ios or relay_android (sender of that direction)
+  optional string transport = 3; // candidate types and udp/tcp only, never addresses
+  optional int32 rtt_ms = 4; // selected ICE pair, or peer trunk ping for relay
+  optional int32 jitter_ms = 5;
+  optional int32 packets_received = 6;
+  optional int32 packets_lost = 7;
+  optional int32 packets_sent = 8;
+  optional int32 remote_lost = 9;
+  optional int32 buffer_ms = 10; // receiver jitter-buffer delay per emitted sample
+  optional double concealment_pct = 11;
+  optional int32 queue_ms = 12; // peak local enqueue-to-send wait in this window
+  optional int32 dropped = 13; // cumulative local stale/overflow discards
+  optional int32 write_errors = 14;
+  optional int32 tx_queue_ms = 15; // Android WebRTC-to-cellular queue
+  optional int32 tx_dropped = 16;
+  optional int32 rx_errors = 17; // relay failed peer injections
+  optional int32 remote_rtt_ms = 18; // RTCP fallback if no ICE RTT
+  optional int32 stream_epoch = 19; // inbound SSRC changes reset receive deltas
+  optional int32 outbound_epoch = 20; // independent send stream baseline
 }
 
 message SimCardStatus {

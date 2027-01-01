@@ -98,3 +98,18 @@ adb pull /data/local/tmp/downlink.wav .
 - 安卓原始下行静音判定与恢复：[DownlinkHealthTest.kt](../android/app/src/test/java/com/cellbridge/agent/DownlinkHealthTest.kt)
 - iOS 通话期断流检测看门狗：[InboundAudioWatchdogTests.swift](../ios/CoreTests/Tests/CellBridgeCoreTests/InboundAudioWatchdogTests.swift)
 - 服务端双节点联邦双向媒体与挂断清理：[federation_test.go](../server/internal/signaling/federation_test.go)
+
+## 6. 查看实时质量与历史趋势
+
+在 iPhone 的 App 内通话页点右上角的折线图。挂断后，从「双卡拨号 → 最近通话」点该行的折线图。每约 2 秒采样一次，短通话可能来不及生成样本。图表从首个样本起算，可能包含回铃。长通话按时间段保留峰值，横线表示该指标缺少数据。
+
+| 想排查的问题 | 优先对照的指标 |
+| --- | --- |
+| 听不到对方或听到断音 | iPhone 的接收丢包率、抖动、音频补偿和缓冲，配合「往 iPhone」的队列丢弃。 |
+| 对方听我断续 | 安卓网关的接收统计、节点间「往安卓」的排队、安卓「往蜂窝」丢弃与写入异常。 |
+| 延迟时高时低 | 分别看两端到各自接入中继的 WebRTC RTT、节点间 WebSocket ping RTT 和本地排队。实际口到耳延迟还包含编码、播放及运营商语音链路。 |
+
+- 每端优先读取选中 ICE 候选对的 RTT，缺失时用 RTCP 报告。接收丢包率按丢包数除以收包与丢包总数计算。趋势用相邻有效采样的增量，收发换流分别重置。补偿比例与平均缓冲来自 WebRTC 采样增量。远端反馈丢包只代表发送端到相邻中继这一段。
+- 安卓向中继发送可选的 `call.quality` 报文，断线不补发。中继仅转给通话所属的 iPhone。跨节点时两个中继还分别上报排队峰值、丢弃、写入与注入错误。两端的包数采样时刻不同，不宜直接相减推算丢包。
+- iPhone 按通话 ID 保存在本机 SQLite，最多 72,000 条采样。清空本地记录会删除样本。采样内容不包含录音、号码、候选 IP、SDP 或凭据。挂断时中继日志中的 `Cross-node audio summary` 记录各方向的累计计数。`/healthz` 的 `peer_rtt_ms` 只在近期有匹配应答时显示，`peer_control_chunks` 表示对端是否支持控制消息分片。
+- 安卓两个方向各保留最多两个待处理的 20 ms 音频帧，超过 60 ms 的旧帧不再写入。中继队列最多 6 包，等待达到 120 ms 即过期，拥塞时先丢旧包。干线断开也会计入丢弃。控制消息按序处理，双方支持时超过 8 KiB 的消息分片发送，片间可传语音。已经进入 TCP 的数据仍可能受网络拥塞和重传影响。

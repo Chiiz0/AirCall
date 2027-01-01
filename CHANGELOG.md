@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- Live and historical call quality on iPhone, with per-leg WebRTC statistics, peer RTT and audio queue diagnostics. See the [measurement guide](docs/outbound-audio.md).
 - **Unified iOS Gateway Tab**: Combined live Android dual-SIM signal/battery/latency telemetry, audio routing diagnostics, CallKit / LiveCommunicationKit selector, and relay node controls into a single streamlined **Gateway (`网关`)** tab.
 - **iOS relay selection** now lists **自动优选**, **国内节点** (CN), and **国际节点** (Global). Both nodes are peers. Choosing one skips latency probes on startup and reconnect. Self-hosted nodes with no known region appear by address.
 - **Gateway IP lookup** shows the iPhone’s public IP and region while paired and outside a call. The separate HTTPS lookup at `https://ezip.net.cn/api/ip` supports manual refresh. It never switches nodes or blocks connections. The app sends no pairing information and does not persist the IP.
@@ -16,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Native iOS Phone Keypad & In-Call Auto-DTMF OTP**: Full-screen frosted-glass in-call UI with collapsible status pill, Taptic haptics, smart number formatting, dual-SIM `1`/`2` carrier badges, and 1-tap sequential DTMF transmission for fresh OTP codes received during a call.
 
 ### Fixed
+- Congested relay and Android queues now discard stale audio first. Federated peers can interleave RTP with large control messages when both support chunking.
 - **Physical Ringback Isolation (`TelecomRingbackRoute`)**: Redirected Android UID `1000` Telecom signaling `ToneGenerator` streams into `REMOTE_SUBMIX` so outbound calls no longer ring aloud on the physical Android gateway speaker while streaming carrier early media or `450 Hz` digital ringback to iPhone.
 - **Adaptive Downlink Recovery & Anti-Aliasing Uplink Filter**: Excluded `VOICE_CALL` mixed sources from live WebRTC bridging to eliminate self-echo, added proactive pre-answer mute + `TYPE_TELEPHONY` switching heuristics and stuck-RX self-recovery (`TelephonyRxRecovery`), and added a continuous low-pass anti-aliasing filter (`<= 1.5 ms` group delay) when downsampling `48 kHz` WebRTC audio to `32 / 16 / 8 kHz` cellular uplink.
 - **Cross-Node Call Ownership & Weak-Network ICE/SDP Recovery**: Scoped offline signal queues to active call IDs, suppressed duplicate outbound dial replays across federated nodes, added exponential SDP offer retry (`4s → 8s → 16s → 32s`), and added automatic mid-call ICE restart when inbound packets stall while `concealedSamples` rises.

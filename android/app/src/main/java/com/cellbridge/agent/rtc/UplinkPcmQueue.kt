@@ -5,13 +5,16 @@ import com.cellbridge.agent.audio.WavPcmToolkit
 import org.webrtc.AudioTrackSink
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.ArrayBlockingQueue
 
 /** WebRTC's playout thread must never wait on a blocking cellular AudioTrack.write(). */
-internal class UplinkPcmQueue(private val activeTap: () -> CallAudioTap?) {
-    private val ready = ArrayBlockingQueue<Runnable>(10)
+internal class UplinkPcmQueue(
+    private val nowNs: () -> Long = System::nanoTime,
+    private val activeTap: () -> CallAudioTap?
+) {
+    private val ready = RealtimePcmQueue(nowNs)
     private var staging = ByteArray(0)
     private var stagedBytes = 0
+    private var firstSampleNs = 0L
     private var downsampler: UplinkDownsampler? = null
     private var stagedFor: CallAudioTap? = null
 
@@ -30,15 +33,15 @@ internal class UplinkPcmQueue(private val activeTap: () -> CallAudioTap?) {
     }
 
     @Synchronized
-    fun detach(): AudioTrackSink? {
+    fun detach(endSession: Boolean = false): AudioTrackSink? {
         val previous = sink
         sink = null
-        reset(null)
+        reset(null, endSession)
         return previous
     }
 
-    private fun reset(tap: CallAudioTap?) {
-        ready.clear()
+    private fun reset(tap: CallAudioTap?, endSession: Boolean = false) {
+        ready.clear(endSession)
         stagedBytes = 0
         downsampler = null
         stagedFor = tap
@@ -62,6 +65,12 @@ internal class UplinkPcmQueue(private val activeTap: () -> CallAudioTap?) {
             return
         }
 
+        val receivedNs = nowNs()
+        if (stagedBytes > 0 && receivedNs - firstSampleNs > RealtimePcmQueue.MAX_AGE_NS) {
+            // Never pair half a frame from before a playout stall with fresh audio.
+            stagedBytes = 0
+            downsampler = null
+        }
         val input = audio.slice().order(ByteOrder.LITTLE_ENDIAN)
         val mono = ByteArray(samples * 2)
         if (channels == 1) {
@@ -81,6 +90,7 @@ internal class UplinkPcmQueue(private val activeTap: () -> CallAudioTap?) {
         }
         var offset = 0
         while (offset < pcm.size) {
+            if (stagedBytes == 0) firstSampleNs = receivedNs
             val count = minOf(staging.size - stagedBytes, pcm.size - offset)
             System.arraycopy(pcm, offset, staging, stagedBytes, count)
             offset += count
@@ -89,18 +99,15 @@ internal class UplinkPcmQueue(private val activeTap: () -> CallAudioTap?) {
 
             val frame = staging.copyOf()
             stagedBytes = 0
-            val write = Runnable {
+            ready.offer(firstSampleNs) {
                 // A worker can already have dequeued this write when the track or tap is
                 // replaced. Always write through the original tap, never a newly selected one.
-                if (source === sink && activeTap() === tap && tap.isRunning) tap.writeUplinkFrame(frame)
-            }
-            if (!ready.offer(write)) {
-                ready.poll()
-                ready.offer(write)
+                if (source === sink && activeTap() === tap && tap.isRunning) tap.writeUplinkFrame(frame) else null
             }
         }
     }
 
     fun takeWrite(): Runnable = ready.take()
+    fun snapshot(): RealtimePcmQueue.Sample = ready.snapshot()
     val queuedFrames: Int get() = ready.size
 }

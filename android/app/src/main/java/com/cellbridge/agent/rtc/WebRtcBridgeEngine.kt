@@ -10,17 +10,21 @@ import com.cellbridge.agent.CellBridgeApplication
 import com.cellbridge.agent.audio.AdaptiveCallAudioEngine
 import com.cellbridge.agent.audio.WavPcmToolkit
 import com.cellbridge.agent.config.GatewayConfig
+import com.cellbridge.agent.proto.v1.CallQuality
 import com.cellbridge.agent.proto.v1.RtcIce
 import com.cellbridge.agent.proto.v1.TurnCredentials
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
-import org.webrtc.AudioTrackSink
 import org.webrtc.CandidatePairChangeEvent
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
@@ -28,6 +32,7 @@ import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RTCStatsReport
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
@@ -37,12 +42,9 @@ import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.nio.ByteBuffer
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadFactory
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
 
 /**
  * WebRTC Opus voice bridge for OnePlus 11 (SM8550):
@@ -59,7 +61,8 @@ class WebRtcBridgeEngine(
     private val context: Context,
     private val audioEngine: AdaptiveCallAudioEngine,
     private val onLocalIceCandidate: (String, RtcIce) -> Unit,
-    private val onLocalSdpGenerated: (String, SessionDescription, Boolean) -> Unit
+    private val onLocalSdpGenerated: (String, SessionDescription, Boolean) -> Unit,
+    private val onCallQuality: (CallQuality) -> Unit
 ) {
 
     private val gatewayConfig = GatewayConfig(context)
@@ -99,23 +102,7 @@ class WebRtcBridgeEngine(
 
     // Single persistent high-priority OS thread (`tid`) feeding AudioRecordJni::OnDataIsRecorded so libwebrtc's
     // C++ `RTC_DCHECK_RUN_ON(&race_checker_)` never aborts across strategy hot-swaps or call transitions.
-    private val admJniExecutor = ThreadPoolExecutor(
-        1,
-        1,
-        0L,
-        TimeUnit.MILLISECONDS,
-        LinkedBlockingQueue(24),
-        ThreadFactory { r ->
-            Thread({
-                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
-                r.run()
-            }, "AirCall-WebRtcADM").apply {
-                isDaemon = true
-                priority = Thread.MAX_PRIORITY
-            }
-        },
-        ThreadPoolExecutor.DiscardOldestPolicy()
-    )
+    private val downlinkPcmQueue = RealtimePcmQueue()
 
     // Dedicated real-time uplink drain queue & thread so AudioTrack.WRITE_BLOCKING on Telephony Tx NEVER stalls
     // WebRTC's 10ms NetEq playout thread (preventing NetEq WSOLA time-stretching / robotic "电音" artifacts!).
@@ -125,27 +112,32 @@ class WebRtcBridgeEngine(
     @Volatile
     private var nextDownlinkCaptureNs: Long = 0L
 
-    init {
+    private val admWorker = pcmWorker("AirCall-WebRtcADM", downlinkPcmQueue::take)
+    private val txWorker = pcmWorker("AirCall-UplinkTX", uplinkPcmQueue::takeWrite)
+
+    private fun pcmWorker(name: String, take: () -> Runnable): Thread =
         Thread({
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
-            while (true) {
-                val write = try {
-                    uplinkPcmQueue.takeWrite()
+            while (!Thread.currentThread().isInterrupted) {
+                try {
+                    take().run()
                 } catch (_: InterruptedException) {
                     break
+                } catch (e: Exception) {
+                    Log.e(TAG, "$name write failed (${e.javaClass.simpleName})")
                 }
-                write.run()
             }
-        }, "AirCall-UplinkTX").apply {
+        }, name).apply {
             isDaemon = true
             priority = Thread.MAX_PRIORITY
             start()
         }
-    }
+
     private val pendingIce = CopyOnWriteArrayList<IceCandidate>()
     private val preSessionIceByCallId = java.util.concurrent.ConcurrentHashMap<String, CopyOnWriteArrayList<IceCandidate>>()
     private val recoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var disconnectedIceJob: Job? = null
+    private var statsJob: Job? = null
 
     @Volatile
     private var lastIceRestartAtMs: Long = 0L
@@ -285,8 +277,8 @@ class WebRtcBridgeEngine(
         val dstRate = ADM_SAMPLE_RATE_HZ
         val frameCopy = pcm20ms.copyOf()
 
-        admJniExecutor.execute {
-            if (activeBridge !== bridge || admRecorder !== recorder) return@execute
+        downlinkPcmQueue.offer(System.nanoTime()) { queuedNs ->
+            if (activeBridge !== bridge || admRecorder !== recorder) return@offer null
             val resampled = if (srcRate == dstRate) {
                 frameCopy
             } else {
@@ -298,30 +290,29 @@ class WebRtcBridgeEngine(
             }
 
             synchronized(admJniLock) {
-                if (activeBridge !== bridge || admRecorder !== recorder) return@execute
-                val wrar = admAudioInputObj ?: return@execute
+                if (activeBridge !== bridge || admRecorder !== recorder) return@offer null
+                val wrar = admAudioInputObj ?: return@offer null
                 // WebRtcAudioRecord.stopRecording() nulls out both `audioThread` and `audioRecord` when C++
                 // AudioRecordJni::StopRecording() tears down the native recorder.
-                if (audioThreadField?.get(wrar) !== recorder || rawAudioRecordField?.get(wrar) == null) return@execute
-                val directBuf = byteBufferField?.get(wrar) as? ByteBuffer ?: return@execute
+                if (audioThreadField?.get(wrar) !== recorder || rawAudioRecordField?.get(wrar) == null) return@offer null
+                val directBuf = byteBufferField?.get(wrar) as? ByteBuffer ?: return@offer null
                 val nativePtr = nativeAudioRecordField?.getLong(wrar) ?: 0L
-                val recordMethod = nativeDataIsRecordedMethod ?: return@execute
-                if (nativePtr == 0L) return@execute
+                val recordMethod = nativeDataIsRecordedMethod ?: return@offer null
+                if (nativePtr == 0L) return@offer null
 
                 val chunkBytes = directBuf.capacity()
                 if (chunkBytes != ADM_SAMPLE_RATE_HZ / 100 * 2 || resampled.size != 2 * chunkBytes) {
                     failAdm("unexpected frame size: 10ms=$chunkBytes 20ms=${resampled.size}")
-                    return@execute
+                    return@offer null
                 }
 
                 // Pace monotonic 10ms capture timestamps so splitting a 20ms frame into two 10ms JNI slices
                 // never injects artificial +-10ms sawtooth clock jitter into WebRTC's Opus packetizer.
                 val stepNs = 10_000_000L
                 val chunksCount = resampled.size / chunkBytes
-                val nowNs = System.nanoTime()
                 var baseTs = nextDownlinkCaptureNs
-                if (baseTs == 0L || kotlin.math.abs(nowNs - baseTs) > 80_000_000L) {
-                    baseTs = nowNs - (chunksCount - 1) * stepNs
+                if (baseTs == 0L || kotlin.math.abs(queuedNs - baseTs) > 80_000_000L) {
+                    baseTs = queuedNs - (chunksCount - 1) * stepNs
                 }
 
                 var offset = 0
@@ -335,7 +326,7 @@ class WebRtcBridgeEngine(
                         recordMethod.invoke(wrar, nativePtr, chunkBytes, ts)
                     } catch (e: ReflectiveOperationException) {
                         failAdm("JNI ${e.javaClass.simpleName}")
-                        return@execute
+                        return@offer null
                     }
                     if (injectedChunks.incrementAndGet() == 1L) {
                         Log.i(TAG, "First digital JNI injection srcHz=$srcRate admHz=$dstRate")
@@ -345,6 +336,7 @@ class WebRtcBridgeEngine(
                 }
                 nextDownlinkCaptureNs = baseTs + chunksCount * stepNs
             }
+            null // write_errors covers cellular TX writes, not the JNI recorder.
         }
     }
 
@@ -530,12 +522,21 @@ class WebRtcBridgeEngine(
         }, constraints)
     }
 
+    fun shutdown() {
+        closeActiveSession()
+        recoveryScope.cancel()
+        admWorker.interrupt()
+        txWorker.interrupt()
+    }
+
     fun closeActiveSession() {
         val oldPc: PeerConnection?
         val oldTrack: AudioTrack?
         val oldSrc: AudioSource?
         activeBridge = null
         synchronized(stateLock) {
+            statsJob?.cancel()
+            statsJob = null
             disconnectedIceJob?.cancel()
             disconnectedIceJob = null
             lastIceRestartAtMs = 0L
@@ -555,7 +556,7 @@ class WebRtcBridgeEngine(
         // re-arm the recorder between this reset and PeerConnection.dispose().
         synchronized(admJniLock) {
             admRecorder = null
-            admJniExecutor.queue.clear()
+            downlinkPcmQueue.clear(endSession = true)
             nextDownlinkCaptureNs = 0L
             bridgeFrames.set(0L)
             nonSilentBridgeFrames.set(0L)
@@ -563,7 +564,7 @@ class WebRtcBridgeEngine(
             lastDownlinkRms = 0.0
         }
         val (oldRemote, oldSink) = synchronized(remoteTrackLock) {
-            val old = remoteAudioTrack to uplinkPcmQueue.detach()
+            val old = remoteAudioTrack to uplinkPcmQueue.detach(endSession = true)
             remoteAudioTrack = null
             old
         }
@@ -687,26 +688,46 @@ class WebRtcBridgeEngine(
             pendingIce.addAll(buffered)
         }
 
-        // Sample only the start of the call. JNI input counts alone cannot tell
-        // us whether the encoder sent packets or whether the relay received them.
-        recoveryScope.launch {
-            repeat(12) {
-                delay(2_000L)
-                synchronized(pc) {
-                    if (synchronized(stateLock) { peerConnection !== pc }) return@launch
-                    pc.getStats { report ->
-                        if (currentCallId != callId) return@getStats
-                        val stats = report.statsMap.values
-                        val sent = stats.firstOrNull { it.type == "outbound-rtp" }?.members
-                        val incoming = stats.firstOrNull { it.type == "inbound-rtp" }?.members
-                        val remote = stats.firstOrNull { it.type == "remote-inbound-rtp" }?.members
-                        Log.i(TAG, "RTP outbound=${sent?.get("packetsSent")} bytes=${sent?.get("bytesSent")} " +
-                            "inbound=${incoming?.get("packetsReceived")} remoteLost=${remote?.get("packetsLost")}")
+        statsJob = recoveryScope.launch { monitorCallQuality(callId, pc) }
+        return pc
+    }
+
+    private suspend fun monitorCallQuality(callId: String, pc: PeerConnection) {
+        val sampler = CallQualitySampler(callId)
+        var samples = 0
+        while (true) {
+            delay(2_000L)
+            try {
+                // Keep parsing, protobuf encoding and WebSocket writes off libwebrtc's signaling thread.
+                val report = withTimeoutOrNull(1_500L) {
+                    suspendCancellableCoroutine<RTCStatsReport> { continuation ->
+                        synchronized(pc) {
+                            if (synchronized(stateLock) { peerConnection !== pc }) continuation.cancel()
+                            else pc.getStats { continuation.resume(it) }
+                        }
                     }
+                } ?: continue
+                val queues = synchronized(stateLock) {
+                    if (peerConnection !== pc || currentCallId != callId) return
+                    downlinkPcmQueue.snapshot() to uplinkPcmQueue.snapshot()
                 }
+                val quality = sampler.sample(report, queues.first, queues.second) ?: continue
+                samples++
+                if (samples <= 12 || samples % 15 == 0) {
+                    val bytes = report.statsMap.values.firstOrNull { it.type == "outbound-rtp" }
+                        ?.members?.get("bytesSent") as? Number
+                    Log.i(TAG, "RTP outbound=${quality.packetsSent.takeIf { quality.hasPacketsSent() }} bytes=$bytes " +
+                        "inbound=${quality.packetsReceived.takeIf { quality.hasPacketsReceived() }} " +
+                        "remoteLost=${quality.remoteLost.takeIf { quality.hasRemoteLost() }}")
+                }
+                if (currentCallId == callId) onCallQuality(quality)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Observability must never disconnect a call or expose a raw stats report.
+                Log.w(TAG, "Skipping quality sample (${e.javaClass.simpleName})")
             }
         }
-        return pc
     }
 
     private fun flushQueuedIceCandidates(pc: PeerConnection) {

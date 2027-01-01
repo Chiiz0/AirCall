@@ -137,6 +137,7 @@ public protocol WebRTCClientDelegate: AnyObject {
 /// Trickle ICE buffering, dynamic TURN credentials, and NWPathMonitor-driven ICE Restart.
 public final class WebRTCClient: NSObject, @unchecked Sendable {
     public weak var delegate: (any WebRTCClientDelegate)?
+    public var onQuality: (@Sendable (CallQuality) -> Void)?
 
     private let lock = NSLock()
     private var activeCallID: String?
@@ -151,6 +152,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
     #if canImport(WebRTC)
     private let factory: RTCPeerConnectionFactory
     private var peerConnection: RTCPeerConnection?
+    private var qualityMeter = RTCQualityMeter()
     private var localAudioTrack: RTCAudioTrack?
     private var remoteDescriptionReady: Bool = false
     private var queuedRemoteCandidates: [RTCIceCandidate] = []
@@ -203,6 +205,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         lock.lock()
         guard activeCallID == callID else { lock.unlock(); return }
         watchdog.onHold = onHold
+        if onHold { qualityMeter.pause() }
         let track = localAudioTrack
         lock.unlock()
         track?.isEnabled = !muted && !onHold
@@ -393,6 +396,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         }
         // Gate other restart sources until the answer arrives and buffer trickled ICE in the meantime.
         remoteDescriptionReady = false
+        qualityMeter.pause()
         lock.unlock()
         NSLog("AirCallAudio ICE restart reason=%@", reason)
         makeOffer(on: pc, callID: callID, iceRestart: true) { [weak self] sdp in
@@ -436,6 +440,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         activeCallID = nil
         watchdog = InboundAudioWatchdog()
         #if canImport(WebRTC)
+        qualityMeter = RTCQualityMeter()
         remoteDescriptionReady = false
         queuedRemoteCandidates.removeAll()
         let oldTrack = localAudioTrack
@@ -477,6 +482,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         if activeCallID == callID, let existing = peerConnection {
             if remoteOffer != nil {
                 remoteDescriptionReady = false
+                qualityMeter.pause()
             }
             lock.unlock()
             return existing
@@ -486,6 +492,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         let expectedGen = sessionGeneration
         activeCallID = callID
         watchdog = InboundAudioWatchdog()
+        qualityMeter = RTCQualityMeter()
         remoteDescriptionReady = false
         queuedRemoteCandidates.removeAll()
         if let buffered = preSessionCandidates.removeValue(forKey: callID), !buffered.isEmpty {
@@ -550,9 +557,15 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
             guard let pc else { return }
             pc.statistics { [weak self] report in
                 guard let self, self.isCurrentPeer(pc) else { return }
-                let audio = report.statistics.values.first {
-                    $0.type == "inbound-rtp" && ($0.values["kind"] as? String) == "audio"
+                // A superseded SSRC may remain in the report after renegotiation.
+                let inbound = report.statistics.filter {
+                    $0.value.type == "inbound-rtp" && ($0.value.values["kind"] as? String) == "audio"
+                }.max {
+                    (($0.value.values["lastPacketReceivedTimestamp"] as? NSNumber)?.doubleValue ?? 0)
+                        < (($1.value.values["lastPacketReceivedTimestamp"] as? NSNumber)?.doubleValue ?? 0)
                 }
+                let audio = inbound?.value
+                let reading = Self.qualityReading(report, inboundID: inbound?.key)
                 let session = RTCAudioSession.sharedInstance()
                 let ice = pc.iceConnectionState
                 let playing = session.isActive && session.isAudioEnabled && (ice == .connected || ice == .completed)
@@ -561,22 +574,28 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
                 let now = ProcessInfo.processInfo.systemUptime
                 self.lock.lock()
                 guard self.peerConnection === pc, let callID = self.activeCallID else { self.lock.unlock(); return }
-                let stalled = self.watchdog.observe(
-                    packets: packets, concealed: concealed, playing: playing && self.remoteDescriptionReady,
-                    now: now
-                )
+                let active = playing && self.remoteDescriptionReady && !self.watchdog.onHold
+                let stalled = self.watchdog.observe(packets: packets, concealed: concealed, playing: active, now: now)
+                let sample: CallQuality?
+                if active {
+                    sample = self.qualityMeter.sample(reading, callID: callID)
+                } else {
+                    self.qualityMeter.pause()
+                    sample = nil
+                }
                 let retry = !self.remoteDescriptionReady && self.lastNetworkSignature != ""
                     && !self.watchdog.onHold && self.watchdog.offers.retryDue(now: now)
                 let recover = self.remoteDescriptionReady && self.watchdog.needsRestart(failed: ice == .failed, now: now)
                 self.lock.unlock()
                 self.sampleInboundAudio(generation: generation, initialLogs: max(0, initialLogs - 1))
+                if let sample, self.isCurrentPeer(pc) { self.onQuality?(sample) }
                 if retry {
                     self.resendOffer(on: pc, callID: callID)
                 } else if stalled || recover {
                     self.restartICE(generation: generation, reason: stalled ? "rtp-stalled" : "path-recovery")
                 }
                 guard initialLogs > 0 || stalled else { return }
-                let state = "active=\(session.isActive) enabled=\(session.isAudioEnabled) pair=\(Self.selectedPair(report))"
+                let state = "active=\(session.isActive) enabled=\(session.isAudioEnabled) pair=\(reading.transport ?? "unknown")"
                 let keys = ["packetsReceived", "bytesReceived", "totalSamplesReceived",
                             "concealedSamples", "totalAudioEnergy", "audioLevel"]
                 let counters = keys.map { key in
@@ -588,18 +607,54 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         }
     }
 
-    private static func selectedPair(_ report: RTCStatisticsReport) -> String {
+    private static func qualityReading(_ report: RTCStatisticsReport, inboundID: String?) -> RTCQualityMeter.Reading {
         let stats = report.statistics
-        guard let transport = stats.values.first(where: { $0.type == "transport" }),
-              let pairID = transport.values["selectedCandidatePairId"] as? String,
-              let pair = stats[pairID] else { return "unknown" }
-        func describe(_ key: String) -> String {
-            guard let id = pair.values[key] as? String, let candidate = stats[id],
-                  let kind = candidate.values["candidateType"] as? String,
-                  let proto = candidate.values["protocol"] as? String else { return "unknown" }
-            return "\(kind)/\(proto)"
+        let inbound = inboundID.flatMap { stats[$0] }
+        let outbound = stats.filter {
+            $0.value.type == "outbound-rtp" && ($0.value.values["kind"] as? String) == "audio"
+        }.max {
+            (($0.value.values["lastPacketSentTimestamp"] as? NSNumber)?.doubleValue ?? 0)
+                < (($1.value.values["lastPacketSentTimestamp"] as? NSNumber)?.doubleValue ?? 0)
         }
-        return describe("localCandidateId") + "->" + describe("remoteCandidateId")
+        let remoteID = outbound?.value.values["remoteId"] as? String
+        let remote = remoteID.flatMap { stats[$0] } ?? stats.values.first {
+            guard $0.type == "remote-inbound-rtp", ($0.values["kind"] as? String) == "audio" else { return false }
+            let linked = $0.values["localId"] as? String
+            return linked == nil || linked == outbound?.key
+        }
+        let transportID = (inbound?.values["transportId"] ?? outbound?.value.values["transportId"]) as? String
+        let transport = transportID.flatMap { stats[$0] } ?? stats.values.first { $0.type == "transport" }
+        var pair = (transport?.values["selectedCandidatePairId"] as? String).flatMap { stats[$0] }
+        if pair == nil {
+            let candidates = stats.values.filter {
+                $0.type == "candidate-pair" && ($0.values["state"] as? String) == "succeeded"
+                    && ($0.values["nominated"] as? NSNumber)?.boolValue == true
+            }
+            if candidates.count == 1 { pair = candidates.first }
+        }
+        func describe(_ key: String) -> String? {
+            guard let id = pair?.values[key] as? String, let candidate = stats[id],
+                  let proto = candidate.values["protocol"] as? String else { return nil }
+            if let kind = candidate.values["candidateType"] as? String { return "\(kind)/\(proto)" }
+            return proto
+        }
+        let path = [describe("localCandidateId"), describe("remoteCandidateId")].compactMap { $0 }.joined(separator: "->")
+        let rxStream = inboundID.map { $0 + "/" + ((inbound?.values["ssrc"] as? NSNumber)?.stringValue ?? "") }
+        let txStream = outbound.map { $0.key + "/" + (($0.value.values["ssrc"] as? NSNumber)?.stringValue ?? "") }
+        return RTCQualityMeter.Reading(
+            inboundID: rxStream, outboundID: txStream, transport: CallQuality.safeTransport(path),
+            rtt: (pair?.values["currentRoundTripTime"] as? NSNumber)?.doubleValue,
+            remoteRtt: (remote?.values["roundTripTime"] as? NSNumber)?.doubleValue,
+            jitter: (inbound?.values["jitter"] as? NSNumber)?.doubleValue,
+            received: (inbound?.values["packetsReceived"] as? NSNumber)?.intValue,
+            lost: (inbound?.values["packetsLost"] as? NSNumber)?.intValue,
+            sent: (outbound?.value.values["packetsSent"] as? NSNumber)?.intValue,
+            remoteLost: (remote?.values["packetsLost"] as? NSNumber)?.intValue,
+            concealed: (inbound?.values["concealedSamples"] as? NSNumber)?.doubleValue,
+            totalSamples: (inbound?.values["totalSamplesReceived"] as? NSNumber)?.doubleValue,
+            bufferDelay: (inbound?.values["jitterBufferDelay"] as? NSNumber)?.doubleValue,
+            emitted: (inbound?.values["jitterBufferEmittedCount"] as? NSNumber)?.doubleValue
+        )
     }
     #endif
 
@@ -693,6 +748,7 @@ extension WebRTCClient: RTCPeerConnectionDelegate {
         let generation = sessionGeneration
         if newState != .connected && newState != .completed {
             watchdog.resetSamples()
+            qualityMeter.pause()
         }
         watchdog.disconnectedAt = newState == .disconnected ? ProcessInfo.processInfo.systemUptime : nil
         lock.unlock()

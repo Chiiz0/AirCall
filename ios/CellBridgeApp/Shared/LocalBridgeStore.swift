@@ -118,6 +118,14 @@ public final class LocalBridgeStore: @unchecked Sendable {
         );
         CREATE INDEX IF NOT EXISTS idx_local_calls_ts ON local_calls(started_at_ms DESC);
 
+        CREATE TABLE IF NOT EXISTS local_call_quality (
+            call_id TEXT NOT NULL,
+            sampled_at_ms INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            sample BLOB NOT NULL,
+            UNIQUE(call_id, sampled_at_ms, source)
+        );
+
         CREATE TABLE IF NOT EXISTS local_settings_kv (
             key TEXT PRIMARY KEY,
             json_value TEXT NOT NULL
@@ -355,12 +363,72 @@ public final class LocalBridgeStore: @unchecked Sendable {
 
         if maxRows > 0 {
             let pruneSQL = """
+            DELETE FROM local_call_quality WHERE call_id IN (
+                SELECT call_id FROM local_calls ORDER BY started_at_ms DESC, call_id LIMIT -1 OFFSET \(maxRows)
+            );
             DELETE FROM local_calls WHERE call_id NOT IN (
-                SELECT call_id FROM local_calls ORDER BY started_at_ms DESC LIMIT \(maxRows)
+                SELECT call_id FROM local_calls ORDER BY started_at_ms DESC, call_id LIMIT \(maxRows)
             );
             """
             execSQL(pruneSQL)
         }
+    }
+
+    /// At four directions sampled every two seconds, 72,000 samples cover about
+    /// ten hours. Use the rowid index for pruning, even before a call log arrives.
+    public func saveCallQuality(_ sample: CallQuality, maxRows: Int = 72_000) {
+        guard !sample.call_id.isEmpty, sample.call_id.utf8.count <= 256, !sample.call_id.utf8.contains(0),
+              let time = sample.sampled_at_ms, time > 0, maxRows > 0,
+              ["ios", "android", "relay_ios", "relay_android"].contains(sample.source) else { return }
+        var safe = sample
+        safe.transport = CallQuality.safeTransport(sample.transport)
+        guard let data = try? JSONEncoder().encode(safe) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db else { return }
+        let sql = """
+        INSERT INTO local_call_quality (call_id, sampled_at_ms, source, sample)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(call_id, sampled_at_ms, source) DO UPDATE SET sample = excluded.sample;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, sample.call_id, -1, SQLITE_TRANSIENT_CB)
+        sqlite3_bind_int64(stmt, 2, time)
+        sqlite3_bind_text(stmt, 3, sample.source, -1, SQLITE_TRANSIENT_CB)
+        _ = data.withUnsafeBytes { sqlite3_bind_blob(stmt, 4, $0.baseAddress, Int32($0.count), SQLITE_TRANSIENT_CB) }
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return }
+        execSQL("""
+        DELETE FROM local_call_quality WHERE rowid <=
+            (SELECT MAX(rowid) FROM local_call_quality) - \(maxRows);
+        """)
+    }
+
+    public func callQualityHistory(callID: String, since: Int64 = 0) -> [CallQuality] {
+        guard !callID.isEmpty, !callID.utf8.contains(0) else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db else { return [] }
+        let sql = """
+        SELECT sample FROM local_call_quality
+        WHERE call_id = ? AND sampled_at_ms >= ? ORDER BY sampled_at_ms, source;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, callID, -1, SQLITE_TRANSIENT_CB)
+        sqlite3_bind_int64(stmt, 2, since)
+        let decoder = JSONDecoder()
+        var history: [CallQuality] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let bytes = sqlite3_column_blob(stmt, 0) else { continue }
+            let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
+            if let sample = try? decoder.decode(CallQuality.self, from: data), sample.call_id == callID {
+                history.append(sample)
+            }
+        }
+        return history
     }
 
     public func loadRecentCalls(limit: Int = 150) -> [CallLogEntryWire] {
@@ -556,7 +624,7 @@ public final class LocalBridgeStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard db != nil else { return }
-        execSQL("DELETE FROM local_sms; DELETE FROM local_calls; DELETE FROM local_settings_kv;")
+        execSQL("DELETE FROM local_sms; DELETE FROM local_calls; DELETE FROM local_call_quality; DELETE FROM local_settings_kv;")
         execSQL("PRAGMA wal_checkpoint(TRUNCATE);")
         execSQL("VACUUM;")
         execSQL("PRAGMA wal_checkpoint(TRUNCATE);")
