@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Report (Private)
+    url: https://github.com/Chiiz0/AirCall/security/advisories/new
+    about: Report suspected security or cryptographic vulnerabilities privately — do not open a public issue.
+  - name: Documentation & Troubleshooting Guides
+    url: https://github.com/Chiiz0/AirCall/tree/main/docs
+    about: Check architecture, deployment, dual-node cluster setup, and call audio troubleshooting docs first.

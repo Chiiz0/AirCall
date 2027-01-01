@@ -1,0 +1,58 @@
+name: Android Device & ROM Compatibility Report
+description: Share test results or request adaptation for an Android 13+ phone / ROM (call audio & battery charge bypass)
+title: "[Device]: "
+labels: ["device-compatibility"]
+body:
+  - type: input
+    id: device
+    attributes:
+      label: Device Brand & Model Number
+      placeholder: "e.g. Xiaomi 14 (23127PN0CC) / Samsung Galaxy S24 (SM-S9210) / Pixel 8 Pro"
+    validations:
+      required: true
+
+  - type: input
+    id: soc_rom
+    attributes:
+      label: SoC, Android Version & ROM Firmware
+      placeholder: "e.g. Snapdragon 8 Gen 3, Android 15, HyperOS 2.0.12.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: root_solution
+    attributes:
+      label: Root Manager
+      options:
+        - Magisk
+        - KernelSU / KernelSU-Next
+        - APatch
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: audio_status
+    attributes:
+      label: Digital Call Audio Result
+      options:
+        - Works cleanly on Strategy A (MODE_CALL_REDIRECT)
+        - Auto-falls back and works cleanly on Strategy B (TYPE_TELEPHONY)
+        - Works on Strategy C (INCALL_REDIRECT_COMPAT)
+        - Partial issue (e.g. physical ringback leak, one-way audio, or echo)
+        - Both directions silent
+    validations:
+      required: true
+
+  - type: input
+    id: charge_node
+    attributes:
+      label: Battery Charge Bypass sysfs Node & Polarity (Optional)
+      description: Resolved chg_node_path shown in Gateway status, or working sysfs node + enable/disable values discovered on your kernel
+      placeholder: "e.g. /sys/class/qcom-battery/input_suspend (enable=0, disable=1)"
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Phase 0 Audio Probe / Dual-SIM / Background Persistence Notes
+      description: Any details from `ACTION_PHASE0_AUDIO_PROBE`, dual-SIM / eSIM slot matching, or OEM background killer behavior

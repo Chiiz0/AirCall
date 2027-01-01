@@ -1,4 +1,4 @@
-# CellBridge (AirCall) — Engineering Constraints & Agent Architecture Guide
+# AirCall (CellBridge) — Engineering Constraints & Agent Architecture Guide
 
 > **Target Hardware Baseline**: Universal Rooted Android 13+ Smartphones (MinSDK 33 — OnePlus/OPPO/Realme, Google Pixel, Xiaomi/Redmi/POCO, Samsung Galaxy, vivo/iQOO, Honor, Nothing/Sony/ASUS/Motorola/LineageOS across Qualcomm Snapdragon, MediaTek Dimensity, Google Tensor & Samsung Exynos) ↔ Self-Hosted Go Relay (`cellbridge-server`) ↔ iPhone (`iOS 17.4+`, China `CH/A` & Global SKUs).
 
@@ -12,13 +12,13 @@ All coding agents (Claude Code, Codex, Cursor, Antigravity) modifying this repos
 - **FORBIDDEN**: Legacy `tinyalsa` mixer commands (`tinymix`, `Incall_Music Audio Mixer MultiMedia1`, `Voc_Rec_DL`, ALSA PCM card scraping). Modern Qualcomm AudioReach (`SM8550`+), MediaTek Dimensity, Google Tensor, and Samsung Exynos HALs do not expose legacy `tinyalsa` incall controls.
 - **REQUIRED 3-TIER ARCHITECTURE (`android/app/.../audio/`)**:
   - Unlock hidden framework APIs at process startup (`Application.attachBaseContext`) via `org.lsposed.hiddenapibypass:hiddenapibypass`.
-  - Negotiate sample rates across `48000Hz`, `32000Hz`, `16000Hz`, and `8000Hz` (`PCM_16BIT`, `MONO`, exact `20ms` frames) with automatic resampling to WebRTC's `48000Hz` Opus pipeline.
+  - Negotiate sample rates across `48000Hz`, `32000Hz`, `16000Hz`, and `8000Hz` (`PCM_16BIT`, `MONO`, exact `20ms` frames) with automatic resampling (including continuous low-pass anti-aliasing downsampling on `48kHz -> 32/16/8kHz` uplink) to WebRTC's `48000Hz` Opus pipeline.
   - **Strategy A (Primary — Android 13+ Call Redirection `MODE_CALL_REDIRECT`)**:
     1. Require `android.permission.CALL_AUDIO_INTERCEPTION`, `MODIFY_AUDIO_ROUTING`, `CAPTURE_AUDIO_OUTPUT`, and `CAPTURE_VOICE_COMMUNICATION_OUTPUT` via `/system/priv-app` whitelist.
-    2. Invoke `AudioAttributes.Builder.setForCallRedirection()` reflectively on both downlink `AudioRecord` (`VOICE_DOWNLINK` / `VOICE_CALL`) and uplink `AudioTrack` (`USAGE_VOICE_COMMUNICATION`).
-    3. Set `audioManager.mode = 5` (`AudioManager.MODE_CALL_REDIRECT`), disconnecting physical earpiece and physical microphone patches; always restore `MODE_NORMAL` in `finally`.
+    2. Invoke `AudioAttributes.Builder.setForCallRedirection()` reflectively on both downlink `AudioRecord` (`VOICE_DOWNLINK`; never mix `VOICE_CALL` into live full-duplex WebRTC bridging as it loops back injected uplink — reserve `VOICE_CALL` strictly for standalone Phase 0 probes) and uplink `AudioTrack` (`USAGE_VOICE_COMMUNICATION`).
+    3. Set `audioManager.mode = 5` (`AudioManager.MODE_CALL_REDIRECT`), disconnecting physical earpiece and physical microphone patches; isolate UID `1000` Telecom signaling ringback tones into `REMOTE_SUBMIX` via `TelecomRingbackRoute`; always restore `MODE_NORMAL` in `finally`.
   - **Strategy B (Automatic Hot-Swap Fallback — `TYPE_TELEPHONY` Direct Routing)**:
-    - If vendor firmware rejects `MODE_CALL_REDIRECT` or produces stalled/zero-energy reads, bind `AudioTrack` to `AudioDeviceInfo.TYPE_TELEPHONY` output, capture `VOICE_DOWNLINK` / `VOICE_CALL` (or `VOICE_RECOGNITION` bound strictly to `telephonyIn`), and mute physical voice stream + handset mic.
+    - If vendor firmware rejects `MODE_CALL_REDIRECT` or produces stalled/zero-energy reads, bind `AudioTrack` to `AudioDeviceInfo.TYPE_TELEPHONY` output, capture `VOICE_DOWNLINK` (or `VOICE_RECOGNITION` bound strictly to `telephonyIn`), and mute physical voice stream + handset mic before releasing Mode 5.
   - **Strategy C (Vendor ROM Compatibility — `INCALL_REDIRECT_COMPAT`)**:
     - For heavily customized OEM ROMs whose Java `AudioManager.setMode(5)` wrapper blocks `MODE_CALL_REDIRECT` while native `AudioPolicyManager` still honors `setForCallRedirection()`, open redirection streams under `MODE_IN_CALL` while muting physical speaker & microphone.
   - **WebRTC Audio Processing**: Disable software & hardware **AEC** and **NS** on Android `JavaAudioDeviceModule` (`setUseHardwareAcousticEchoCanceler(false)`, `setUseHardwareNoiseSuppressor(false)`). Pure digital capture has zero acoustic echo; disabling AEC preserves full-duplex double-talk clarity.
@@ -38,8 +38,8 @@ All coding agents (Claude Code, Codex, Cursor, Antigravity) modifying this repos
   - Combine max-priority (`2147483647`) `SMS_RECEIVED` + `WAP_PUSH_RECEIVED` / Class-0 receivers with a `content://sms` `ContentObserver` deduplicated over `[normalized_sender, sha256(body), +/-5s_sliding_window]`.
 
 ### 1.3 Pure Go + WebRTC Stack (Zero SIP / Asterisk / coturn)
-- **Control Plane**: Single TLS 1.3 WebSocket (`/ws`) supporting binary Protobuf (`proto/cellbridge/v1/bridge.proto`) and canonical typed JSON Envelope (`seq`, `ack`, `msg_id`, `type`) with ECDSA P-256 mTLS / device-key auth for Android and Ed25519-signed JWT auth for iOS.
-- **Media Plane**: `pion/webrtc/v4` zero-transcode RTP Track relay (`TrackRemote` → `TrackLocalStaticRTP`, `audio/opus` `48000/2`, `minptime=10;useinbandfec=1;usedtx=1`, 20ms frames) multiplexed over a single UDP port (`3479/udp` via `ICEUDPMux`) + embedded `pion/turn/v4` on UDP `3478` (`49152-49252/udp` relay range) issuing RFC-compliant short-lived HMAC-SHA1 TURN REST credentials.
+- **Control Plane & Cluster Federation**: Single TLS 1.3 WebSocket (`/ws`) supporting binary Protobuf (`proto/cellbridge/v1/bridge.proto`) and canonical typed JSON Envelope (`seq`, `ack`, `msg_id`, `type`) with per-device ECDSA P-256 mTLS / device-key auth for Android, Ed25519-signed JWT auth for iOS, optional active-active CN ↔ Global mTLS federation (`/ws/peer`), and pre-PushKit Universal Call Shield screening (`SPAM_INTERCEPTED`).
+- **Media Plane & Single-Port Mux**: `pion/webrtc/v4` zero-transcode RTP Track relay (`TrackRemote` → `TrackLocalStaticRTP`, `audio/opus` `48000/2`, `minptime=10;useinbandfec=1;usedtx=1`, 20ms frames) multiplexed over a single UDP port (`3479/udp` via `ICEUDPMux`), RFC 4571 WebRTC ICE-TCP non-destructively demultiplexed on `:8443/tcp` (`SplitSinglePortTCP`), plus embedded `pion/turn/v4` on UDP `3478` (`49152-49252/udp` relay range) issuing RFC-compliant short-lived HMAC-SHA1 TURN REST credentials.
 
 ### 1.4 iOS PushKit & WebRTC Audio Session Iron Laws
 1. **PushKit Single-Push & Synchronous Report Law**:
@@ -59,42 +59,54 @@ All coding agents (Claude Code, Codex, Cursor, Antigravity) modifying this repos
 
 ```text
 .
+├── README.md                       # English overview, compatibility matrix & quick start
+├── README.zh-CN.md                 # Simplified Chinese overview & quick start
+├── LICENSE                         # MIT License
+├── CONTRIBUTING.md                 # Contribution workflow, testing & device report guide
+├── SECURITY.md                     # Cryptographic threat model & vulnerability disclosure policy
+├── CHANGELOG.md                    # Release history & architectural milestones
 ├── AGENTS.md                       # Hardware redlines, protocol rules & build commands
 ├── CLAUDE.md                       # Mirror pointer for Claude Code compatibility
 ├── Makefile                        # Unified build, codegen, test & packaging targets
+├── docs/
+│   ├── architecture.md             # System topology, E2EE push, ICE-TCP mux, federation & Call Shield
+│   ├── deployment.md               # Docker/systemd deployment, dual-CA, CN↔Global cluster & CLI reference
+│   └── outbound-audio.md           # Digital call audio pipeline, ringback isolation & troubleshooting
 ├── proto/
 │   └── cellbridge/v1/bridge.proto  # Canonical Protobuf v3 schema across Go, Android & iOS
 ├── server/                         # Go 1.24+ single-binary signaling, WebRTC B2BUA, TURN & APNs gateway
 │   ├── cmd/cellbridge-server/
-│   ├── deploy/                     # Hardened systemd unit (cellbridge-server.service)
+│   ├── deploy/                     # One-command installer (install.sh) & hardened systemd unit
 │   ├── internal/
 │   │   ├── pb/                     # Generated Protobuf bindings + dual Proto/JSON wire codec
-│   │   ├── signaling/              # WebSocket hub, mTLS/Ed25519 JWT auth, call state machine
-│   │   ├── media/                  # pion/webrtc/v4 zero-copy RTP relay + embedded pion/turn/v4
-│   │   ├── push/                   # HTTP/2 .p8 PushKit VoIP + APNs Time-Sensitive + AES-256-GCM
-│   │   └── store/                  # Pure-Go SQLite (WAL) durable SMS, call logs & catch-up sync
+│   │   ├── signaling/              # WebSocket hub, mTLS/JWT auth, CN↔Global federation, Call Shield
+│   │   ├── media/                  # pion/webrtc/v4 zero-copy RTP, single-port ICE-TCP mux & pion/turn/v4
+│   │   ├── push/                   # HTTP/2 .p8 PushKit VoIP + APNs Time-Sensitive + stateless push-relay
+│   │   └── store/                  # Pure-Go SQLite (WAL) durable SMS, call logs, devices & catch-up sync
 │   └── Dockerfile
 ├── android/                        # Kotlin, MinSDK 33 (Android 13+ Universal Multi-Brand Gateway)
 │   ├── app/src/main/java/com/cellbridge/agent/
 │   │   ├── config/                 # Direct-Boot GatewayConfig & android-provision.json parser
-│   │   ├── telecom/                # Companion InCallService + Multi-OEM Dual-SIM/eSIM placeCall/hold/DTMF
-│   │   ├── audio/                  # 3-tier digital audio (MODE_CALL_REDIRECT / TYPE_TELEPHONY / COMPAT)
+│   │   ├── telecom/                # Companion + Headless ROLE_DIALER InCallService & Dual-SIM/eSIM control
+│   │   ├── audio/                  # 3-tier digital audio + TelecomRingbackRoute + RX recovery
+│   │   ├── shield/                 # System CallScreeningService + OEM spam mark sync bridge
 │   │   ├── sms/                    # Priority-max SMS/WAP/Flash receiver + ContentObserver + Sender
-│   │   ├── rtc/                    # WebRTC PeerConnection + AEC/NS-off JavaAudioDeviceModule
+│   │   ├── rtc/                    # WebRTC PeerConnection + AEC/NS-off ADM + low-pass downsampler
 │   │   ├── hardware/               # DeviceProfile + Multi-OEM ChargeControlCatalog + 180s watchdog
-│   │   ├── signaling/              # TLS 1.3 WebSocket client with backoff & offline replay
+│   │   ├── signaling/              # TLS 1.3 WebSocket client with dual-node failover & offline replay
 │   │   ├── debug/                  # Phase 0 ADB broadcast dialer, provisioner & WAV tone probe
 │   │   └── service/                # Persistent BridgeForegroundService
 │   └── magisk-module/              # Universal Magisk / KernelSU / APatch priv-app packaging scripts
 └── ios/                            # Swift 6 + SwiftUI, iOS 17.4+
     ├── CellBridge.xcodeproj
+    ├── CoreTests/                  # Swift Package Manager unit test suite (swift test)
     ├── CellBridgeApp/
     │   ├── CallEngine/             # CallUIAdapter: CallKit & LiveCommunicationKit (CH/A safe + Hold)
     │   ├── Push/                   # PushKit VoIP & APNs category/action handlers
     │   ├── RTC/                    # WebRTC.xcframework + RTCAudioSession manual audio lock + ICE restart
-    │   ├── Signaling/              # URLSessionWebSocketTask (Root CA SecTrust) + NWPathMonitor
+    │   ├── Signaling/              # NWConnection TLS 1.3 WebSocket (Dual-CA + Node Pinning/Auto Probe)
     │   ├── Shared/                 # Keychain, Pairing, AES-256-GCM, OTP, Contacts, SQLite WAL store
-    │   └── UI/                     # Dual-SIM dialer, iMessage SMS chat, universal Android monitor
+    │   └── UI/                     # Dual-SIM dialer, SMS chat, Call Shield & unified Gateway tab
     └── NotificationServiceExt/     # Decrypts APNs SMS, persists to SQLite & extracts lock-screen OTP
 ```
 
@@ -118,6 +130,9 @@ cd server && go build -o bin/cellbridge-server ./cmd/cellbridge-server
 # Audit or revoke individual paired Android / iOS devices without re-keying other devices:
 ./server/bin/cellbridge-server devices list --data-dir ./data
 ./server/bin/cellbridge-server devices revoke <device_id> --data-dir ./data
+# Export / join an active-active CN <-> Global federated relay cluster:
+./server/bin/cellbridge-server cluster export --data-dir ./data --origin-host cn.example.com:8443 --out cluster-bundle.json
+./server/bin/cellbridge-server cluster join --bundle cluster-bundle.json --data-dir ./data-peer --node-id global --public-ip 127.0.0.1
 # Run the stateless Zero-Knowledge App Store Push Relay (`POST /v1/push`):
 ./server/bin/cellbridge-server push-relay --listen :8444 --apns-p8 AuthKey.p8 --apns-key-id KEYID --apns-team-id TEAMID
 ```
@@ -144,9 +159,10 @@ adb shell am broadcast -p com.cellbridge.agent -a com.cellbridge.agent.ACTION_PH
 
 ### iOS Client & Notification Extension (`ios/`)
 ```bash
+cd ios/CoreTests && swift test
 xcodebuild -project ios/CellBridge.xcodeproj \
   -scheme CellBridgeApp \
-  -sdk iphonesimulator \
+  -destination 'generic/platform=iOS Simulator' \
   -configuration Debug \
   CODE_SIGNING_ALLOWED=NO build
 ```

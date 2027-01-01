@@ -1,0 +1,68 @@
+name: Bug Report
+description: Report a bug in the Go relay server, Android 13+ gateway, or iOS client
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! For call audio issues, please check [`docs/outbound-audio.md`](https://github.com/Chiiz0/AirCall/blob/main/docs/outbound-audio.md) first. **Never paste private keys, JWTs, pairing codes, or real phone numbers.**
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      multiple: true
+      options:
+        - Android Gateway (Audio / Telecom / SMS / HardwareGuardian)
+        - Go Relay Server (Signaling / WebRTC / TURN / Federation / Push)
+        - iOS Client (CallKit / LiveCommunicationKit / NotificationServiceExt / UI)
+        - Magisk / KernelSU / APatch Module
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version / Commit SHA
+      description: Release tag (e.g. v1.1.0) or git commit hash
+      placeholder: "v1.1.0 / 79190a3"
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment Details
+      description: Android model + ROM + Root manager, iPhone model + iOS version + SKU (Global vs CH/A), and Server OS / deployment mode (Docker / systemd / Single-node vs CN-Global cluster)
+      placeholder: |
+        - Android: OnePlus 11 (PHB110), ColorOS 16 (Android 16), KernelSU
+        - iOS: iPhone 16 Pro, iOS 18.2 (CH/A, LiveCommunicationKit)
+        - Server: Ubuntu 24.04 Docker Compose (CN + Global federated nodes)
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Logs
+      description: Relevant output from `docker compose logs`, `adb logcat`, or `/healthz` (redact IPs, phone numbers, and tokens)
+      render: shell

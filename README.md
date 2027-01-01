@@ -1,151 +1,278 @@
-# CellBridge (AirCall)
+<div align="center">
 
-全自研现代协议栈双卡 / eSIM 蜂窝语音与短信桥接系统：支持 **全品牌 Android 13+ (API 33+) Root 手机**（一加 / OPPO / 真我、小米 / Redmi / POCO、Google Pixel、三星 Galaxy、vivo / iQOO、荣耀、Nothing / 索尼 / 华硕 / 摩托罗拉及 LineageOS/类原生等，涵盖高通骁龙、联发科天玑、Google Tensor、三星 Exynos 平台）与 **iPhone (`iOS 17.4+`，兼容国行 `CH/A` 与外版机型)**。
+# AirCall
 
----
+**Self-Hosted Dual-SIM & eSIM Cellular Voice, OTP SMS, and Anti-Spam Bridge for Android 13+ & iPhone**
 
-## 核心技术特性
+[![CI](https://github.com/Chiiz0/AirCall/actions/workflows/ci.yml/badge.svg)](https://github.com/Chiiz0/AirCall/actions/workflows/ci.yml)
+[![Release](https://github.com/Chiiz0/AirCall/actions/workflows/release.yml/badge.svg)](https://github.com/Chiiz0/AirCall/releases)
+[![Go 1.24+](https://img.shields.io/badge/Go-1.24+-00ADD8?logo=go&logoColor=white)](server/)
+[![Android 13+](https://img.shields.io/badge/Android-13%2B%20(Root)-3DDC84?logo=android&logoColor=white)](android/)
+[![iOS 17.4+](https://img.shields.io/badge/iOS-17.4%2B%20(Swift%206)-000000?logo=apple&logoColor=white)](ios/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-- **跨平台纯数字通话音频三层自适应引擎 (`android/.../audio/`)**：
-  - 彻底摒弃旧款芯片上脆弱且不跨平台的 `tinymix` / `tinyalsa` 混音器脚本，全面采用 Android 13+ 系统级数字音频路由，支持 `48kHz / 32kHz / 16kHz / 8kHz` 自动采样率协商与线性抗混叠重采样：
-    1. **策略 A（首选 — `MODE_CALL_REDIRECT`）**：通过 `AudioManager.MODE_CALL_REDIRECT` + `AudioAttributes.Builder.setForCallRedirection()` 接管数字上下行，系统 `AudioPolicyService` 自动切断手机物理听筒与物理麦克风（机身零外放、零环境音采集）。
-    2. **策略 B（实时热切回退 — `TYPE_TELEPHONY`）**：当检测到部分定制固件对策略 A 出现零能量静音或阻塞读取时，自动热切换至 `AudioDeviceInfo.TYPE_TELEPHONY` 直绑路由（支持 `VOICE_DOWNLINK` / `VOICE_CALL` 多源探测）并静音物理听筒与麦克风。
-    3. **策略 C（深度定制 ROM 兼容 — `INCALL_REDIRECT_COMPAT`）**：针对拦截了 Java 层 `setMode(5)` 但原生 C++ `AudioPolicyManager` 仍支持 `setForCallRedirection()` 标志位的魔改固件提供第三级兜底。
-  - WebRTC 侧显式关闭软硬件 AEC 与 NS，确保纯数字通话全双工双讲清晰无损。
-- **多品牌无人值守硬件与杀后台守护 (`HardwareGuardian` + 通用 Magisk 模块)**：
-  - Magisk / KernelSU / APatch 模块挂载至 `/system/priv-app/CellBridgeAgent`，按设备动态注入 SELinux 规则（避免非 Oplus 机型因未知类型报错），并统一豁免 Doze、App Standby Bucket 与各厂后台冻结器（ColorOS `OplusHansManager`、小米 HyperOS/MIUI `Millet/PowerKeeper`、三星 `Freecess`、vivo `ABE`）。
-  - **多品牌极性感知智能充电旁路锁 (`ChargeControlCatalog`)**：自动识别正反向 sysfs 节点（45% 补电、55% 停充、`>=42°C` 紧急断充告警），并支持自定义 `/sys/path/node:enableVal:disableVal` 覆盖；即使在未暴露充电开关的内核上也自动降级保留 `42°C` 高温远程告警。
-  - **180 秒无服务 / VoLTE 掉注册自愈**：自动触发飞行模式切换（含 `cmd connectivity` 与 `settings` 双回退）重驻网。
-  - **双物理卡 + eSIM 与短信兼容**：支持按 `subId` / `ICCID` 精确绑定 `PhoneAccountHandle`（适配三星 OneUI、小米 HyperOS 与 Pixel eSIM），单条短信走 `sendTextMessage`、长短信走 `sendMultipartTextMessage` 规避 IMS 拼接头兼容问题。
-- **单一静态二进制 Go 核心服务端 (`server/`)**：
-  - 无 SIP / Asterisk / FreeSWITCH / `coturn` 外部依赖。
-  - 控制面：TLS 1.3 WebSocket（二进制 Protobuf + 规范化 JSON 双编码；Android 端 ECDSA P-256 mTLS 双向证书 / WireGuard 密钥鉴权，iOS 端 Ed25519 签名 JWT 鉴权）。
-  - 媒体面：`pion/webrtc/v4` 零转码 Opus (`48kHz`, `20ms`, `FEC+DTX`) 单端口 `ICEUDPMux` (`3479/udp`) 直通桥接 + 内置 `pion/turn/v4` (`3478/udp`) 动态短期 HMAC 穿透服务。
-  - 推送面：单一 Apple `.p8` 密钥 HTTP/2 双通道推送（`PushKit VoIP` 严格单次唤醒 + `AES-256-GCM` 端到端加密短信 `Time-Sensitive` 通知 + `410 Gone` 失效令牌自动清理）。
-- **国行与外版自适应 iOS 客户端 (`ios/`)**：
-  - Swift 6 + SwiftUI (`iOS 17.4+`)，统一封装 `CallKit` (`CXProvider`) 与国行合规 `LiveCommunicationKit` (`ConversationManager`)，支持双向通话保持 (`CallHold`)、DTMF 与本地通讯录姓名匹配（纯本地解析，零上传）。
-  - 支持自建 Root CA 证书自动锚定 (`SecTrustSetAnchorCertificates`) 与 `cellbridge://pair` 一键深度链接配对，无需在 iOS 系统设置中手工安装描述文件。
-  - `NotificationServiceExt` 在锁屏通知到达时本地解密 AES-256-GCM 短信、落盘共享 SQLite (WAL)、同步桌面未读角标，并自动提取 4–8 位中英文验证码支持锁屏一键复制与原卡快捷回复。
+**English** | [简体中文](README.zh-CN.md)
+
+</div>
 
 ---
 
-## 安卓品牌与 ROM 适配矩阵（Android 13+ / API 33+，需 Magisk / KernelSU / APatch Root）
+**AirCall** (built on the `CellBridge` protocol stack) turns any rooted **Android 13+ (API 33+)** smartphone into an unattended, pure-digital Dual-SIM / eSIM cellular voice and SMS gateway for your **iPhone (`iOS 17.4+`, supporting both Global `CallKit` and China `CH/A` `LiveCommunicationKit`)** — powered by a single-binary self-hosted Go WebRTC relay with end-to-end encrypted zero-knowledge push notifications.
 
-| 品牌 / 系统固件 | 芯片平台 | 数字通话音频策略 | 智能停充节点与极性 (`enable`/`disable`) |
+No legacy SIP/Asterisk/FreeSWITCH servers, no fragile SoC-specific `tinymix` mixer hacks, no `$99/yr` Apple Developer account required for self-hosters, and zero plaintext exposure to third-party relays.
+
+## Table of Contents
+
+- [Architecture Overview](#architecture-overview)
+- [Key Features](#key-features)
+- [Android Hardware & ROM Compatibility](#android-hardware--rom-compatibility)
+- [Quick Start (3-Minute Self-Hosting)](#quick-start-3-minute-self-hosting)
+- [Dual-Node CN ↔ Global Federation](#dual-node-cn--global-federation)
+- [Building & Testing from Source](#building--testing-from-source)
+- [Documentation](#documentation)
+- [Security & Privacy](#security--privacy)
+- [Contributing](#contributing)
+- [License](#license)
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    subgraph Android["Rooted Android 13+ Gateway\n(APK + Universal Magisk/KSU/APatch)"]
+        A1["3-Tier Digital Call Audio\nMODE_CALL_REDIRECT / TYPE_TELEPHONY / COMPAT"]
+        A2["Dual-SIM & eSIM Telecom + OTP SMS"]
+        A3["CallScreeningService + Charge Bypass"]
+    end
+
+    subgraph Cluster["User's Self-Hosted Relay (Single Node or CN ↔ Global Pair)"]
+        S1["Auto-Bootstrap PKI & E2EE Key\n(--auto-init · /api/v1/enroll)"]
+        S2["Single-Port TLS 1.3 + ICE-TCP\n(8443/tcp · SQLite WAL · Call Shield)"]
+        S3["Pion WebRTC Zero-Copy Opus Relay\n(3479/udp ICEUDPMux + 3478/udp TURN)"]
+    end
+
+    subgraph PushPath["Zero-Knowledge Push Path"]
+        R1["Stateless Blind Push Relay\n(or Direct .p8 APNs)"]
+        P1["Apple PushKit VoIP &\nTime-Sensitive APNs"]
+    end
+
+    subgraph iPhone["iPhone Client (iOS 17.4+ · Swift 6)"]
+        I1["CallKit (Global) &\nLiveCommunicationKit (CH/A)"]
+        I2["NotificationServiceExt\nAES-256-GCM Decrypt & Lock-Screen OTP"]
+        I3["Opus 48kHz + Manual RTCAudioSession"]
+    end
+
+    Android <-->|"Per-Device P-256 mTLS\n+ SRTP (3479/udp or 8443/tcp)"| Cluster
+    Cluster <-->|"Pinned Root CA / Dual-CA + Ed25519 JWT\n+ SRTP (3479/udp or 8443/tcp)"| iPhone
+    Cluster -->|"AES-256-GCM Ciphertext Only"| R1
+    R1 -->|"HTTP/2 ES256"| P1
+    P1 -->|"Sealed Payload"| iPhone
+```
+
+---
+
+## Key Features
+
+### 1. Cross-SoC Pure Digital Call Audio (`android/.../audio/`)
+- **Zero `tinymix` / `tinyalsa` Fragility**: Built exclusively on Android 13+ privileged audio routing across Qualcomm AudioReach (`SM8550`+), MediaTek Dimensity, Google Tensor, and Samsung Exynos, negotiating `48 / 32 / 16 / 8 kHz` (`PCM_16BIT`, `MONO`, `20 ms` frames) with continuous low-pass anti-aliasing resampling to WebRTC `48 kHz` Opus:
+  - **Strategy A (`MODE_CALL_REDIRECT`)**: Uses `AudioManager.MODE_CALL_REDIRECT` + `AudioAttributes.Builder.setForCallRedirection()` to capture downlink and inject uplink digitally while `AudioPolicyService` disconnects the physical earpiece and microphone.
+  - **Strategy B (`TYPE_TELEPHONY` Hot-Swap Fallback)**: Automatically detects zero-energy/stalled downlink or vendor rejection and binds directly to `AudioDeviceInfo.TYPE_TELEPHONY` with physical stream & mic mute protection.
+  - **Strategy C (`INCALL_REDIRECT_COMPAT`)**: Fallback for heavily customized ROMs where Java `setMode(5)` is blocked while native `AudioPolicyManager` still honors `setForCallRedirection()` under `MODE_IN_CALL`.
+- **Silent Physical Ringback Isolation (`TelecomRingbackRoute`)**: Redirects Android UID `1000` Telecom signaling tones into `REMOTE_SUBMIX` so the Android phone stays completely silent during outbound dialing while forwarding carrier early media or clean `450 Hz` digital ringback to iPhone.
+- **Full-Duplex WebRTC Pipeline**: Disables Android hardware/software AEC and NS on pure digital streams to preserve natural double-talk clarity without clipping.
+
+### 2. Unattended Multi-OEM Hardware Guardian (`android/magisk-module/` & `hardware/`)
+- **Universal Magisk / KernelSU / APatch Priv-App Module**: Mounts into `/system/priv-app/CellBridgeAgent`, dynamically injects vendor SELinux rules only when detected on device, and exempts the daemon from Doze, App Standby, ColorOS `OplusHansManager`, Xiaomi HyperOS/MIUI `Millet`/`PowerKeeper`, Samsung `Freecess`, and vivo `ABE`.
+- **Headless or Companion Dialer**: Runs non-intrusively alongside stock OEM dialers (`BridgeInCallService`) or optionally claims `ROLE_DIALER` (`HeadlessInCallService`) for 100% screen-off background calling.
+- **Polarity-Aware Battery Charge Bypass (`ChargeControlCatalog`)**: Holds battery between **45% and 55%** with an immediate **42.0 °C** thermal cutoff + remote iOS alert across OnePlus/OPPO/Realme, Google Pixel, Xiaomi, Samsung, vivo, and custom sysfs nodes (`/sys/path:enable:disable`).
+- **180s Baseband Watchdog & OTP Anti-Blocking**: Automatically cycles airplane mode after 180 seconds of cellular/IMS VoLTE outage; combines max-priority `SMS_RECEIVED` / `WAP_PUSH_RECEIVED` receivers with a `content://sms` observer deduplicated over `[sender, sha256(body), ±5s]`.
+
+### 3. Single-Binary Go Relay & Active-Active Federation (`server/`)
+- **Zero External Dependencies**: Pure Go binary (`CGO_ENABLED=0`) bundling TLS 1.3 WebSocket signaling (Protobuf v3 + canonical JSON), `pion/webrtc/v4` zero-transcode Opus RTP forwarding, embedded `pion/turn/v4`, and pure-Go SQLite (WAL).
+- **Single-Port TCP Multiplexing (`8443/tcp`)**: Non-destructively peeks the first 4 bytes on `:8443/tcp` to demultiplex TLS 1.3 HTTPS/WSS (`/ws`, `/ws/peer`, `/api/v1/enroll`, `/healthz`) and **RFC 4571 WebRTC ICE-TCP**, ensuring voice calls connect even on UDP-blocked firewalls alongside primary `:3479/udp` `ICEUDPMux`.
+- **Zero-Config PKI & Dual-CA Support**: `--auto-init` mints an ECDSA P-256 Root CA, Apple SC-081v3 compliant 45-day auto-renewing TLS leaf certificates, Ed25519 JWT keys, and a 256-bit `AES-256-GCM` E2EE push key on first boot — while also supporting public Let's Encrypt certificates alongside the internal mTLS CA.
+- **Active-Active CN ↔ Global Cluster (`cluster export` / `cluster join`)**: Federates two nodes over a single mTLS WebSocket trunk (`/ws/peer`), syncing devices, SMS, call logs, and spam policies while bridging live Opus RTP across regions and delegating APNs pushes when one node cannot reach Apple directly.
+
+### 4. Universal Call Shield & Cloud Spam Intelligence (`shield/`)
+- **Pre-PushKit Silent Interception**: Screens inbound calls via Android's system `CallScreeningService` (`ROLE_CALL_SCREENING`) and server-side policy evaluation, dropping spam calls (`SPAM_INTERCEPTED`) *before* sending a VoIP push to iPhone.
+- **Per-SIM Granular Rules & Privacy Hashes**: Independent SIM 1 / SIM 2 toggles for roaming/OTP-only block-all, anonymous callers, strangers (matched via salted 16-hex SHA-256 contact hashes — contacts never leave iPhone in plaintext), marketing (`400/800/1010/95xxxx` while keeping 5-digit `955xx` banks), virtual carriers (`170/171/162/165/167`), international prefixes, 3-minute repeated-call breakthrough, and quiet hours.
+- **Self-Hosted Threat Intelligence**: Aggregates OEM spam marks (`OEM_CLOUD_MARK`), periodic remote TXT/JSON blocklist feeds, and optional custom HTTP lookup webhooks (`< 250 ms` budget).
+
+### 5. Native iOS Client (`ios/`, `iOS 17.4+`)
+- **Global & China `CH/A` Call UI**: Unified adapter supporting both `CallKit` (`CXProvider`) and China-compliant `LiveCommunicationKit` (`ConversationManager`), complete with call hold, mute, speaker/Bluetooth routing, and local contact resolution.
+- **In-Call 1-Tap OTP Auto-DTMF**: Native Phone-style frosted-glass call overlay detects fresh verification codes received within the last 10 minutes and transmits them as sequential DTMF tones in one tap.
+- **Lock-Screen E2EE SMS & OTP Extraction**: `NotificationServiceExt` decrypts `AES-256-GCM` SMS notifications locally in the App Group, persists to SQLite WAL, and extracts 4–8 digit OTP codes for lock-screen copy and per-SIM quick reply.
+- **Flexible Relay Routing**: Supports **Auto Smart Probe** (`自动优选`), **Pin Primary** (`固定主节点`), and **Pin Backup** (`固定备用节点`) over `NWConnection` TLS 1.3.
+
+---
+
+## Android Hardware & ROM Compatibility
+
+Requires **Android 13+ (API 33+)** with **Magisk, KernelSU, or APatch** root access.
+
+| OEM / Firmware | SoC Platforms | Digital Call Audio Strategy | Smart Charge Bypass Node (`enable` / `disable`) |
 | :--- | :--- | :--- | :--- |
-| **一加 / OPPO / 真我** (ColorOS / OxygenOS / RealmeUI) | 骁龙 AudioReach / 天玑 | 策略 A (`MODE_CALL_REDIRECT`) 首选 | `oplus_chg/battery/mmi_charging_enable` (`1`/`0`) |
-| **Google Pixel 7 / 8 / 9 系列** (Pixel UI / GrapheneOS / LineageOS) | Tensor G2–G4 / 骁龙 | 策略 A (`MODE_CALL_REDIRECT`) 首选，原生支持 pSIM + eSIM | `soc:google,charger/charge_disable` (`0`/`1`) |
-| **小米 / Redmi / POCO** (HyperOS / MIUI 14+) | 骁龙 / 天玑 | 策略 A 自动热切策略 B/C | `qcom-battery/input_suspend` 或 `tran_aichg_disable_charger` (`0`/`1`) |
-| **三星 Galaxy S / Z / A 系列** (OneUI 5.1+) | 骁龙 / Exynos | 策略 A 自动热切策略 B (`VOICE_CALL` + `ICCID` 选卡) | `power_supply/battery/batt_slate_mode` (`0`/`1`) |
-| **vivo / iQOO** (OriginOS / FuntouchOS) | 骁龙 / 天玑 | 策略 A 自动热切策略 B/C | `power_supply/cms/charging_enabled` (`1`/`0`) |
-| **荣耀 / 索尼 / 华硕 / 摩托罗拉 / Nothing / 类原生** | 骁龙 / 天玑 | 三层自适应 (`A -> B -> C`) | `input_suspend` (`0`/`1`) / `charging_enabled` (`1`/`0`) / 支持自定义节点 |
+| **OnePlus / OPPO / Realme** (ColorOS / OxygenOS / RealmeUI) | Snapdragon AudioReach / Dimensity | Strategy A (`MODE_CALL_REDIRECT`) + auto B fallback | `oplus_chg/battery/mmi_charging_enable` (`1` / `0`) |
+| **Google Pixel 7 / 8 / 9+** (Pixel UI / GrapheneOS / LineageOS) | Tensor G2–G4 / Snapdragon | Strategy A (`MODE_CALL_REDIRECT`), native pSIM + eSIM | `soc:google,charger/charge_disable` (`0` / `1`) |
+| **Xiaomi / Redmi / POCO** (HyperOS / MIUI 14+) | Snapdragon / Dimensity | Strategy A with automatic B / C fallback | `qcom-battery/input_suspend` or `tran_aichg_disable_charger` (`0` / `1`) |
+| **Samsung Galaxy S / Z / A** (OneUI 5.1+) | Snapdragon / Exynos | Strategy A → Strategy B (`ICCID` SIM matching) | `power_supply/battery/batt_slate_mode` (`0` / `1`) |
+| **vivo / iQOO** (OriginOS / FuntouchOS) | Snapdragon / Dimensity | Strategy A with automatic B / C fallback | `power_supply/cms/charging_enabled` (`1` / `0`) |
+| **Honor / Sony / ASUS / Motorola / Nothing / AOSP** | Snapdragon / Dimensity | 3-Tier Adaptive (`A → B → C`) | `input_suspend` (`0` / `1`), `charging_enabled` (`1` / `0`), or custom override |
 
 ---
 
-## 产品化三端分发与部署架构（详见 [ARCHITECTURE.md](ARCHITECTURE.md)）
+## Quick Start (3-Minute Self-Hosting)
 
-CellBridge 对齐顶级自托管与商业混合生态（如 Tailscale、Bark、Home Assistant、Vaultwarden），采用 **「一键自托管服务端 + GitHub Releases 安卓发行版 + Apple App Store 官方标准客户端（配合零知识盲转发推送网关）」** 架构：
+### Required Firewall Ports
 
-1. **极简自托管服务端 (`server/`)**：首次启动自动完成 ECDSA P-256 Root CA、TLS 1.3 证书、Ed25519 密钥与 `AES-256-GCM` 端到端加密密钥初始化（`--auto-init`），自动打印一次性配对码（`CB-XXXX-XXXX-XXXX-XXXX`）。**普通用户无需购买 `$99/年` Apple 开发者账号或手工管理证书**。
-2. **GitHub Releases 安卓网关版 (`android/`)**：仓库 Release 自动构建发布签名版 `CellBridgeAgent.apk` 与通用 `CellBridge-Magisk.zip` 模块。刷入后直接在手机 App 输入「服务器地址 + 配对码」，服务端即动态签发**每台设备独立的 ECDSA P-256 mTLS 客户端证书**，全程无需电脑与 ADB。
-3. **Apple App Store 官方 iOS 客户端 + 零知识盲推送网关 (`ios/` + `push-relay`)**：来电 `encrypted_voip`、短信 `encrypted_sms` 与硬件告警 `encrypted_alert` 全部在用户自建服务端使用私有 `AES-256-GCM` 密钥完成端到端加密，官方无状态 `cellbridge-server push-relay` 仅持有 App Store `.p8` 证书盲签转发密文，零数据库、零明文可见性；同时完整内置 Apple 隐私清单 (`PrivacyInfo.xcprivacy`)、审核演示模式与一键抹除本地数据功能。
+| Port | Protocol | Purpose |
+| :--- | :--- | :--- |
+| `8443` | `TCP` | TLS 1.3 WebSocket signaling (`/ws`, `/ws/peer`), OTA pairing (`/api/v1/enroll`), `/healthz`, and WebRTC **ICE-TCP** fallback |
+| `3479` | `UDP` | Single-port `pion/webrtc` `ICEUDPMux` zero-transcode Opus media relay |
+| `3478` & `49152-49252` | `UDP` | Embedded `pion/turn` server with short-lived HMAC-SHA1 credentials for CGNAT / symmetric 5G NAT |
 
----
+### 1. Start the Self-Hosted Relay Server
 
-## 快速部署与使用指南（普通用户 3 分钟上手）
+**Option A — Docker Compose (Recommended)**
 
-### 1. 一键部署自托管服务端
-> **防火墙放行端口**：`8443/tcp`（TLS 1.3 信令与 OTA 配对面）、`3479/udp`（WebRTC 单端口 `ICEUDPMux` 语音媒体面）、`3478/udp` 与 `49152-49252/udp`（内置 `pion/turn` 穿透中继）。
-
-**方式 A：Docker Compose 零配置启动（推荐）**
 ```bash
-CELLBRIDGE_PUBLIC_IP=<你的服务器公网IP> \
+git clone https://github.com/Chiiz0/AirCall.git
+cd AirCall
+
+CELLBRIDGE_PUBLIC_IP=<YOUR_SERVER_PUBLIC_IPV4> \
 CELLBRIDGE_PUSH_RELAY_URL=https://push.cellbridge.app \
 docker compose up -d
 
-# 查看自动生成的 24 小时一次性配对码、cellbridge://enroll 链接及终端原生二维码（无需额外安装 qrencode）：
+# View the auto-generated 24h one-time pairing code, cellbridge://enroll link, and terminal QR code:
 docker compose logs cellbridge-server
 ```
 
-**方式 B：Linux 一键安装脚本（自动配置 Docker 或 systemd 沙箱服务）**
+**Option B — One-Command Linux Installer**
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/your-org/CellBridge/main/server/deploy/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/Chiiz0/AirCall/main/server/deploy/install.sh | sudo bash
 ```
 
-随时为新手机生成新的临时配对码，或审计 / 吊销已绑定的手机设备（无需重置其他手机的证书）：
-```bash
-# 生成 30 分钟一次性配对码（终端原生直接渲染 UTF-8 二维码，iPhone 打开「网关」页扫码配对）：
-docker exec cellbridge-server cellbridge-server enroll --data-dir /data --host <你的服务器公网IP>
+### 2. Pair the Android 13+ Gateway (Zero ADB Required)
 
-# 查看当前已配对的全部安卓与 iOS 设备及最近活跃 IP / 时间：
+1. Download `CellBridge-Magisk-<version>.zip` from [GitHub Releases](https://github.com/Chiiz0/AirCall/releases), flash it in **Magisk / KernelSU / APatch**, and reboot.
+2. Open **AirCall** on the Android phone, enter your server URL (`https://<YOUR_SERVER_IP>:8443`) and pairing code (`CB-XXXX-XXXX-XXXX-XXXX`) under **Quick Pair with Self-Hosted Server**, and tap **One-Tap Pair**.
+3. The server dynamically mints a dedicated **per-device ECDSA P-256 mTLS client certificate** stored in Direct-Boot storage so the gateway reconnects automatically even after unattended reboots before lock-screen unlock.
+
+### 3. Pair the iPhone Client (`iOS 17.4+`)
+
+1. Open **AirCall** on your iPhone (`iOS 17.4+`) and go to the **Gateway (`网关`)** tab.
+2. Scan the terminal QR code, tap the `cellbridge://enroll?...` link, or enter the server address + `CB-XXXX-XXXX-XXXX-XXXX` pairing code.
+3. AirCall verifies the Root CA SHA-256 fingerprint (`ca_fp`) and stores the pinned CA, per-device Ed25519 JWT, and 256-bit `AES-256-GCM` E2EE push key inside the App Group Keychain.
+
+### Device Management & Instant Revocation
+
+```bash
+# Mint a fresh 30-minute one-time pairing code & terminal UTF-8 QR code:
+docker exec cellbridge-server cellbridge-server enroll --data-dir /data --host <YOUR_SERVER_PUBLIC_IPV4>
+
+# Audit all paired Android & iOS devices, auth modes, last IPs, and timestamps:
 docker exec cellbridge-server cellbridge-server devices list --data-dir /data
 
-# 立即吊销丢失或淘汰的旧设备（拉黑其凭证并清除推送令牌；在线设备约 2 秒内被断开，正在进行的通话同时结束）：
+# Immediately revoke a lost or retired device (blacklists credential, purges push tokens, drops live sessions):
 docker exec cellbridge-server cellbridge-server devices revoke <device_id> --data-dir /data
 ```
 
-> **安卓鉴权**：启用 TLS 与客户端 CA 时（默认部署即是），服务端强制安卓端出示配对时签发的 mTLS 证书，不再接受共享令牌。若前置了会终止 TLS 的反向代理，可设置 `CELLBRIDGE_REQUIRE_ANDROID_MTLS=false`，之后配对的手机会改用每台独立、可单独吊销的令牌；但 `CELLBRIDGE_ANDROID_TOKEN` 共享令牌此时仍然有效且无法按设备吊销，泄露后需要更换。
+---
 
-### 2. 安装安卓端（从 GitHub Releases 下载，零 ADB 配对）
-1. 从 GitHub Releases 下载最新 `CellBridge-Magisk-<version>.zip`，在 Android 13+ Root 手机的 Magisk / KernelSU / APatch 中刷入并重启。
-2. 打开桌面上的 **CellBridge** 应用，在顶部 **Quick Pair with Self-Hosted Server** 填入服务器地址与 `CB-XXXX-XXXX-XXXX-XXXX` 配对码，点击一键配对即可自动签发独立 mTLS 证书并上线。
+## Dual-Node CN ↔ Global Federation
 
-### 3. 安装 iPhone 端（App Store 标准客户端）
-1. 在 iPhone (`iOS 17.4+`) 安装 **CellBridge**，从「网关」进入「输入配对码或从剪贴板导入」，填入服务器地址与 `CB-XXXX-XXXX-XXXX-XXXX` 配对码（或直接点击服务端日志输出的 `cellbridge://enroll?...` 链接）。
-2. 客户端自动验证 Root CA SHA-256 指纹并写入 App Group Keychain（含自建 CA 锚定、Ed25519 JWT 与端到端 `AES-256-GCM` 推送解密密钥），即刻接管双卡来电与验证码通知。
+For cross-border travelers (e.g., an Android gateway stationed in mainland China paired with an iPhone roaming globally), AirCall supports active-active federation between two self-hosted servers without external databases or message brokers:
 
-### 网关状态和节点选择
+```bash
+# 1. On the Primary (e.g. CN) node, export the shared PKI & E2EE trust bundle:
+cellbridge-server cluster export --data-dir ./data --origin-host cn.example.com:8443 --out cluster-bundle.json
 
-iPhone 底部的「网关」同时显示设备在线状态、电量、温度、中继延迟和各张 SIM 卡的信号。点设备卡片查看电池保护和网络恢复。点「通话音频」查看路由、采样率或运行自检。右上角刷新按钮请求安卓重新上报状态。
+# 2. Copy cluster-bundle.json securely to the Secondary (e.g. Global) node and initialize it:
+cellbridge-server cluster join --bundle cluster-bundle.json --data-dir ./data --node-id global \
+  --public-ip <GLOBAL_IPV4> --public-host global.example.com
 
-在「网关 → 中继节点 → 连接方式」选择连接策略。通话期间无法切换。
+# 3. Start the Secondary node connected to the Primary node's mTLS peer trunk:
+cellbridge-server --data-dir ./data --node-id global --node-region global \
+  --public-ip <GLOBAL_IPV4> --public-host global.example.com \
+  --peer-url wss://cn.example.com:8443/ws/peer
+```
 
-| 选择 | 冷启动和断线重连 |
-| --- | --- |
-| 自动优选（默认） | 配置两个不同的节点时测速选路。通话中优先重试持有当前媒体会话的节点。 |
-| 固定主节点 | 只连接主节点，跳过测速、后台复测和自动切换。 |
-| 固定备用节点 | 只连接备用节点。若移除备用地址或将其改为与主节点相同，保存时改为固定主节点。 |
-
-在「管理 → 节点地址与证书密钥」设置主、备用地址。固定选择会保留到下次启动。若所选节点不可达，可离线手动切换或恢复自动优选。页面中的中继延迟来自当前连接的心跳，与跨节点测速分开。
-
-呼出路由、真机验证和断音排查见 [通话音频说明](OUTBOUND_AUDIO.md)。
+Once peered, `cellbridge-server enroll` automatically embeds both endpoints (`alt=...`) into new pairing QR codes, and the iPhone **Gateway → Relay Node (`网关 → 中继节点`)** settings let you choose between **Auto Smart Probe**, **Pin Primary**, or **Pin Backup**. See [`docs/deployment.md`](docs/deployment.md) for full details.
 
 ---
 
-## 开发者本地编译、自签与进阶工具
+## Building & Testing from Source
 
-### 1. 编译全栈代码与运行自动化测试
+### Prerequisites
+- **Go** `1.24+` & `protoc` (for `proto/` codegen)
+- **JDK 17** & **Android SDK** (`API 33+`)
+- **Xcode 16+** & **Swift 6** (macOS, for building `ios/`)
+
+### Common `Makefile` Targets
+
 ```bash
-# 运行 Go (-race)、Android JUnit、iOS Swift 6 全量单元与端到端集成测试：
+# Run the full test suite (Go -race unit/e2e + Android JUnit + iOS Swift 6 CoreTests):
 make test
 
-# 编译 Go 服务端、签名版 Android Release APK + Magisk 模块、iOS 客户端与通知扩展：
+# Regenerate Go & Android Protobuf bindings from proto/cellbridge/v1/bridge.proto:
+make proto
+
+# Build static Go relay binary, signed Android Release APK + Magisk ZIP, and iOS app:
 make server release-android ios
 ```
 
-### 2. 运营官方零知识 App Store 推送中继 (`push-relay`) 或自备 `.p8` 直连
-```bash
-# 官方上架团队部署无状态零知识推送网关（仅需 Apple 开发者 .p8 密钥，无数据库，不接触任何用户 AES 密钥）：
-./server/bin/cellbridge-server push-relay \
-  --listen :8444 \
-  --apns-p8 /etc/cellbridge/AuthKey_XXXXXXXXXX.p8 \
-  --apns-key-id XXXXXXXXXX \
-  --apns-team-id YYYYYYYYYY \
-  --apns-bundle-id com.cellbridge.ios
-```
-（进阶开发者若自行使用 Xcode 重签名编译私有 Bundle ID，也可直接在自托管 `cellbridge-server` 配置 `--apns-p8` 直连 Apple APNs。）
+### Phase 0 Hardware Audio Verification (ADB)
 
-### 3. 离线预生成证书与 Phase 0 安卓数字通话音频底座验证 (ADB)
-```bash
-# 离线生成静态 PKI 与配对包（可选，--auto-init 默认已自动处理）：
-make keygen HOSTS="bridge.example.com,203.0.113.10"
-make provision-android
+To independently verify digital downlink capture and uplink injection on a new Android 13+ ROM before pairing:
 
-# Phase 0 独立验证：卡槽 0 (SIM1) 拨打 10086 并录制 15 秒纯数字下行 WAV + 注入 440Hz 上行测试音：
+```bash
+# 1. Place a test call (e.g. carrier hotline 10086 / 10000) on SIM slot 0:
 adb shell am broadcast -p com.cellbridge.agent -a com.cellbridge.agent.ACTION_PHASE0_DIAL \
   --es number 10086 --ei slot 0
+
+# 2. Record 15s of pure digital downlink WAV while injecting an uplink test tone:
 adb shell am broadcast -p com.cellbridge.agent -a com.cellbridge.agent.ACTION_PHASE0_AUDIO_PROBE \
   --es wav_out /data/local/tmp/downlink.wav \
   --es wav_in /data/local/tmp/test_tone.wav \
   --ei duration_sec 15
 ```
+
+---
+
+## Documentation
+
+| Document | Description |
+| :--- | :--- |
+| [README.zh-CN.md](README.zh-CN.md) | Full project overview and quick-start guide in Simplified Chinese (简体中文完整文档) |
+| [docs/architecture.md](docs/architecture.md) | System topology, zero-knowledge E2EE push model, single-port ICE-TCP mux, dual-node federation, and Call Shield internals |
+| [docs/deployment.md](docs/deployment.md) | Production deployment guide (Docker, `systemd`, Let's Encrypt dual-CA, CN ↔ Global cluster setup, CLI & env var reference) |
+| [docs/outbound-audio.md](docs/outbound-audio.md) | End-to-end call audio pipeline, `TelecomRingbackRoute` isolation, OEM fallback heuristics, and no-audio troubleshooting |
+| [AGENTS.md](AGENTS.md) | Non-negotiable hardware redlines, PushKit & `RTCAudioSession` invariants, and coding agent architecture constraints |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Development workflow, testing standards, device compatibility reports, and pull request guidelines |
+| [SECURITY.md](SECURITY.md) | Cryptographic threat model, credential isolation, and vulnerability disclosure policy |
+| [CHANGELOG.md](CHANGELOG.md) | Release history and notable architectural changes |
+
+---
+
+## Security & Privacy
+
+- **100% Self-Hosted Voice & SMS Storage**: Voice RTP media and SQLite WAL message/call stores live exclusively on your own server and paired devices.
+- **End-to-End Encrypted Push (`AES-256-GCM`)**: Incoming call wakeups (`encrypted_voip`), SMS messages (`encrypted_sms`), and thermal alerts (`encrypted_alert`) are sealed with your server's private 256-bit key (`nonce[12] || ciphertext || tag[16]`). Neither the stateless blind push relay nor Apple APNs can see caller numbers, SMS text, or OTP codes.
+- **Per-Device Credentials & Instant Revocation**: Each paired Android gateway receives a unique ECDSA P-256 mTLS client certificate and each iPhone receives a unique Ed25519-signed JWT, allowing single-device revocation without re-keying other devices.
+- **Zero Plaintext Contact Upload**: Stranger call screening uses salted 16-hex SHA-256 digests (`SHA-256("cb-contact:" + normalizedNumber)`); address book names are resolved strictly locally on iPhone.
+
+See [SECURITY.md](SECURITY.md) for the complete threat model and responsible disclosure process.
+
+---
+
+## Contributing
+
+Contributions, new Android OEM charge-bypass / audio compatibility reports, and bug fixes are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) and review the hardware/protocol invariants in [AGENTS.md](AGENTS.md) before opening a pull request.
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
