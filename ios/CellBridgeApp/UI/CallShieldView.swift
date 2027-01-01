@@ -113,25 +113,40 @@ public struct CallShieldView: View {
 
             HStack(spacing: 8) {
                 ForEach([Int32(0), Int32(1)], id: \.self) { slot in
-                    let simLabel = simTitle(forSlot: slot)
+                    let carrier = carrierName(forSlot: slot)
                     let rule = state.callShieldPolicy.rule(forSlot: slot)
                     let statusText = simRuleBadgeSummary(rule: rule)
                     Button {
+                        DialerFeedbackEngine.shared.playSelectionTick()
                         selectedRuleSlot = slot
                         selectedPane = .simRules
                     } label: {
                         HStack(spacing: 6) {
-                            Circle()
-                                .fill(simBadgeColor(rule: rule))
-                                .frame(width: 7, height: 7)
-                            Text("\(simLabel)：\(statusText)")
-                                .font(.caption2.weight(.medium))
+                            simSlotBadge(slot: slot, inverted: false)
+
+                            Text(carrier)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.76)
+
+                            Spacer(minLength: 2)
+
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(simBadgeColor(rule: rule))
+                                    .frame(width: 6, height: 6)
+                                Text(statusText)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 9))
+                        .padding(.vertical, 8)
+                        .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
@@ -145,11 +160,10 @@ public struct CallShieldView: View {
 
     private var interceptHistoryList: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                filterChip(title: "全部卡槽 (\(state.interceptedCalls.count))", slot: -1)
-                filterChip(title: simShortTitle(forSlot: 0), slot: 0)
-                filterChip(title: simShortTitle(forSlot: 1), slot: 1)
-                Spacer()
+            HStack(spacing: 6) {
+                allSlotsFilterChip
+                simSlotFilterChip(slot: 0)
+                simSlotFilterChip(slot: 1)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
@@ -171,17 +185,53 @@ public struct CallShieldView: View {
         }
     }
 
-    private func filterChip(title: String, slot: Int32) -> some View {
-        let selected = historySlotFilter == slot
+    private var allSlotsFilterChip: some View {
+        let selected = historySlotFilter == -1
         return Button {
-            historySlotFilter = slot
+            DialerFeedbackEngine.shared.playSelectionTick()
+            withAnimation(.snappy(duration: 0.2)) {
+                historySlotFilter = -1
+            }
         } label: {
-            Text(title)
+            Text("全部 (\(state.interceptedCalls.count))")
                 .font(.caption.weight(.semibold))
+                .lineLimit(1)
                 .padding(.horizontal, 11)
-                .padding(.vertical, 6)
+                .padding(.vertical, 7)
                 .background(selected ? Color.accentColor : Color(.secondarySystemBackground), in: Capsule())
                 .foregroundStyle(selected ? Color.white : Color.primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func simSlotFilterChip(slot: Int32) -> some View {
+        let selected = historySlotFilter == slot
+        let count = state.interceptedCalls.filter { ($0.slot_index ?? 0) == slot }.count
+        let carrier = carrierName(forSlot: slot)
+
+        return Button {
+            DialerFeedbackEngine.shared.playSelectionTick()
+            withAnimation(.snappy(duration: 0.2)) {
+                historySlotFilter = slot
+            }
+        } label: {
+            HStack(spacing: 5) {
+                simSlotBadge(slot: slot, inverted: selected)
+
+                Text(carrier)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+
+                Text("(\(count))")
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .opacity(0.82)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(selected ? Color.accentColor : Color(.secondarySystemBackground), in: Capsule())
+            .foregroundStyle(selected ? Color.white : Color.primary)
         }
         .buttonStyle(.plain)
     }
@@ -204,8 +254,11 @@ public struct CallShieldView: View {
                     .background(Color.red.opacity(0.14), in: Capsule())
             }
 
-            HStack {
-                Text("\(item.sim_label ?? "SIM\((item.slot_index ?? 0) + 1)") · \(item.intercept_detail ?? "已静默拦截")")
+            HStack(spacing: 5) {
+                let slot = resolvedSlot(forItem: item)
+                simSlotBadge(slot: slot, inverted: false)
+
+                Text("\(carrierName(forItem: item, slot: slot)) · \(item.intercept_detail ?? "已静默拦截")")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -260,11 +313,38 @@ public struct CallShieldView: View {
 
         return Form {
             Section {
-                Picker("选择配置卡槽", selection: $selectedRuleSlot) {
-                    Text(simTitle(forSlot: 0)).tag(Int32(0))
-                    Text(simTitle(forSlot: 1)).tag(Int32(1))
+                HStack(spacing: 6) {
+                    ForEach([Int32(0), Int32(1)], id: \.self) { slot in
+                        let selected = selectedRuleSlot == slot
+                        Button {
+                            guard selectedRuleSlot != slot else { return }
+                            DialerFeedbackEngine.shared.playSelectionTick()
+                            withAnimation(.snappy(duration: 0.2)) {
+                                selectedRuleSlot = slot
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                simSlotBadge(slot: slot, inverted: selected)
+
+                                Text(carrierName(forSlot: slot))
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.76)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(selected ? Color.accentColor : Color.clear, in: Capsule())
+                            .foregroundStyle(selected ? Color.white : Color.primary)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .pickerStyle(.segmented)
+                .padding(4)
+                .background(Color(.tertiarySystemFill), in: Capsule())
+                .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                .listRowBackground(Color.clear)
             } header: {
                 Text("双卡独立防护策略 (跨 ROM 独立引擎 + 系统规则实时同步)")
             } footer: {
@@ -285,7 +365,10 @@ public struct CallShieldView: View {
                 }
                 .tint(.orange)
             } header: {
-                Text("\(simTitle(forSlot: selectedRuleSlot)) 主控与保号防漫游")
+                HStack(spacing: 5) {
+                    simSlotBadge(slot: selectedRuleSlot, inverted: false)
+                    Text("\(carrierName(forSlot: selectedRuleSlot)) · 主控与保号防漫游")
+                }
             }
 
             Section {
@@ -660,16 +743,52 @@ public struct CallShieldView: View {
 
     // MARK: - Helpers & Bindings
 
-    private func simTitle(forSlot slot: Int32) -> String {
-        if let matched = state.sims.first(where: { ($0.slot_index ?? 0) == slot }) {
-            return matched.displayLabel
-        }
-        return "SIM\(slot + 1)"
+    private func simSlotBadge(slot: Int32, inverted: Bool) -> some View {
+        Text("\(slot + 1)")
+            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+            .frame(width: 16, height: 15)
+            .background(
+                inverted ? Color.white : Color.primary.opacity(0.12),
+                in: RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+            )
+            .foregroundStyle(inverted ? Color.accentColor : Color.primary.opacity(0.8))
     }
 
-    private func simShortTitle(forSlot slot: Int32) -> String {
-        let count = state.interceptedCalls.filter { ($0.slot_index ?? 0) == slot }.count
-        return "SIM\(slot + 1) (\(count))"
+    private func carrierName(forSlot slot: Int32) -> String {
+        if let matched = state.sims.first(where: { ($0.slot_index ?? 0) == slot }),
+           let name = matched.carrier_name?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty {
+            return name
+        }
+        return "待同步"
+    }
+
+    private func resolvedSlot(forItem item: CallLogEntryWire) -> Int32 {
+        if let slot = item.slot_index, slot == 0 || slot == 1 {
+            return slot
+        }
+        if let sub = item.sub_id,
+           let matched = state.sims.first(where: { $0.sub_id == sub }),
+           let slot = matched.slot_index {
+            return slot
+        }
+        if (item.sim_label ?? "").contains("2") {
+            return 1
+        }
+        return 0
+    }
+
+    private func carrierName(forItem item: CallLogEntryWire, slot: Int32) -> String {
+        if let matched = state.sims.first(where: { ($0.slot_index ?? 0) == slot }),
+           let name = matched.carrier_name?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty {
+            return name
+        }
+        let stripped = (item.sim_label ?? "")
+            .replacingOccurrences(of: "SIM1", with: "")
+            .replacingOccurrences(of: "SIM2", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.isEmpty ? "卡\(slot + 1)" : stripped
     }
 
     private func simRuleBadgeSummary(rule: SimShieldRuleWire) -> String {
