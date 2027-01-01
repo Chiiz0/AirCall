@@ -70,6 +70,22 @@ func writeEnv(t *testing.T, ws *websocket.Conn, env *bridgev1.Envelope, format p
 	}
 }
 
+// The hub processes incoming envelopes in order on each WebSocket. A pong
+// confirms registration and completion of all previous handlers on that socket.
+func syncTestWebSocket(t *testing.T, ws *websocket.Conn, format pb.WireFormat) {
+	t.Helper()
+	now := time.Now().UnixMilli()
+	writeEnv(t, ws, &bridgev1.Envelope{
+		Type: "ping",
+		Payload: &bridgev1.Envelope_Heartbeat{
+			Heartbeat: &bridgev1.Heartbeat{ClientTimeMs: now},
+		},
+	}, format)
+	if reply := readEnv(t, ws, format); reply.Type != "pong" || reply.GetHeartbeat().GetClientTimeMs() != now {
+		t.Fatalf("expected matching pong, received %q", reply.Type)
+	}
+}
+
 func TestEndToEndSignalingMTLSAndPushKitLifecycle(t *testing.T) {
 	sec, err := GenerateSecurityBundle([]string{"127.0.0.1", "localhost"})
 	if err != nil {
@@ -215,10 +231,10 @@ func TestEndToEndSignalingMTLSAndPushKitLifecycle(t *testing.T) {
 		},
 	}, pb.WireFormatJSON)
 
-	time.Sleep(50 * time.Millisecond)
+	syncTestWebSocket(t, iosWS, pb.WireFormatJSON)
 	// Disconnect iOS to simulate locked/killed background state!
 	_ = iosWS.Close()
-	time.Sleep(50 * time.Millisecond)
+	waitFor(t, "iOS disconnect", func() bool { return hub.RuntimeStatus()["ios_peers"] == 0 })
 
 	// 2. Connect OnePlus 11 (PHB110) using mTLS client certificate (binary Protobuf wire format)
 	androidCert, err := tls.X509KeyPair(sec.AndroidCertPEM, sec.AndroidKeyPEM)
@@ -280,7 +296,9 @@ func TestEndToEndSignalingMTLSAndPushKitLifecycle(t *testing.T) {
 	}, pb.WireFormatProtobuf)
 	_ = readEnv(t, andWS, pb.WireFormatProtobuf) // sms.ack
 
-	time.Sleep(80 * time.Millisecond)
+	// Wait for dispatch before waiting for the asynchronous APNs requests.
+	syncTestWebSocket(t, andWS, pb.WireFormatProtobuf)
+	hub.pushWG.Wait()
 	if smsPushes.Load() != 1 {
 		t.Fatalf("expected exactly 1 deduplicated APNs SMS push, got %d", smsPushes.Load())
 	}
@@ -300,7 +318,8 @@ func TestEndToEndSignalingMTLSAndPushKitLifecycle(t *testing.T) {
 		},
 	}, pb.WireFormatProtobuf)
 
-	time.Sleep(60 * time.Millisecond)
+	syncTestWebSocket(t, andWS, pb.WireFormatProtobuf)
+	hub.pushWG.Wait()
 	if voipPushes.Load() != 1 {
 		t.Fatalf("expected 1 VoIP PushKit wakeup, got %d", voipPushes.Load())
 	}
@@ -317,7 +336,8 @@ func TestEndToEndSignalingMTLSAndPushKitLifecycle(t *testing.T) {
 		},
 	}, pb.WireFormatProtobuf)
 
-	time.Sleep(60 * time.Millisecond)
+	syncTestWebSocket(t, andWS, pb.WireFormatProtobuf)
+	hub.pushWG.Wait()
 	// MUST STILL BE 1 VoIP PUSH (NEVER send a 2nd VoIP push to cancel)!
 	if voipPushes.Load() != 1 {
 		t.Fatalf("PushKit Iron Law violated! VoIP push count became %d", voipPushes.Load())
@@ -356,6 +376,7 @@ func TestEndToEndSignalingMTLSAndPushKitLifecycle(t *testing.T) {
 				CallId:       "call-out-10086",
 				SubId:        1,
 				CalleeNumber: "10086",
+				SdpOffer:     dialTestOffer(t),
 			},
 		},
 	}, pb.WireFormatJSON)
@@ -497,6 +518,8 @@ func TestEndToEndSignalingMTLSAndPushKitLifecycle(t *testing.T) {
 	if busyAlertOnIOS.Type != "system.alert" {
 		t.Fatalf("expected non-disruptive system.alert on iOS for rejected 2nd incoming call, got %+v", busyAlertOnIOS)
 	}
+	syncTestWebSocket(t, andWS, pb.WireFormatProtobuf)
+	hub.pushWG.Wait()
 	if voipPushes.Load() != voipBeforeBusy {
 		t.Fatalf("expected ZERO VoIP push for busy 2nd call, got delta %d", voipPushes.Load()-voipBeforeBusy)
 	}
@@ -525,7 +548,7 @@ func TestEndToEndSignalingMTLSAndPushKitLifecycle(t *testing.T) {
 			},
 		},
 	}, pb.WireFormatJSON)
-	time.Sleep(40 * time.Millisecond)
+	syncTestWebSocket(t, iosWS2, pb.WireFormatJSON)
 	if _, leaked := mediaMgr.GetSession("call-out-10086"); leaked {
 		t.Fatalf("zombie BridgeSession leaked after call.hangup on late rtc.sdp!")
 	}
@@ -605,13 +628,17 @@ func TestAndroidOfflineGraceWindowAndDynamicTLSReload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Upgrade can return to the client before the server registers Android.
+	syncTestWebSocket(t, andWS, pb.WireFormatProtobuf)
 	iosHdr := http.Header{"Authorization": []string{"Bearer " + sec1.IOSJWT}}
 	iosWS, _, err := websocket.DefaultDialer.Dial(wsURL+"?role=ios&format=json&device_id=iphone16", iosHdr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer iosWS.Close()
-	_ = readEnv(t, iosWS, pb.WireFormatJSON) // initial sync.snapshot
+	if !readEnv(t, iosWS, pb.WireFormatJSON).GetSyncSnapshot().GetAndroidOnline() {
+		t.Fatal("Android must be online before the outbound dial")
+	}
 
 	// Place outbound call and transition to ACTIVE
 	writeEnv(t, iosWS, &bridgev1.Envelope{
@@ -621,7 +648,9 @@ func TestAndroidOfflineGraceWindowAndDynamicTLSReload(t *testing.T) {
 			CallDial: &bridgev1.CallDial{CallId: "call-grace-1", SubId: 1, CalleeNumber: "10086"},
 		},
 	}, pb.WireFormatJSON)
-	_ = readEnv(t, andWS, pb.WireFormatProtobuf)
+	if readEnv(t, andWS, pb.WireFormatProtobuf).GetCallDial().GetCallId() != "call-grace-1" {
+		t.Fatal("Android did not receive the outbound dial")
+	}
 
 	writeEnv(t, andWS, &bridgev1.Envelope{
 		Seq:  1,
@@ -633,7 +662,9 @@ func TestAndroidOfflineGraceWindowAndDynamicTLSReload(t *testing.T) {
 			},
 		},
 	}, pb.WireFormatProtobuf)
-	_ = readEnv(t, iosWS, pb.WireFormatJSON)
+	if readEnv(t, iosWS, pb.WireFormatJSON).GetCallStateChanged().GetState() != bridgev1.CallState_CALL_STATE_ACTIVE {
+		t.Fatal("expected an active call before the Android disconnect")
+	}
 
 	// Simulate transient Android Wi-Fi drop for 40ms (< 180ms grace) followed by reconnect!
 	_ = andWS.Close()
@@ -646,6 +677,7 @@ func TestAndroidOfflineGraceWindowAndDynamicTLSReload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	syncTestWebSocket(t, andWS2, pb.WireFormatProtobuf)
 	time.Sleep(220 * time.Millisecond)
 	// Because Android reconnected within grace window, call MUST STILL BE ALIVE!
 	if hub.RuntimeStatus()["active_calls"] != 1 {

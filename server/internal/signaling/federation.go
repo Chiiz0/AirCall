@@ -466,13 +466,14 @@ func (h *Hub) sendPeerClusterSnapshot(ctx context.Context, peer *clusterPeerConn
 }
 
 func (h *Hub) forwardEnvelopeToPeer(env *bridgev1.Envelope, pushDelegated bool) bool {
-	if env == nil {
-		return false
-	}
 	h.mu.RLock()
 	peer := h.clusterPeer
 	h.mu.RUnlock()
-	if peer == nil {
+	return h.sendPeerEnvelope(peer, env, pushDelegated)
+}
+
+func (h *Hub) sendPeerEnvelope(peer *clusterPeerConn, env *bridgev1.Envelope, pushDelegated bool) bool {
+	if peer == nil || env == nil {
 		return false
 	}
 	rawProto, err := proto.Marshal(env)
@@ -976,74 +977,10 @@ func (h *Hub) handlePeerCallInboundRinging(ctx context.Context, msg *bridgev1.Ca
 }
 
 func (h *Hub) handlePeerCallDial(ctx context.Context, msg *bridgev1.CallDial) {
-	if msg == nil || msg.CallId == "" {
+	if msg == nil || msg.CallId == "" || msg.CalleeNumber == "" {
 		return
 	}
-	h.mu.RLock()
-	hasLocalAndroid := len(h.androidPeers) > 0
-	h.mu.RUnlock()
-	if !hasLocalAndroid {
-		return
-	}
-
-	var localAndroidOfferSDP string
-	if h.cfg.Media != nil {
-		if sess, err := h.cfg.Media.GetOrCreateSession(msg.CallId); err == nil {
-			sess.SetRemotePeerForward(media.LegAndroid, true)
-			if offer, oErr := sess.CreateServerOffer(media.LegAndroid, false); oErr == nil {
-				localAndroidOfferSDP = offer
-			}
-		}
-	}
-
-	dialCtx, dialCancel := context.WithCancel(context.Background())
-	h.mu.Lock()
-	resolvedSlot, resolvedSimLabel := h.resolveSimMetaLocked(msg.SubId)
-	call := &activeCall{
-		callID:        msg.CallId,
-		direction:     "outbound",
-		subID:         msg.SubId,
-		slotIndex:     resolvedSlot,
-		simLabel:      resolvedSimLabel,
-		remoteNumber:  msg.CalleeNumber,
-		state:         bridgev1.CallState_CALL_STATE_DIALING,
-		startedAtMs:   time.Now().UnixMilli(),
-		parkingCancel: dialCancel,
-		remoteIOSLeg:  true,
-	}
-	if prev, exists := h.calls[msg.CallId]; exists {
-		prev.cancelTimersLocked()
-	}
-	h.calls[msg.CallId] = call
-	logEntry := call.toLogEntryLocked()
-	h.mu.Unlock()
-	h.persistCallEntry(ctx, logEntry)
-
-	go h.runDialingTimer(dialCtx, msg.CallId)
-
-	h.broadcastToLocalRole(bridgev1.DeviceRole_DEVICE_ROLE_ANDROID, &bridgev1.Envelope{
-		Type:       "call.dial",
-		SenderRole: bridgev1.DeviceRole_DEVICE_ROLE_IOS,
-		Payload: &bridgev1.Envelope_CallDial{
-			CallDial: &bridgev1.CallDial{
-				CallId:       msg.CallId,
-				SubId:        msg.SubId,
-				CalleeNumber: msg.CalleeNumber,
-				SdpOffer:     localAndroidOfferSDP,
-			},
-		},
-	})
-	if h.cfg.Media != nil {
-		if sess, ok := h.cfg.Media.GetSession(msg.CallId); ok {
-			for _, ice := range sess.LocalICECandidates(media.LegAndroid) {
-				h.broadcastToLocalRole(bridgev1.DeviceRole_DEVICE_ROLE_ANDROID, &bridgev1.Envelope{
-					Type:       "rtc.ice",
-					SenderRole: bridgev1.DeviceRole_DEVICE_ROLE_SERVER,
-					Payload:    &bridgev1.Envelope_RtcIce{RtcIce: ice},
-				})
-			}
-		}
-	}
+	h.startOutboundDial(ctx, nil, msg)
 }
 
 func (h *Hub) handlePeerCallAnswer(ctx context.Context, msg *bridgev1.CallAnswer) {
@@ -1117,7 +1054,7 @@ func (h *Hub) handlePeerCallReject(ctx context.Context, msg *bridgev1.CallReject
 		c.hangupReason = reason
 		c.endedAtMs = time.Now().UnixMilli()
 		logEntry = c.toLogEntryLocked()
-		delete(h.calls, msg.CallId)
+		h.removeEndedCallLocked(c)
 	}
 	h.mu.Unlock()
 
@@ -1179,9 +1116,9 @@ func (h *Hub) handlePeerCallHangup(ctx context.Context, msg *bridgev1.CallHangup
 		c.hangupReason = reason
 		c.endedAtMs = nowMs
 		logEntry = c.toLogEntryLocked()
-		delete(h.calls, msg.CallId)
-	} else if senderRole == bridgev1.DeviceRole_DEVICE_ROLE_ANDROID {
-		h.earlyHangupTombstones[msg.CallId] = nowMs
+		h.removeEndedCallLocked(c)
+	} else {
+		h.rememberHangupLocked(msg.CallId, nowMs)
 	}
 	h.mu.Unlock()
 

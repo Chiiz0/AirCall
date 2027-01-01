@@ -34,6 +34,7 @@ const (
 	wsWriteWait               = 10 * time.Second
 	wsPongWait                = 55 * time.Second
 	wsPingPeriod              = 20 * time.Second
+	hangupRetentionMs         = 120_000
 )
 
 // HubConfig configures the signaling coordinator, dependencies, and timeouts.
@@ -153,7 +154,7 @@ type Hub struct {
 	iosPeers              map[string]*peerConn
 	calls                 map[string]*activeCall
 	recentCanceled        map[string]*activeCall // Retained briefly so late PushKit-woken iOS gets immediate REMOTE_CANCEL
-	earlyHangupTombstones map[string]int64       // Drops out-of-order late call.inbound_ringing when call.hangup arrived first
+	earlyHangupTombstones map[string]int64       // Suppress late ringing and dial retries after hangup.
 	latestSimStatus       *bridgev1.SimStatusSync
 	shieldPolicy          *bridgev1.CallShieldPolicy
 	recentCallerAttempts  map[string]int64
@@ -593,7 +594,7 @@ func (h *Hub) unregisterPeer(p *peerConn) {
 				h.recentCanceled[id] = c
 				orphanedEntries = append(orphanedEntries, c.toLogEntryLocked())
 				orphanedIDs = append(orphanedIDs, id)
-				delete(h.calls, id)
+				h.removeEndedCallLocked(c)
 			case bridgev1.CallState_CALL_STATE_ACTIVE,
 				bridgev1.CallState_CALL_STATE_HOLDING:
 				hasConnectedCall = true
@@ -1358,7 +1359,7 @@ func (h *Hub) runAndroidOfflineGraceTimer(ctx context.Context) {
 			c.endedAtMs = nowMs
 			expiredEntries = append(expiredEntries, c.toLogEntryLocked())
 			expiredIDs = append(expiredIDs, id)
-			delete(h.calls, id)
+			h.removeEndedCallLocked(c)
 		}
 		h.mu.Unlock()
 
@@ -1407,7 +1408,7 @@ func (h *Hub) startMaxCallDurationLocked(c *activeCall) {
 			cur.hangupReason = bridgev1.HangupReason_HANGUP_REASON_NORMAL_CLEARING
 			cur.endedAtMs = time.Now().UnixMilli()
 			logEntry := cur.toLogEntryLocked()
-			delete(h.calls, callID)
+			h.removeEndedCallLocked(cur)
 			h.mu.Unlock()
 
 			if h.cfg.Media != nil {
@@ -1444,7 +1445,7 @@ func (h *Hub) handleCallInboundRinging(ctx context.Context, androidPeer *peerCon
 	if tombAt, canceledFirst := h.earlyHangupTombstones[msg.CallId]; canceledFirst {
 		delete(h.earlyHangupTombstones, msg.CallId)
 		h.mu.Unlock()
-		if nowMs-tombAt <= 120_000 {
+		if nowMs-tombAt <= hangupRetentionMs {
 			h.log.Info("Suppressing late call.inbound_ringing for already-disconnected call",
 				"call_id", msg.CallId, "caller", msg.CallerNumber)
 			h.persistCallEntry(ctx, &bridgev1.CallLogEntry{
@@ -1690,7 +1691,7 @@ func (h *Hub) runParkingTimer(ctx context.Context, callID string) {
 		missedCaller := c.remoteNumber
 		missedSim := c.simLabel
 		iosOffline := len(h.iosPeers) == 0
-		delete(h.calls, callID)
+		h.removeEndedCallLocked(c)
 		h.recentCanceled[callID] = c
 		h.mu.Unlock()
 
@@ -1743,7 +1744,7 @@ func (h *Hub) runDialingTimer(ctx context.Context, callID string) {
 		c.hangupReason = bridgev1.HangupReason_HANGUP_REASON_PARKING_TIMEOUT
 		c.endedAtMs = time.Now().UnixMilli()
 		logEntry := c.toLogEntryLocked()
-		delete(h.calls, callID)
+		h.removeEndedCallLocked(c)
 		h.mu.Unlock()
 
 		if h.cfg.Media != nil {
@@ -1900,7 +1901,7 @@ func (h *Hub) handleCallReject(ctx context.Context, sender *peerConn, msg *bridg
 		c.hangupReason = reason
 		c.endedAtMs = time.Now().UnixMilli()
 		logEntry = c.toLogEntryLocked()
-		delete(h.calls, msg.CallId)
+		h.removeEndedCallLocked(c)
 	}
 	h.mu.Unlock()
 
@@ -1940,88 +1941,56 @@ func (h *Hub) handleCallReject(ctx context.Context, sender *peerConn, msg *bridg
 }
 
 func (h *Hub) handleCallDial(ctx context.Context, iosPeer *peerConn, msg *bridgev1.CallDial) {
-	if msg == nil || msg.CalleeNumber == "" {
+	if msg == nil || msg.CalleeNumber == "" || iosPeer == nil {
 		return
 	}
 	if msg.CallId == "" {
 		msg.CallId = uuid.NewString()
 	}
-	if !h.isAndroidOnline() {
-		h.sendToPeer(iosPeer, &bridgev1.Envelope{
+	h.startOutboundDial(ctx, iosPeer, msg)
+}
+
+// A nil iosPeer means the iPhone is attached to the other node. Only the
+// originating node receives the iOS offer and only the Android node may dial.
+func (h *Hub) startOutboundDial(ctx context.Context, iosPeer *peerConn, msg *bridgev1.CallDial) {
+	reject := func(reason bridgev1.HangupReason, detail string) {
+		env := &bridgev1.Envelope{
 			Type:       "call.hangup",
 			SenderRole: bridgev1.DeviceRole_DEVICE_ROLE_SERVER,
 			Payload: &bridgev1.Envelope_CallHangup{
-				CallHangup: &bridgev1.CallHangup{
-					CallId: msg.CallId,
-					Reason: bridgev1.HangupReason_HANGUP_REASON_NO_CARRIER,
-					Detail: "Android gateway is offline",
-				},
+				CallHangup: &bridgev1.CallHangup{CallId: msg.CallId, Reason: reason, Detail: detail},
 			},
-		})
-		return
-	}
-
-	h.mu.RLock()
-	busyCall := h.hasOtherLiveCallLocked(msg.CallId)
-	h.mu.RUnlock()
-	if busyCall != nil {
-		h.sendToPeer(iosPeer, &bridgev1.Envelope{
-			Type:       "call.hangup",
-			SenderRole: bridgev1.DeviceRole_DEVICE_ROLE_SERVER,
-			Payload: &bridgev1.Envelope_CallHangup{
-				CallHangup: &bridgev1.CallHangup{
-					CallId: msg.CallId,
-					Reason: bridgev1.HangupReason_HANGUP_REASON_USER_BUSY,
-					Detail: "Another cellular call is already active",
-				},
-			},
-		})
-		return
-	}
-
-	h.mu.RLock()
-	hasLocalAndroid := len(h.androidPeers) > 0
-	h.mu.RUnlock()
-
-	var androidOfferSDP string
-	if h.cfg.Media != nil {
-		sess, err := h.cfg.Media.GetOrCreateSession(msg.CallId)
-		if err == nil {
-			if !hasLocalAndroid {
-				sess.SetRemotePeerForward(media.LegIOS, true)
-			}
-			if msg.SdpOffer != "" {
-				if ans, err := sess.AcceptRemoteOffer(media.LegIOS, msg.SdpOffer); err == nil {
-					h.sendToPeer(iosPeer, &bridgev1.Envelope{
-						Type:       "rtc.sdp",
-						SenderRole: bridgev1.DeviceRole_DEVICE_ROLE_SERVER,
-						Payload: &bridgev1.Envelope_RtcSdp{
-							RtcSdp: &bridgev1.RtcSdp{
-								CallId:  msg.CallId,
-								SdpType: bridgev1.SdpType_SDP_TYPE_ANSWER,
-								Sdp:     ans,
-							},
-						},
-					})
-					for _, ice := range sess.LocalICECandidates(media.LegIOS) {
-						h.sendToPeer(iosPeer, &bridgev1.Envelope{
-							Type:       "rtc.ice",
-							SenderRole: bridgev1.DeviceRole_DEVICE_ROLE_SERVER,
-							Payload:    &bridgev1.Envelope_RtcIce{RtcIce: ice},
-						})
-					}
-				}
-			}
-			if hasLocalAndroid {
-				if offer, err := sess.CreateServerOffer(media.LegAndroid, false); err == nil {
-					androidOfferSDP = offer
-				}
-			}
+		}
+		if iosPeer != nil {
+			h.sendToPeer(iosPeer, env)
+		} else {
+			h.forwardEnvelopeToPeer(env, false)
 		}
 	}
 
-	dialCtx, dialCancel := context.WithCancel(context.Background())
+	// Reserve the line before starting Pion. A retry must never renegotiate
+	// an existing session, reset its timers, or place a second cellular call.
+	peerAndroid := iosPeer != nil && h.isPeerAndroidOnline()
 	h.mu.Lock()
+	now := time.Now().UnixMilli()
+	if h.closed.Load() || h.calls[msg.CallId] != nil || now-h.earlyHangupTombstones[msg.CallId] <= hangupRetentionMs {
+		h.mu.Unlock()
+		return
+	}
+	localAndroid := len(h.androidPeers) > 0
+	if !localAndroid && !peerAndroid {
+		h.rememberHangupLocked(msg.CallId, now)
+		h.mu.Unlock()
+		reject(bridgev1.HangupReason_HANGUP_REASON_NO_CARRIER, "Android gateway is offline")
+		return
+	}
+	if h.hasOtherLiveCallLocked(msg.CallId) != nil {
+		h.rememberHangupLocked(msg.CallId, now)
+		h.mu.Unlock()
+		reject(bridgev1.HangupReason_HANGUP_REASON_USER_BUSY, "Another cellular call is already active")
+		return
+	}
+
 	resolvedSlot, resolvedSimLabel := h.resolveSimMetaLocked(msg.SubId)
 	call := &activeCall{
 		callID:           msg.CallId,
@@ -2031,60 +2000,195 @@ func (h *Hub) handleCallDial(ctx context.Context, iosPeer *peerConn, msg *bridge
 		simLabel:         resolvedSimLabel,
 		remoteNumber:     msg.CalleeNumber,
 		state:            bridgev1.CallState_CALL_STATE_DIALING,
-		startedAtMs:      time.Now().UnixMilli(),
-		parkingCancel:    dialCancel,
-		remoteAndroidLeg: !hasLocalAndroid,
+		startedAtMs:      now,
+		remoteAndroidLeg: !localAndroid,
+		remoteIOSLeg:     iosPeer == nil,
 	}
 	if iosPeer != nil {
 		call.iosDeviceID = iosPeer.deviceID
 	}
-	if prev, exists := h.calls[msg.CallId]; exists {
-		prev.cancelTimersLocked()
-	}
 	h.calls[msg.CallId] = call
+	h.mu.Unlock()
+
+	abort := func(reason bridgev1.HangupReason, detail string) {
+		h.mu.Lock()
+		if h.calls[msg.CallId] != call {
+			h.mu.Unlock()
+			return
+		}
+		call.cancelTimersLocked()
+		call.state = bridgev1.CallState_CALL_STATE_ENDED
+		call.endedAtMs = time.Now().UnixMilli()
+		call.hangupReason = reason
+		entry := call.toLogEntryLocked()
+		h.removeEndedCallLocked(call)
+		h.mu.Unlock()
+		if h.cfg.Media != nil {
+			h.cfg.Media.CloseSession(msg.CallId)
+		}
+		h.persistCallEntry(ctx, entry)
+		reject(reason, detail)
+	}
+
+	androidOffer, ok := h.prepareOutboundMedia(iosPeer, msg, localAndroid)
+	if !ok {
+		abort(bridgev1.HangupReason_HANGUP_REASON_MEDIA_FAILURE, "Outbound audio negotiation failed")
+		return
+	}
+
+	// A hangup or gateway disconnect can race the initial ICE gathering.
+	h.mu.Lock()
+	if h.calls[msg.CallId] != call {
+		h.mu.Unlock()
+		return
+	}
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	call.parkingCancel = dialCancel
 	logEntry := call.toLogEntryLocked()
 	h.mu.Unlock()
 	h.persistCallEntry(ctx, logEntry)
 
-	go h.runDialingTimer(dialCtx, msg.CallId)
-
-	if hasLocalAndroid {
-		h.broadcastToRole(bridgev1.DeviceRole_DEVICE_ROLE_ANDROID, &bridgev1.Envelope{
-			Type:       "call.dial",
-			SenderRole: bridgev1.DeviceRole_DEVICE_ROLE_IOS,
-			Payload: &bridgev1.Envelope_CallDial{
-				CallDial: &bridgev1.CallDial{
-					CallId:       msg.CallId,
-					SubId:        msg.SubId,
-					CalleeNumber: msg.CalleeNumber,
-					SdpOffer:     androidOfferSDP,
-				},
+	if iosPeer != nil {
+		select {
+		case <-iosPeer.closedCh:
+			abort(bridgev1.HangupReason_HANGUP_REASON_MEDIA_FAILURE, "iOS disconnected before dialing")
+			return
+		default:
+		}
+	}
+	dial := &bridgev1.Envelope{
+		Type:       "call.dial",
+		SenderRole: bridgev1.DeviceRole_DEVICE_ROLE_IOS,
+		Payload: &bridgev1.Envelope_CallDial{
+			CallDial: &bridgev1.CallDial{
+				CallId:       msg.CallId,
+				SubId:        msg.SubId,
+				CalleeNumber: msg.CalleeNumber,
+				SdpOffer:     androidOffer,
 			},
-		})
-		if h.cfg.Media != nil {
-			if sess, ok := h.cfg.Media.GetSession(msg.CallId); ok {
-				for _, ice := range sess.LocalICECandidates(media.LegAndroid) {
-					h.broadcastToRole(bridgev1.DeviceRole_DEVICE_ROLE_ANDROID, &bridgev1.Envelope{
-						Type:       "rtc.ice",
-						SenderRole: bridgev1.DeviceRole_DEVICE_ROLE_SERVER,
-						Payload:    &bridgev1.Envelope_RtcIce{RtcIce: ice},
-					})
+		},
+	}
+	// Queue the dial under the same lock that orders hangups. A cancellation
+	// during persistence must never be followed by a late cellular dial.
+	h.mu.RLock()
+	sent := false
+	if h.calls[msg.CallId] == call && !h.closed.Load() {
+		if localAndroid {
+			for _, peer := range h.androidPeers {
+				if h.sendToPeer(peer, dial) {
+					sent = true
 				}
 			}
+		} else {
+			sent = h.sendPeerEnvelope(h.clusterPeer, dial, false)
+		}
+	}
+	h.mu.RUnlock()
+	if !sent {
+		abort(bridgev1.HangupReason_HANGUP_REASON_NO_CARRIER, "Android gateway is unavailable")
+		return
+	}
+	go h.runDialingTimer(dialCtx, msg.CallId)
+	if localAndroid && h.cfg.Media != nil {
+		if sess, ok := h.cfg.Media.GetSession(msg.CallId); ok {
+			for _, ice := range sess.LocalICECandidates(media.LegAndroid) {
+				h.broadcastToLocalRole(bridgev1.DeviceRole_DEVICE_ROLE_ANDROID, &bridgev1.Envelope{
+					Type:       "rtc.ice",
+					SenderRole: bridgev1.DeviceRole_DEVICE_ROLE_SERVER,
+					Payload:    &bridgev1.Envelope_RtcIce{RtcIce: ice},
+				})
+			}
+		}
+	}
+}
+
+func (h *Hub) prepareOutboundMedia(iosPeer *peerConn, msg *bridgev1.CallDial, localAndroid bool) (string, bool) {
+	if h.cfg.Media == nil {
+		return "", true // Signaling-only hubs do not negotiate WebRTC.
+	}
+	if iosPeer != nil && !hasDuplexAudio(msg.SdpOffer) {
+		return "", false
+	}
+	// Do not allocate an orphan session after a concurrent hangup.
+	h.mu.RLock()
+	if h.calls[msg.CallId] == nil {
+		h.mu.RUnlock()
+		return "", false
+	}
+	sess, err := h.cfg.Media.GetOrCreateSession(msg.CallId)
+	h.mu.RUnlock()
+	if err != nil {
+		return "", false
+	}
+	var iosAnswer, androidOffer string
+	if iosPeer == nil {
+		sess.SetRemotePeerForward(media.LegAndroid, true)
+	} else {
+		iosAnswer, err = sess.AcceptRemoteOffer(media.LegIOS, msg.SdpOffer)
+		if err != nil || !hasDuplexAudio(iosAnswer) {
+			return "", false
+		}
+	}
+	if localAndroid {
+		androidOffer, err = sess.CreateServerOffer(media.LegAndroid, false)
+		if err != nil || androidOffer == "" {
+			return "", false
 		}
 	} else {
-		h.forwardEnvelopeToPeer(&bridgev1.Envelope{
-			Type:       "call.dial",
-			SenderRole: bridgev1.DeviceRole_DEVICE_ROLE_IOS,
-			Payload: &bridgev1.Envelope_CallDial{
-				CallDial: &bridgev1.CallDial{
-					CallId:       msg.CallId,
-					SubId:        msg.SubId,
-					CalleeNumber: msg.CalleeNumber,
+		sess.SetRemotePeerForward(media.LegIOS, true)
+	}
+	if iosPeer != nil {
+		if !h.sendToPeer(iosPeer, &bridgev1.Envelope{
+			Type:       "rtc.sdp",
+			SenderRole: bridgev1.DeviceRole_DEVICE_ROLE_SERVER,
+			Payload: &bridgev1.Envelope_RtcSdp{
+				RtcSdp: &bridgev1.RtcSdp{
+					CallId:  msg.CallId,
+					SdpType: bridgev1.SdpType_SDP_TYPE_ANSWER,
+					Sdp:     iosAnswer,
 				},
 			},
-		}, false)
+		}) {
+			return "", false
+		}
+		for _, ice := range sess.LocalICECandidates(media.LegIOS) {
+			h.sendToPeer(iosPeer, &bridgev1.Envelope{
+				Type:       "rtc.ice",
+				SenderRole: bridgev1.DeviceRole_DEVICE_ROLE_SERVER,
+				Payload:    &bridgev1.Envelope_RtcIce{RtcIce: ice},
+			})
+		}
 	}
+	return androidOffer, true
+}
+
+// Check both descriptions. Pion may answer a disabled audio m-line with
+// a nonzero port, or reject an unsupported codec in an otherwise valid SDP.
+func hasDuplexAudio(sdp string) bool {
+	desc := webrtc.SessionDescription{SDP: sdp}
+	parsed, err := desc.Unmarshal()
+	if err != nil {
+		return false
+	}
+	// An explicit media direction overrides the session direction. With
+	// neither set, SDP defaults to sendrecv.
+	_, sessionSendOnly := parsed.Attribute("sendonly")
+	_, sessionRecvOnly := parsed.Attribute("recvonly")
+	_, sessionInactive := parsed.Attribute("inactive")
+	sessionDuplex := !sessionSendOnly && !sessionRecvOnly && !sessionInactive
+	for _, m := range parsed.MediaDescriptions {
+		if m.MediaName.Media != "audio" || m.MediaName.Port.Value == 0 {
+			continue
+		}
+		_, sendOnly := m.Attribute("sendonly")
+		_, recvOnly := m.Attribute("recvonly")
+		_, inactive := m.Attribute("inactive")
+		_, sendRecv := m.Attribute("sendrecv")
+		if !sendOnly && !recvOnly && !inactive && (sendRecv || sessionDuplex) {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Hub) handleCallDTMF(sender *peerConn, msg *bridgev1.CallDtmf) {
@@ -2138,6 +2242,24 @@ func (h *Hub) handleCallHold(ctx context.Context, sender *peerConn, msg *bridgev
 	h.forwardEnvelopeToPeer(holdEnv, false)
 }
 
+// A dial can be retried even after a timeout or an offline cleanup, without
+// either endpoint sending an explicit hangup.
+func (h *Hub) removeEndedCallLocked(c *activeCall) {
+	delete(h.calls, c.callID)
+	if c.direction == "outbound" {
+		h.rememberHangupLocked(c.callID, c.endedAtMs)
+	}
+}
+
+func (h *Hub) rememberHangupLocked(callID string, nowMs int64) {
+	for k, ts := range h.earlyHangupTombstones {
+		if nowMs-ts > hangupRetentionMs {
+			delete(h.earlyHangupTombstones, k)
+		}
+	}
+	h.earlyHangupTombstones[callID] = nowMs
+}
+
 func (h *Hub) handleCallHangup(ctx context.Context, sender *peerConn, msg *bridgev1.CallHangup) {
 	if msg == nil || msg.CallId == "" {
 		return
@@ -2149,11 +2271,6 @@ func (h *Hub) handleCallHangup(ctx context.Context, sender *peerConn, msg *bridg
 	var sendOfflineMissedAlert bool
 	var missedCaller, missedSim string
 	h.mu.Lock()
-	for k, ts := range h.earlyHangupTombstones {
-		if nowMs-ts > 120_000 {
-			delete(h.earlyHangupTombstones, k)
-		}
-	}
 	for k, rc := range h.recentCanceled {
 		if rc.endedAtMs > 0 && nowMs-rc.endedAtMs > 600_000 {
 			delete(h.recentCanceled, k)
@@ -2183,9 +2300,9 @@ func (h *Hub) handleCallHangup(ctx context.Context, sender *peerConn, msg *bridg
 		c.hangupReason = reason
 		c.endedAtMs = nowMs
 		logEntry = c.toLogEntryLocked()
-		delete(h.calls, msg.CallId)
-	} else if sender != nil && sender.role == bridgev1.DeviceRole_DEVICE_ROLE_ANDROID {
-		h.earlyHangupTombstones[msg.CallId] = nowMs
+		h.removeEndedCallLocked(c)
+	} else {
+		h.rememberHangupLocked(msg.CallId, nowMs)
 	}
 	h.mu.Unlock()
 
