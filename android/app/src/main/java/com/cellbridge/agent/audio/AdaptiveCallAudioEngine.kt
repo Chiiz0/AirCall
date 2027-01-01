@@ -56,6 +56,10 @@ class AdaptiveCallAudioEngine(private val context: Context) {
     val activeSampleRateHz: Int
         get() = activeTap?.sampleRateHz ?: config.sampleRateHz
 
+    // Pair each queued TX frame with the tap that determined its sample rate.
+    internal val uplinkTap: CallAudioTap?
+        get() = activeTap
+
     val isCallAudioActive: Boolean
         get() = synchronized(this) { activeTap?.isRunning == true }
 

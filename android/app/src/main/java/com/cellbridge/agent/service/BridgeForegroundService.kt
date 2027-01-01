@@ -77,9 +77,8 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
     private lateinit var signalingClient: SignalingClient
 
     private var callWakeLock: PowerManager.WakeLock? = null
-    private val locallyCommandedHangups = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-    @Volatile
-    private var activeBridgedCallId: String? = null
+    private val calls = BridgeCallHistory()
+    private val activeBridgedCallId: String? get() = calls.activeId
     @Volatile
     private var lastNotificationText: String = "Initializing Android Gateway..."
 
@@ -261,14 +260,14 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         callerNumber: String,
         callerName: String
     ) = signalingClient.dispatchCallEvent {
-        if (!BridgeInCallService.isCallAlive(callId)) return@dispatchCallEvent
+        if (!calls.isNew(callId) || !BridgeInCallService.isCallAlive(callId)) return@dispatchCallEvent
         signalingClient.ensureConnectedOrProbe()
 
         // Call-waiting isolation: never tear down an ongoing call's WebRTC/audio session for a 2nd incoming call!
         val currentBridged = activeBridgedCallId
         if (currentBridged != null && currentBridged != callId) {
             Log.w(TAG, "Auto-rejecting 2nd incoming call $callId ($callerNumber) while $currentBridged is active")
-            locallyCommandedHangups.add(callId)
+            calls.end(callId)
             BridgeInCallService.rejectOrHangup(callId)
             signalingClient.sendEnvelope("system.alert") {
                 setSystemAlert(
@@ -284,7 +283,7 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
             return@dispatchCallEvent
         }
 
-        activeBridgedCallId = callId
+        if (!calls.begin(callId)) return@dispatchCallEvent
         acquireCallWakeLock()
         // Pre-establish muted WebRTC standby offer while handset stays ringing (not yet answered)
         rtcEngine.prepareMutedStandbyOffer(callId) { sdpOffer ->
@@ -317,8 +316,10 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         remoteNumber: String
     ) = signalingClient.dispatchCallEvent {
         // The remote hangup can reach us before Telecom adds the outgoing Call.
-        if (callId in locallyCommandedHangups) {
-            if (BridgeInCallService.isCallAlive(callId)) BridgeInCallService.rejectOrHangup(callId)
+        if (calls.isEnded(callId)) {
+            if (BridgeInCallService.isBridgedOutgoing(callId) && BridgeInCallService.isCallAlive(callId)) {
+                BridgeInCallService.rejectOrHangup(callId)
+            }
             return@dispatchCallEvent
         }
         // A resumed held call or a handset-only call has no WebRTC leg to activate.
@@ -371,18 +372,10 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         reasonDetail: String,
         wasActive: Boolean
     ) = signalingClient.dispatchCallEvent {
-        val isPrimaryBridged = activeBridgedCallId == callId
-        if (isPrimaryBridged) {
-            activeBridgedCallId = null
-            rtcEngine.closeActiveSession()
-            promoteForegroundCallMode(inCall = false)
-            releaseCallWakeLock()
-        }
-
-        // Suppress duplicate hangup echo when disconnect was initiated by iOS or call-waiting guard.
-        if (locallyCommandedHangups.remove(callId) || !isPrimaryBridged) {
-            return@dispatchCallEvent
-        }
+        // Remote cancellations have already ended the bridge. Never forget their IDs
+        // when Telecom confirms removal, or a replayed dial could place a second call.
+        if (!calls.owns(callId)) return@dispatchCallEvent
+        endBridge(callId)
 
         val reason = when {
             !wasActive && (disconnectCode == DisconnectCause.MISSED || disconnectCode == DisconnectCause.REMOTE) ->
@@ -420,99 +413,65 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
 
             env.hasCallAnswer() -> {
                 val callId = env.callAnswer.callId
-                BridgeInCallService.answerCall(callId)
+                if (calls.owns(callId)) BridgeInCallService.answerCall(callId)
             }
 
-            env.hasCallReject() -> {
-                val callId = env.callReject.callId
-                if (callId.isBlank()) return
-                if (BridgeInCallService.isCallAlive(callId)) {
-                    recordLocallyCommandedHangup(callId)
-                    BridgeInCallService.rejectOrHangup(callId)
-                }
-                if (activeBridgedCallId == callId) {
-                    activeBridgedCallId = null
-                    rtcEngine.closeActiveSession()
-                    promoteForegroundCallMode(inCall = false)
-                    releaseCallWakeLock()
-                }
+            env.hasCallReject() || env.hasCallHangup() -> {
+                val callId = if (env.hasCallReject()) env.callReject.callId else env.callHangup.callId
+                endBridge(callId, disconnect = true)
             }
 
             env.hasCallDial() -> {
                 val dial = env.callDial
-                if (dial.callId.isBlank() || activeBridgedCallId == dial.callId || dial.callId in locallyCommandedHangups) return
+                if (!calls.isNew(dial.callId)) return
                 // A new relay or a reconnect may have lost the previous call's state.
                 // Never replace a live cellular call with another offer on this single-ADM gateway.
                 val busy = activeBridgedCallId != null || BridgeInCallService.hasActiveCalls() ||
+                    BridgeInCallService.hasPendingOutboundCall() ||
                     getSystemService(android.telecom.TelecomManager::class.java).isInCall
                 if (busy || dial.sdpOffer.isBlank()) {
-                    signalingClient.sendReliableControlEnvelope("call.hangup") {
-                        setCallHangup(
-                            CallHangup.newBuilder().setCallId(dial.callId)
-                                .setReason(if (busy) HangupReason.HANGUP_REASON_USER_BUSY
-                                    else HangupReason.HANGUP_REASON_MEDIA_FAILURE)
-                                .setDetail(if (busy) "Cellular call already active" else "Missing gateway media offer")
-                                .build()
-                        )
-                    }
+                    failDial(dial.callId,
+                        if (busy) HangupReason.HANGUP_REASON_USER_BUSY else HangupReason.HANGUP_REASON_MEDIA_FAILURE,
+                        if (busy) "Cellular call already active" else "Missing gateway media offer")
                     return
                 }
-                acquireCallWakeLock()
-                activeBridgedCallId = dial.callId
-                BridgeInCallService.registerPendingOutboundCall(dial.callId, dial.calleeNumber)
-                promoteForegroundCallMode(inCall = true)
+                if (!calls.begin(dial.callId)) return
                 // Prepare both the modem and the separate Telecom tone route before placeCall.
                 val prepared = runCatching {
+                    acquireCallWakeLock()
+                    promoteForegroundCallMode(inCall = true)
                     val ready = rtcEngine.acceptServerOffer(dial.callId, dial.sdpOffer, startMuted = false)
                     audioEngine.notifyCallAlerting(false)
-                    ready && rtcEngine.activateDigitalCallAudio(callConnected = false)
+                    val active = ready && rtcEngine.activateDigitalCallAudio(callConnected = false)
+                    if (active) audioEngine.prepareOutgoingRingback()
+                    active
                 }.onFailure { Log.e(TAG, "Outbound media initialization failed", it) }.getOrDefault(false)
-                if (prepared) audioEngine.prepareOutgoingRingback()
-                val placed = prepared && telecomController.placeOutgoingCall(dial.calleeNumber, subId = dial.subId)
-                if (!placed) {
-                    if (activeBridgedCallId == dial.callId) activeBridgedCallId = null
-                    BridgeInCallService.clearPendingOutboundCall(dial.callId)
-                    rtcEngine.closeActiveSession()
-                    promoteForegroundCallMode(inCall = false)
-                    releaseCallWakeLock()
-                    signalingClient.sendEnvelope("call.hangup") {
-                        setCallHangup(
-                            CallHangup.newBuilder()
-                                .setCallId(dial.callId)
-                                .setReason(if (prepared) HangupReason.HANGUP_REASON_NO_CARRIER
-                                    else HangupReason.HANGUP_REASON_MEDIA_FAILURE)
-                                .setDetail(if (prepared) "TelecomManager.placeCall failed" else "Unable to start digital call audio")
-                                .build()
-                        )
-                    }
+                if (!prepared) {
+                    failDial(dial.callId, HangupReason.HANGUP_REASON_MEDIA_FAILURE, "Unable to start digital call audio")
+                    return
+                }
+                // HAL setup can block. Drain cancellations already waiting on this same
+                // FIFO before committing the outgoing call to Telecom.
+                signalingClient.dispatchCallEvent {
+                    if (!calls.owns(dial.callId)) return@dispatchCallEvent
+                    val placed = runCatching {
+                        telecomController.placeOutgoingCall(dial.calleeNumber, subId = dial.subId, bridgeCallId = dial.callId)
+                    }.getOrDefault(false)
+                    if (!placed) failDial(dial.callId, HangupReason.HANGUP_REASON_NO_CARRIER, "TelecomManager.placeCall failed")
                 }
             }
 
             env.hasCallDtmf() -> {
                 val dtmf = env.callDtmf
-                val ch = dtmf.digit.firstOrNull() ?: return
+                if (!calls.owns(dtmf.callId)) return
+                val ch = dtmf.digit.singleOrNull() ?: return
                 val dur = if (dtmf.durationMs > 0) dtmf.durationMs.toLong() else 160L
                 BridgeInCallService.playDtmf(dtmf.callId, ch, dur)
             }
 
             env.hasCallHold() -> {
                 val hold = env.callHold
-                BridgeInCallService.setCallHold(hold.callId, hold.onHold)
-            }
-
-            env.hasCallHangup() -> {
-                val callId = env.callHangup.callId
-                if (callId.isBlank()) return
-                if (activeBridgedCallId == callId || BridgeInCallService.isCallAlive(callId)) {
-                    recordLocallyCommandedHangup(callId)
-                    BridgeInCallService.rejectOrHangup(callId)
-                }
-                if (activeBridgedCallId == callId) {
-                    activeBridgedCallId = null
-                    rtcEngine.closeActiveSession()
-                    promoteForegroundCallMode(inCall = false)
-                    releaseCallWakeLock()
-                }
+                if (calls.owns(hold.callId)) BridgeInCallService.setCallHold(hold.callId, hold.onHold)
             }
 
             env.hasRtcSdp() -> {
@@ -526,7 +485,7 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
             }
 
             env.hasRtcIce() -> {
-                rtcEngine.addRemoteIceCandidate(env.rtcIce)
+                if (calls.acceptsIce(env.rtcIce.callId)) rtcEngine.addRemoteIceCandidate(env.rtcIce)
             }
 
             env.hasSmsOutbound() -> {
@@ -641,11 +600,21 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
     fun getActiveRelayNodeSummary(): String =
         if (::signalingClient.isInitialized) signalingClient.activeNodeSummary else ""
 
-    private fun recordLocallyCommandedHangup(callId: String) {
-        if (locallyCommandedHangups.size > 64) {
-            locallyCommandedHangups.clear()
+    private fun endBridge(callId: String, disconnect: Boolean = false) {
+        if (!calls.end(callId)) return
+        // Keep a placed but unmatched request until onCallAdded or TTL. No handset
+        // call can be selected merely because its ID was supplied by the peer.
+        if (disconnect && BridgeInCallService.isCallAlive(callId)) BridgeInCallService.rejectOrHangup(callId)
+        runCatching { rtcEngine.closeActiveSession() }.onFailure { Log.e(TAG, "Media teardown failed", it) }
+        promoteForegroundCallMode(inCall = false)
+        releaseCallWakeLock()
+    }
+
+    private fun failDial(callId: String, reason: HangupReason, detail: String) {
+        endBridge(callId)
+        signalingClient.sendReliableControlEnvelope("call.hangup") {
+            setCallHangup(CallHangup.newBuilder().setCallId(callId).setReason(reason).setDetail(detail).build())
         }
-        locallyCommandedHangups.add(callId)
     }
 
     private fun acquireCallWakeLock() {

@@ -352,7 +352,7 @@ class CellBridgeUnitTests {
         val liveCalls = listOf("call-ACTIVE")
         assertNull(BridgeInCallService.resolveTargetKey("call-OLD", liveCalls))
         assertEquals("call-ACTIVE", BridgeInCallService.resolveTargetKey("call-ACTIVE", liveCalls))
-        assertEquals("call-ACTIVE", BridgeInCallService.resolveTargetKey("", liveCalls))
+        assertNull(BridgeInCallService.resolveTargetKey("", liveCalls))
 
         // 2. Multi-line copied SSH/Docker banner extracts embedded cellbridge://enroll URI cleanly
         val banner = """

@@ -92,7 +92,9 @@ class DualSimTelecomController(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun placeOutgoingCall(calleeNumber: String, subId: Int = -1, slotIndex: Int = -1): Boolean {
+    fun placeOutgoingCall(
+        calleeNumber: String, subId: Int = -1, slotIndex: Int = -1, bridgeCallId: String? = null
+    ): Boolean {
         val cleaned = calleeNumber.trim()
         if (cleaned.isEmpty()) return false
 
@@ -115,10 +117,20 @@ class DualSimTelecomController(private val context: Context) {
 
         return runCatching {
             val uri = Uri.fromParts("tel", cleaned, null)
+            if (bridgeCallId != null) {
+                extras.putBundle(TelecomManager.EXTRA_OUTGOING_CALL_EXTRAS, Bundle().apply {
+                    putString(BridgeInCallService.EXTRA_BRIDGE_CALL_ID, bridgeCallId)
+                })
+                // Register only after SIM resolution, immediately before handing the call to Telecom.
+                if (BridgeInCallService.hasActiveCalls() || telecomManager.isInCall ||
+                    !BridgeInCallService.registerPendingOutboundCall(bridgeCallId, cleaned)
+                ) return false
+            }
             telecomManager.placeCall(uri, extras)
             Log.i(TAG, "Placed outgoing call via subId=${target.subId} (${target.simLabel})")
             true
         }.getOrElse { err ->
+            if (bridgeCallId != null) BridgeInCallService.clearPendingOutboundCall(bridgeCallId)
             Log.e(TAG, "placeCall failed: ${err.message}", err)
             false
         }

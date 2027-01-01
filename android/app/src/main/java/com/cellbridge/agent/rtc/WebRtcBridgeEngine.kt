@@ -36,8 +36,6 @@ import org.webrtc.audio.JavaAudioDeviceModule
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadFactory
@@ -91,9 +89,10 @@ class WebRtcBridgeEngine(
     private val remoteTrackLock = Any()
     private val admJniLock = Any()
     private val remoteDescReady = AtomicBoolean(false)
-    private val digitalBridgeActive = AtomicBoolean(false)
-    private val admRecordingActive = AtomicBoolean(false)
-    private val detachingDefaultMic = AtomicBoolean(false)
+    // A boolean becomes true again on the next call. Queued PCM must instead match
+    // both the tap callback registration and the specific detached ADM recorder.
+    @Volatile private var activeBridge: Any? = null
+    @Volatile private var admRecorder: Thread? = null
     private val bridgeFrames = AtomicLong()
     private val nonSilentBridgeFrames = AtomicLong()
     private val injectedChunks = AtomicLong()
@@ -120,7 +119,9 @@ class WebRtcBridgeEngine(
 
     // Dedicated real-time uplink drain queue & thread so AudioTrack.WRITE_BLOCKING on Telephony Tx NEVER stalls
     // WebRTC's 10ms NetEq playout thread (preventing NetEq WSOLA time-stretching / robotic "电音" artifacts!).
-    private val uplinkPcmQueue = ArrayBlockingQueue<ByteArray>(10)
+    private val uplinkPcmQueue = UplinkPcmQueue {
+        if (activeBridge != null && !audioEngine.isPhase0ProbeRunning) audioEngine.uplinkTap else null
+    }
     @Volatile
     private var nextDownlinkCaptureNs: Long = 0L
 
@@ -128,14 +129,12 @@ class WebRtcBridgeEngine(
         Thread({
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             while (true) {
-                val frame = try {
-                    uplinkPcmQueue.take()
+                val write = try {
+                    uplinkPcmQueue.takeWrite()
                 } catch (_: InterruptedException) {
                     break
                 }
-                if (digitalBridgeActive.get()) {
-                    audioEngine.writeUplinkFrame(frame)
-                }
+                write.run()
             }
         }, "AirCall-UplinkTX").apply {
             isDaemon = true
@@ -154,73 +153,6 @@ class WebRtcBridgeEngine(
     @Volatile
     var lastDownlinkRms: Double = 0.0
         private set
-
-    // Accumulates two 10ms decoded WebRTC PCM chunks into one exact 20ms frame for AdaptiveCallAudioEngine
-    private val uplinkFrameAccumulator = object : AudioTrackSink {
-        private var stagingBuffer = ByteArray(0)
-        private var stagedBytes = 0
-
-        @Synchronized
-        override fun onData(
-            audioData: ByteBuffer,
-            bitsPerSample: Int,
-            sampleRate: Int,
-            numberOfChannels: Int,
-            numberOfFrames: Int,
-            absoluteCaptureTimestampMs: Long
-        ) {
-            if (!digitalBridgeActive.get() || bitsPerSample != 16 || numberOfFrames <= 0) return
-            val targetTapRate = audioEngine.activeSampleRateHz
-            val target20msBytes = WavPcmToolkit.frameBytesForRate(targetTapRate)
-            if (stagingBuffer.size != target20msBytes) {
-                stagingBuffer = ByteArray(target20msBytes)
-                stagedBytes = 0
-            }
-
-            val monoAtSrcRate = if (numberOfChannels == 1) {
-                val len = (numberOfFrames * 2).coerceAtMost(audioData.remaining())
-                val out = ByteArray(len)
-                val dup = audioData.slice()
-                dup.get(out, 0, len)
-                out
-            } else {
-                // Downmix interleaved stereo 16-bit PCM to mono 16-bit LE
-                val dup = audioData.slice().order(ByteOrder.LITTLE_ENDIAN)
-                val out = ByteBuffer.allocate(numberOfFrames * 2).order(ByteOrder.LITTLE_ENDIAN)
-                for (i in 0 until numberOfFrames) {
-                    if (dup.remaining() < numberOfChannels * 2) break
-                    var sum = 0
-                    for (ch in 0 until numberOfChannels) {
-                        sum += dup.short.toInt()
-                    }
-                    out.putShort((sum / numberOfChannels).toShort())
-                }
-                out.array()
-            }
-
-            // Seamlessly resample (e.g. 48kHz -> 16kHz) if CallAudioTap engaged 16kHz fallback!
-            val monoBytes = WavPcmToolkit.resamplePcm16Mono(monoAtSrcRate, sampleRate, targetTapRate)
-
-            var srcOffset = 0
-            while (srcOffset < monoBytes.size) {
-                val space = stagingBuffer.size - stagedBytes
-                val toCopy = minOf(space, monoBytes.size - srcOffset)
-                System.arraycopy(monoBytes, srcOffset, stagingBuffer, stagedBytes, toCopy)
-                stagedBytes += toCopy
-                srcOffset += toCopy
-
-                if (stagedBytes == stagingBuffer.size) {
-                    val outFrame = stagingBuffer.copyOf()
-                    if (!uplinkPcmQueue.offer(outFrame)) {
-                        // Absorb clock drift between WebRTC AP clock and Qualcomm modem vocoder without blocking NetEq!
-                        uplinkPcmQueue.poll()
-                        uplinkPcmQueue.offer(outFrame)
-                    }
-                    stagedBytes = 0
-                }
-            }
-        }
-    }
 
     @Synchronized
     fun ensureInitialized() {
@@ -269,25 +201,22 @@ class WebRtcBridgeEngine(
                         check(audioThreadField?.get(admAudioInputObj) === thread)
                         thread.javaClass.getDeclaredMethod("stopThread").apply { isAccessible = true }.invoke(thread)
                     }.isSuccess
-                    detachingDefaultMic.set(detached)
                     if (!detached || nativeDataIsRecordedMethod == null) {
                         failAdm("mic detach or missing JNI binding")
                         return
                     }
                     synchronized(admJniLock) {
-                        if (currentCallId == null) return
-                        admRecordingActive.set(true)
+                        if (currentCallId == null || audioThreadField?.get(admAudioInputObj) !== Thread.currentThread()) return
+                        admRecorder = Thread.currentThread()
+                        nextDownlinkCaptureNs = 0L
                     }
                     Log.i(TAG, "WebRtcAudioRecord JNI recording active (physical MIC detached)")
                 }
 
                 override fun onWebRtcAudioRecordStop() {
-                    // stopThread() exits the Java mic loop only. The native recorder still accepts PCM.
-                    if (detachingDefaultMic.getAndSet(false)) return
-                    synchronized(admJniLock) {
-                        admRecordingActive.set(false)
-                    }
-                    Log.i(TAG, "WebRtcAudioRecord JNI recording stopped")
+                    // This is the Java mic loop exiting after stopThread(), not the end of
+                    // the native recorder. Only a successful detach ever sets admRecorder.
+                    // A late stop from an old thread must not disable a new JNI writer.
                 }
             })
             .createAudioDeviceModule()
@@ -330,7 +259,7 @@ class WebRtcBridgeEngine(
     }
 
     private fun failAdm(stage: String) {
-        admRecordingActive.set(false)
+        admRecorder = null
         Log.e(TAG, "ADM recording unavailable ($stage)")
     }
 
@@ -338,17 +267,17 @@ class WebRtcBridgeEngine(
      * Pushes a 20ms mono PCM16 frame captured from SM8550 baseband into WebRTC's 10ms JNI buffer,
      * automatically upsampling (e.g. 16kHz -> 48kHz) if CallAudioTap engaged fallback sample rate.
      */
-    private fun pushDigitalDownlinkPcm20msToWebRtc(pcm20ms: ByteArray) {
-        if (!digitalBridgeActive.get()) return
+    private fun pushDigitalDownlinkPcm20msToWebRtc(bridge: Any, pcm20ms: ByteArray) {
+        if (activeBridge !== bridge) return
         lastDownlinkRms = WavPcmToolkit.computeRms(pcm20ms)
         // Includes synthetic ringback during alerting. This measures the bridge input, not raw modem RX.
         if (lastDownlinkRms > 0.00045) nonSilentBridgeFrames.incrementAndGet()
         val frames = bridgeFrames.incrementAndGet()
         if (frames == 1L || frames % 250L == 0L) {
             Log.i(TAG, "Bridge rx20ms=$frames nonSilent=${nonSilentBridgeFrames.get()} " +
-                "adm=${admRecordingActive.get()} jni10ms=${injectedChunks.get()}")
+                "adm=${admRecorder != null} jni10ms=${injectedChunks.get()}")
         }
-        if (!admRecordingActive.get()) return
+        val recorder = admRecorder ?: return
 
         // A new tap can deliver its first frame before activeTap is swapped. Use the exact
         // 20 ms mono PCM16 frame length to identify the producer's rate even during that handoff.
@@ -357,7 +286,7 @@ class WebRtcBridgeEngine(
         val frameCopy = pcm20ms.copyOf()
 
         admJniExecutor.execute {
-            if (!digitalBridgeActive.get() || !admRecordingActive.get()) return@execute
+            if (activeBridge !== bridge || admRecorder !== recorder) return@execute
             val resampled = if (srcRate == dstRate) {
                 frameCopy
             } else {
@@ -369,11 +298,11 @@ class WebRtcBridgeEngine(
             }
 
             synchronized(admJniLock) {
-                if (!digitalBridgeActive.get() || !admRecordingActive.get()) return@execute
+                if (activeBridge !== bridge || admRecorder !== recorder) return@execute
                 val wrar = admAudioInputObj ?: return@execute
                 // WebRtcAudioRecord.stopRecording() nulls out both `audioThread` and `audioRecord` when C++
                 // AudioRecordJni::StopRecording() tears down the native recorder.
-                if (audioThreadField?.get(wrar) == null || rawAudioRecordField?.get(wrar) == null) return@execute
+                if (audioThreadField?.get(wrar) !== recorder || rawAudioRecordField?.get(wrar) == null) return@execute
                 val directBuf = byteBufferField?.get(wrar) as? ByteBuffer ?: return@execute
                 val nativePtr = nativeAudioRecordField?.getLong(wrar) ?: 0L
                 val recordMethod = nativeDataIsRecordedMethod ?: return@execute
@@ -397,7 +326,7 @@ class WebRtcBridgeEngine(
 
                 var offset = 0
                 var chunkIdx = 0
-                while (offset + chunkBytes <= resampled.size && digitalBridgeActive.get() && admRecordingActive.get()) {
+                while (offset + chunkBytes <= resampled.size && activeBridge === bridge && admRecorder === recorder) {
                     directBuf.clear()
                     directBuf.put(resampled, offset, chunkBytes)
                     directBuf.rewind()
@@ -546,17 +475,17 @@ class WebRtcBridgeEngine(
     fun activateDigitalCallAudio(callConnected: Boolean = false): Boolean {
         audioEngine.notifyCallConnected(callConnected)
         if (audioEngine.isPhase0ProbeRunning) return false
-        if (digitalBridgeActive.get() && audioEngine.isCallAudioActive) return true
-        digitalBridgeActive.set(true)
+        if (activeBridge != null && audioEngine.isCallAudioActive) return true
+        val bridge = Any()
+        activeBridge = bridge
 
         setTrackEnabled(synchronized(stateLock) { localAudioTrack }, true)
 
         val started = audioEngine.startCallBridge(gatewayConfig.sampleRateHz) { pcm20ms ->
-            pushDigitalDownlinkPcm20msToWebRtc(pcm20ms)
+            pushDigitalDownlinkPcm20msToWebRtc(bridge, pcm20ms)
         }
         if (!started) {
-            digitalBridgeActive.set(false)
-            uplinkPcmQueue.clear()
+            activeBridge = null
             nextDownlinkCaptureNs = 0L
             Log.e(TAG, "AdaptiveCallAudioEngine failed to start digital call bridge")
         }
@@ -605,22 +534,11 @@ class WebRtcBridgeEngine(
         val oldPc: PeerConnection?
         val oldTrack: AudioTrack?
         val oldSrc: AudioSource?
-        digitalBridgeActive.set(false)
-        uplinkPcmQueue.clear()
-        synchronized(admJniLock) {
-            admRecordingActive.set(false)
-            admJniExecutor.queue.clear()
-            nextDownlinkCaptureNs = 0L
-            bridgeFrames.set(0L)
-            nonSilentBridgeFrames.set(0L)
-            injectedChunks.set(0L)
-            lastDownlinkRms = 0.0
-        }
+        activeBridge = null
         synchronized(stateLock) {
             disconnectedIceJob?.cancel()
             disconnectedIceJob = null
             lastIceRestartAtMs = 0L
-            digitalBridgeActive.set(false)
             remoteDescReady.set(false)
             pendingIce.clear()
             currentCallId = null
@@ -633,17 +551,28 @@ class WebRtcBridgeEngine(
             peerConnection = null
         }
 
-        val oldRemote = synchronized(remoteTrackLock) {
-            val r = remoteAudioTrack
+        // Invalidate the call ID first, so a late onWebRtcAudioRecordStart can't
+        // re-arm the recorder between this reset and PeerConnection.dispose().
+        synchronized(admJniLock) {
+            admRecorder = null
+            admJniExecutor.queue.clear()
+            nextDownlinkCaptureNs = 0L
+            bridgeFrames.set(0L)
+            nonSilentBridgeFrames.set(0L)
+            injectedChunks.set(0L)
+            lastDownlinkRms = 0.0
+        }
+        val (oldRemote, oldSink) = synchronized(remoteTrackLock) {
+            val old = remoteAudioTrack to uplinkPcmQueue.detach()
             remoteAudioTrack = null
-            r
+            old
         }
 
         if (!audioEngine.isPhase0ProbeRunning) {
             audioEngine.stopCallBridge()
         }
 
-        runCatching { oldRemote?.removeSink(uplinkFrameAccumulator) }
+        if (oldSink != null) runCatching { oldRemote?.removeSink(oldSink) }
         if (oldTrack != null) synchronized(oldTrack) {
             runCatching { oldTrack.setEnabled(false) }
             runCatching { oldTrack.dispose() }
@@ -712,7 +641,7 @@ class WebRtcBridgeEngine(
             override fun onIceConnectionReceivingChange(receiving: Boolean) {}
             override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {}
             override fun onIceCandidate(candidate: IceCandidate?) {
-                if (candidate == null) return
+                if (candidate == null || currentCallId != callId) return
                 val protoIce = RtcIce.newBuilder()
                     .setCallId(callId)
                     .setCandidate(candidate.sdp)
@@ -731,9 +660,10 @@ class WebRtcBridgeEngine(
             override fun onTrack(transceiver: RtpTransceiver?) {
                 val track = transceiver?.receiver?.track() as? AudioTrack ?: return
                 synchronized(remoteTrackLock) {
-                    remoteAudioTrack?.removeSink(uplinkFrameAccumulator)
+                    if (currentCallId != callId || remoteAudioTrack === track) return
+                    uplinkPcmQueue.detach()?.let { remoteAudioTrack?.removeSink(it) }
                     remoteAudioTrack = track
-                    track.addSink(uplinkFrameAccumulator)
+                    track.addSink(uplinkPcmQueue.attach())
                 }
                 Log.i(TAG, "Attached AudioTrackSink for WebRTC -> SM8550 cellular uplink ($callId)")
             }

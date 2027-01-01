@@ -13,9 +13,12 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
+import java.util.Timer
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
+import kotlin.concurrent.timer
 
 /**
  * Strategy B (Fallback): Direct AudioDeviceInfo.TYPE_TELEPHONY device binding for customized ROM builds.
@@ -44,6 +47,9 @@ class TelephonyDeviceAudioStrategy(
         get() = downlinkRecord?.audioSource
     private var uplinkTrack: AudioTrack? = null
     private var captureThread: Thread? = null
+    private val rxLock = Any()
+    private val recovery = TelephonyRxRecovery()
+    private var readWatchdog: Timer? = null
     private var wasVoiceStreamMutedByUs: Boolean = false
     private var wasMicMutedByUs: Boolean = false
     private var protecting = false
@@ -95,11 +101,10 @@ class TelephonyDeviceAudioStrategy(
         }
     }
 
-    @Volatile
-    override var consecutiveReadErrors: Int = 0
-        private set
+    override val consecutiveReadErrors: Int get() = recovery.consecutiveErrors
 
     @SuppressLint("MissingPermission")
+    @Synchronized
     override fun start(sampleRateHz: Int, onDownlinkFrame: (ByteArray) -> Unit): Boolean {
         if (running.get()) return true
 
@@ -120,104 +125,52 @@ class TelephonyDeviceAudioStrategy(
                 .getDevices(AudioManager.GET_DEVICES_OUTPUTS)
                 .firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY }
 
-            val telephonyIn = audioManager
-                .getDevices(AudioManager.GET_DEVICES_INPUTS)
-                .firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY }
-
             if (telephonyOut == null) {
                 Log.w(TAG, "No TYPE_TELEPHONY output endpoint enumerated; refusing speaker leak")
                 return false
             }
 
             val frameBytes = WavPcmToolkit.frameBytesForRate(rate)
-            val minRecBuf = AudioRecord.getMinBufferSize(
-                rate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(frameBytes * 4)
-
             val minPlayBuf = AudioTrack.getMinBufferSize(
                 rate,
                 AudioFormat.CHANNEL_OUT_MONO,
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(frameBytes * 4)
 
-            // Only the standalone Phase 0 probe may explicitly open mixed call audio.
-            val candidateSources = buildList {
-                add(MediaRecorder.AudioSource.VOICE_DOWNLINK)
-                if (allowMixedProbe) add(MediaRecorder.AudioSource.VOICE_CALL)
-                if (telephonyIn != null) {
-                    add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
-                }
-            }
-            var record: AudioRecord? = null
-            for (src in candidateSources) {
-                val candidate = runCatching {
-                    AudioRecord(
-                        src,
-                        rate,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        minRecBuf
+            val record = openRx(rate, allowMixedProbe) ?: return false
+
+            val track = try {
+                AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
                     )
-                }.getOrNull()
-                if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
-                    val pinned = telephonyIn != null &&
-                        runCatching { candidate.setPreferredDevice(telephonyIn) }.getOrDefault(false)
-                    if (!pinned && src == MediaRecorder.AudioSource.VOICE_RECOGNITION) {
-                        candidate.release()
-                        continue
-                    }
-                    val startedOk = runCatching {
-                        candidate.startRecording()
-                        candidate.recordingState == AudioRecord.RECORDSTATE_RECORDING
-                    }.getOrDefault(false)
-                    if (startedOk && candidate.audioSource == src && candidate.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY) {
-                        record = candidate
-                        break
-                    }
-                    runCatching { candidate.stop() }
-                }
-                candidate?.release()
-            }
-            if (record == null) {
-                return false
-            }
-
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(rate)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                        .build()
-                )
-                .setBufferSizeInBytes(minPlayBuf)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
-                .build()
-
-            if (track.state != AudioTrack.STATE_INITIALIZED) {
-                runCatching { record.stop() }
-                record.release()
-                track.release()
-                return false
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(rate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(minPlayBuf)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+                    .build()
+            } catch (error: Exception) {
+                // A rejected TX format must not keep RX open during the next rate attempt.
+                releaseRx(record)
+                throw error
             }
             val routed = runCatching {
-                track.setPreferredDevice(telephonyOut) && run {
+                track.state == AudioTrack.STATE_INITIALIZED && track.setPreferredDevice(telephonyOut) && run {
                     track.play()
                     track.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY
                 }
             }.getOrDefault(false)
             if (!routed) {
-                runCatching { record.stop() }
-                record.release()
+                releaseRx(record)
                 track.release()
                 return false
             }
@@ -226,31 +179,8 @@ class TelephonyDeviceAudioStrategy(
             this.sampleRateHz = rate
             this.downlinkRecord = record
             this.uplinkTrack = track
-            this.consecutiveReadErrors = 0
             running.set(true)
-
-            captureThread = thread(start = true, name = "CellBridge-Telephony-RX") {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-                val frameBuf = ByteArray(frameBytes)
-                while (running.get()) {
-                    var offset = 0
-                    while (offset < frameBytes && running.get()) {
-                        val n = record.read(frameBuf, offset, frameBytes - offset)
-                        if (n <= 0) {
-                            consecutiveReadErrors++
-                            break
-                        }
-                        consecutiveReadErrors = 0
-                        offset += n
-                    }
-                    if (offset == frameBytes && running.get()) {
-                        onDownlinkFrame(frameBuf.copyOf())
-                    } else if (running.get()) {
-                        if (consecutiveReadErrors >= 50) break
-                        runCatching { Thread.sleep(5L) }
-                    }
-                }
-            }
+            startCapture(rate, onDownlinkFrame)
 
             Log.i(TAG, "Started Strategy B ($strategyName) @ ${rate}Hz src=${record.audioSource}")
             true
@@ -258,6 +188,104 @@ class TelephonyDeviceAudioStrategy(
             Log.w(TAG, "Strategy B start failed @ ${rate}Hz: ${err.message}")
             false
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openRx(rate: Int, mixedProbe: Boolean): AudioRecord? {
+        val input = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+            .firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY }
+        val bytes = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(WavPcmToolkit.frameBytesForRate(rate) * 4)
+        val sources = buildList {
+            add(MediaRecorder.AudioSource.VOICE_DOWNLINK)
+            if (mixedProbe) add(MediaRecorder.AudioSource.VOICE_CALL)
+            if (input != null) add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+        }
+        for (source in sources) {
+            val record = runCatching {
+                AudioRecord(source, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bytes)
+            }.getOrNull() ?: continue
+            val ready = runCatching {
+                check(record.state == AudioRecord.STATE_INITIALIZED)
+                val pinned = input != null && runCatching { record.setPreferredDevice(input) }.getOrDefault(false)
+                if (source == MediaRecorder.AudioSource.VOICE_RECOGNITION) check(pinned)
+                record.startRecording()
+                record.recordingState == AudioRecord.RECORDSTATE_RECORDING &&
+                    record.audioSource == source && record.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY
+            }.getOrDefault(false)
+            if (ready) return record
+            releaseRx(record)
+        }
+        return null
+    }
+
+    private fun releaseRx(record: AudioRecord) {
+        runCatching { record.stop() }
+        runCatching { record.release() }
+    }
+
+    private fun startCapture(rate: Int, onFrame: (ByteArray) -> Unit) {
+        recovery.opened(SystemClock.elapsedRealtime())
+        // A blocking read may never return an error. Only stop it here. The capture
+        // thread owns the replacement so a read never races release during recovery.
+        readWatchdog = timer("CellBridge-Telephony-RX-Watch", true, 500L, 500L) {
+            synchronized(rxLock) {
+                if (running.get() && recovery.stalled(SystemClock.elapsedRealtime())) {
+                    runCatching { downlinkRecord?.stop() }
+                }
+            }
+        }
+        captureThread = thread(name = "CellBridge-Telephony-RX") {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            val frame = ByteArray(WavPcmToolkit.frameBytesForRate(rate))
+            var offset = 0
+            while (running.get()) {
+                val rx = downlinkRecord
+                if (rx == null) {
+                    if (!waitForRetry(recovery.nextRetryDelayMs())) break
+                    // Keep the live TX, mode and handset protection unchanged.
+                    val next = runCatching { openRx(rate, mixedProbe = false) }.getOrNull() ?: continue
+                    synchronized(rxLock) {
+                        if (running.get()) {
+                            recovery.opened(SystemClock.elapsedRealtime())
+                            downlinkRecord = next
+                            Log.i(TAG, "Reopened Strategy B RX @ ${rate}Hz src=${next.audioSource}")
+                        } else {
+                            releaseRx(next)
+                        }
+                    }
+                    continue
+                }
+                val n = runCatching { rx.read(frame, offset, frame.size - offset) }.getOrDefault(AudioRecord.ERROR)
+                if (!running.get()) break
+                if (n > 0) {
+                    offset += n
+                    if (offset == frame.size) {
+                        recovery.frameReceived(SystemClock.elapsedRealtime())
+                        onFrame(frame.copyOf())
+                        offset = 0
+                    }
+                    continue
+                }
+                offset = 0
+                if (recovery.shouldReopen(n == AudioRecord.ERROR_DEAD_OBJECT, SystemClock.elapsedRealtime())) {
+                    synchronized(rxLock) {
+                        if (running.get() && downlinkRecord === rx) {
+                            Log.w(TAG, "Strategy B RX stalled (read=$n errors=$consecutiveReadErrors)")
+                            downlinkRecord = null
+                            releaseRx(rx)
+                        }
+                    }
+                } else if (!waitForRetry(5L)) break
+            }
+        }
+    }
+
+    private fun waitForRetry(ms: Long): Boolean = try {
+        Thread.sleep(ms)
+        running.get()
+    } catch (_: InterruptedException) {
+        false
     }
 
     override fun writeUplinkFrame(pcm20ms: ByteArray): Boolean {
@@ -271,9 +299,13 @@ class TelephonyDeviceAudioStrategy(
 
     @Synchronized
     override fun stop() {
-        running.set(false)
-        // Stop native AudioRecord/AudioTrack BEFORE joining captureThread so blocked JNI read/write unblocks in 0ms!
-        runCatching { downlinkRecord?.stop() }
+        readWatchdog?.cancel()
+        readWatchdog = null
+        synchronized(rxLock) {
+            running.set(false)
+            runCatching { downlinkRecord?.stop() }
+        }
+        captureThread?.interrupt()
         runCatching {
             uplinkTrack?.pause()
             uplinkTrack?.flush()
