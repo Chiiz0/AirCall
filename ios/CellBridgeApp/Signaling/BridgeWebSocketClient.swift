@@ -11,7 +11,7 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
     public var onPingRTTUpdated: (@Sendable (Int) -> Void)?
     public var onActiveNodeUpdated: (@Sendable (String) -> Void)?
     public var isCallActiveProvider: (@Sendable () -> Bool)?
-    public var isOutgoingCallPending: (@Sendable (String) -> Bool)?
+    var isCallSignalCurrent: (@Sendable (BridgeEnvelope, String) -> Bool)?
 
     private let lock = NSLock()
     private var session: URLSession?
@@ -28,9 +28,7 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
     private var nextSeq: UInt64 = 0
     private var lastServerSeq: UInt64 = 0
     private var lastPathSignature: String = ""
-    private var pendingQueue: [BridgeEnvelope] = []
-    private var pendingSendCompletions: [@Sendable (Bool) -> Void] = []
-    private let maxPendingQueueSize: Int = 64
+    private var pendingQueue = PendingSignalQueue()
 
     private var reconnectWorkItem: DispatchWorkItem?
     private var pingTimer: DispatchSourceTimer?
@@ -192,9 +190,9 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
         queueIfOffline: Bool,
         completion: (@Sendable (Bool) -> Void)?
     ) {
-        // A reconnect can flush an old dial after CallKit already ended it.
-        // Always deliver the hangup, but never place the cancelled call again.
-        if let dial = envelope.call_dial, isOutgoingCallPending?(dial.call_id) == false {
+        // Validate on both initial send and offline replay. Termination remains
+        // deliverable after the system has already removed the local session.
+        if let id = envelope.liveCallID, isCallSignalCurrent?(envelope, id) == false {
             completion?(false)
             return
         }
@@ -206,18 +204,10 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
         outgoing.device_id = SharedKeychain.deviceID
 
         guard isConnected, let task = wsTask else {
-            if queueIfOffline {
-                if pendingQueue.count >= maxPendingQueueSize {
-                    pendingQueue.removeFirst()
-                }
-                pendingQueue.append(outgoing)
-                if let completion {
-                    pendingSendCompletions.append(completion)
-                }
-            } else {
-                completion?(false)
-            }
+            let dropped = queueIfOffline ? pendingQueue.enqueue(outgoing, completion: completion) : []
             lock.unlock()
+            for item in dropped { item.completion?(false) }
+            if !queueIfOffline { completion?(false) }
             ensureConnectedNow()
             return
         }
@@ -231,16 +221,18 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
         let snapshotFrame = outgoing
         task.send(.string(jsonText)) { [weak self] error in
             if error != nil {
+                self?.handleSocketDisconnect(for: task)
                 if queueIfOffline, let self {
+                    // The replacement socket can open before the failed send's
+                    // callback arrives. Don't strand that frame until another reconnect.
                     self.lock.lock()
-                    if self.pendingQueue.count >= self.maxPendingQueueSize {
-                        self.pendingQueue.removeFirst()
-                    }
-                    self.pendingQueue.append(snapshotFrame)
+                    let alreadyConnected = self.isConnected
+                    let dropped = alreadyConnected ? [] : self.pendingQueue.enqueue(snapshotFrame)
                     self.lock.unlock()
+                    for item in dropped { item.completion?(false) }
+                    if alreadyConnected { self.send(snapshotFrame, queueIfOffline: true) }
                 }
                 completion?(false)
-                self?.handleSocketDisconnect(for: task)
             } else {
                 completion?(true)
             }
@@ -566,7 +558,7 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
 
     private func handleSocketDisconnect(for failedTask: URLSessionWebSocketTask? = nil) {
         lock.lock()
-        if let failedTask, let current = wsTask, failedTask !== current {
+        if let failedTask, failedTask !== wsTask {
             lock.unlock()
             return
         }
@@ -654,28 +646,14 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
         isConnected = true
         retryAttempt = 0
         lastInboundAt = Date()
-        let queued = pendingQueue
-        pendingQueue.removeAll()
-        let completions = pendingSendCompletions
-        pendingSendCompletions.removeAll()
+        let queued = pendingQueue.drain()
         lock.unlock()
 
         startPingLoop()
         onConnectionStateChanged?(true)
 
-        // Note: Server automatically pushes an authoritative `sync.snapshot` on `onPeerConnected`.
-        if queued.isEmpty {
-            for cb in completions { cb(true) }
-            return
-        }
-
-        let remaining = AtomicCounter(queued.count)
         for item in queued {
-            sendWithCallback(item, queueIfOffline: true) { ok in
-                if remaining.decrement() == 0 {
-                    for cb in completions { cb(ok) }
-                }
-            }
+            sendWithCallback(item.frame, queueIfOffline: true, completion: item.completion)
         }
     }
 
@@ -732,14 +710,60 @@ public final class BridgeWebSocketClient: NSObject, URLSessionWebSocketDelegate,
     }
 }
 
-private final class AtomicCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Int
-    init(_ initial: Int) { self.value = initial }
-    func decrement() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        value -= 1
-        return value
+extension BridgeEnvelope {
+    var liveCallID: String? {
+        if let id = call_dial?.call_id ?? call_answer?.call_id ?? call_hold?.call_id { return id }
+        return call_dtmf?.call_id ?? rtc_sdp?.call_id ?? rtc_ice?.call_id
+    }
+
+    var endingCallID: String? { call_hangup?.call_id ?? call_reject?.call_id }
+}
+
+/// Mutated only under the socket lock. The caller finishes discarded items outside it.
+struct PendingSignalQueue {
+    struct Item {
+        let frame: BridgeEnvelope
+        let completion: (@Sendable (Bool) -> Void)?
+    }
+
+    private var items: [Item] = []
+    private let limit: Int
+    init(limit: Int = 64) { self.limit = max(1, limit) }
+
+    mutating func enqueue(_ frame: BridgeEnvelope, completion: (@Sendable (Bool) -> Void)? = nil) -> [Item] {
+        let item = Item(frame: frame, completion: completion)
+        var dropped: [Item] = []
+        if let id = frame.endingCallID {
+            items.removeAll { old in
+                guard old.frame.liveCallID == id || old.frame.endingCallID == id else { return false }
+                dropped.append(old)
+                return true
+            }
+        } else if let id = frame.liveCallID {
+            if items.contains(where: { $0.frame.endingCallID == id }) { return [item] }
+            // Match by call and operation. Never collapse digits or distinct candidates.
+            if frame.rtc_ice == nil, frame.call_dtmf == nil,
+               let index = items.firstIndex(where: { $0.frame.liveCallID == id && $0.frame.type == frame.type }) {
+                // Delayed socket failures may come back out of order.
+                if (items[index].frame.seq?.value ?? 0) > (frame.seq?.value ?? 0) { return [item] }
+                dropped.append(items.remove(at: index))
+            }
+        }
+        if items.count == limit {
+            if let index = items.firstIndex(where: { $0.frame.endingCallID == nil }) {
+                dropped.append(items.remove(at: index))
+            } else if frame.endingCallID != nil {
+                dropped.append(items.removeFirst())
+            } else {
+                return [item]
+            }
+        }
+        items.append(item)
+        return dropped
+    }
+
+    mutating func drain() -> [Item] {
+        defer { items.removeAll() }
+        return items
     }
 }

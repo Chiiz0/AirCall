@@ -175,8 +175,14 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         ws.isCallActiveProvider = { [weak callMgr] in
             callMgr?.hasActiveCall ?? false
         }
-        ws.isOutgoingCallPending = { [weak callMgr] id in
-            callMgr?.hasOutgoingCall(id) ?? false
+        ws.isCallSignalCurrent = { [weak callMgr, weak rtc] frame, id in
+            guard let call = callMgr?.session(for: id) else { return false }
+            if frame.call_dial != nil { return call.isOutgoing && call.connectedAt == nil }
+            if let hold = frame.call_hold { return call.isOnHold == (hold.on_hold ?? false) }
+            if let offer = frame.rtc_sdp, offer.sdp_type == .offer {
+                return rtc?.isPendingOffer(offer) == true
+            }
+            return true
         }
 
         ws.onActiveNodeUpdated = { [weak self] label in
@@ -723,6 +729,10 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
     public func sendDTMF(_ digit: String) {
         guard let call = activeCall else { return }
+        sendDTMF(digit, for: call)
+    }
+
+    private func sendDTMF(_ digit: String, for call: ActiveCallSession) {
         var env = BridgeEnvelope(type: "call.dtmf")
         env.call_dtmf = CallDtmfWire(call_id: call.callID, digit: digit, duration_ms: 160)
         wsClient.send(env)
@@ -808,7 +818,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
     nonisolated public func callUIManagerDidAcceptIncomingCall(_ session: ActiveCallSession) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.callUIManager.session(for: session.callID) != nil else { return }
             if let offer = session.pendingSDPOffer, !offer.isEmpty {
                 self.webRTCClient.acceptRemoteOfferAndCreateAnswer(callID: session.callID, offerSDP: offer) { [weak self] answerSDP in
                     guard let self else { return }
@@ -895,7 +905,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     nonisolated public func callUIManagerDidSendDTMF(_ digits: String, for session: ActiveCallSession) {
         Task { @MainActor in
             for ch in digits {
-                sendDTMF(String(ch))
+                sendDTMF(String(ch), for: session)
             }
         }
     }
@@ -1102,7 +1112,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         if let sdp = env.rtc_sdp {
             switch sdp.sdp_type {
             case .offer:
-                guard webRTCClient.isCurrentCall(sdp.call_id) || activeCall?.callID == sdp.call_id else { return }
+                guard callUIManager.session(for: sdp.call_id) != nil else { return }
                 webRTCClient.acceptRemoteOfferAndCreateAnswer(callID: sdp.call_id, offerSDP: sdp.sdp) { [weak self] ans in
                     guard let self, let ans else { return }
                     var reply = BridgeEnvelope(type: "rtc.sdp")

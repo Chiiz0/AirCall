@@ -4,12 +4,90 @@ import Network
 import WebRTC
 #endif
 
+/// Trickle ICE changes the candidate lines, but not the session ID and version of a pending offer.
+struct SDPRevision: Equatable {
+    let session: UInt64
+    let version: UInt64
+
+    init?(_ sdp: String) {
+        guard let origin = sdp.split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix("o=") }) else { return nil }
+        let fields = origin.split(separator: " ")
+        guard fields.count >= 3, let session = UInt64(fields[1]), let version = UInt64(fields[2]) else { return nil }
+        self.session = session
+        self.version = version
+    }
+}
+
+/// Retry the *same* pending description without creating a competing offer or redialing.
+struct OfferRecovery {
+    private var local: SDPRevision?
+    private var remote: SDPRevision?
+    private var applyingRemote = false
+    private var retryAt: TimeInterval = 0
+    private var delay: TimeInterval = 0
+
+    mutating func sent(_ sdp: String, now: TimeInterval) {
+        local = SDPRevision(sdp)
+        retryAt = now + 4
+        delay = 8
+    }
+
+    func isPending(_ sdp: String) -> Bool {
+        !applyingRemote && local != nil && local == SDPRevision(sdp)
+    }
+
+    private func acceptsRemote(_ sdp: String) -> Bool {
+        guard !applyingRemote, let next = SDPRevision(sdp) else { return false }
+        guard let remote else { return true }
+        return next.session != remote.session || next.version > remote.version
+    }
+
+    // During simultaneous ICE restarts let WebRTC roll back our pending offer in favor of
+    // the server. Ignore duplicate offers while its setRemoteDescription is still running.
+    mutating func beginRemoteOffer(_ sdp: String, negotiated: Bool) -> Bool {
+        guard (negotiated || local != nil), acceptsRemote(sdp) else { return false }
+        applyingRemote = true
+        return true
+    }
+
+    mutating func beginAnswer(_ sdp: String, previous: String?) -> Bool {
+        guard local != nil, acceptsRemote(sdp) else { return false }
+        if let remote {
+            // Pion increments o= even for a second answer to a retransmitted offer. A real
+            // ICE restart also changes the remote ICE username fragment. Never log either.
+            guard SDPRevision(sdp)?.session == remote.session else { return false }
+            if let old = previous?.split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix("a=ice-ufrag:") }),
+               sdp.split(whereSeparator: \.isNewline).contains(old) { return false }
+        }
+        applyingRemote = true
+        return true
+    }
+
+    mutating func rejectRemote() { applyingRemote = false }
+
+    mutating func accepted(_ sdp: String) {
+        applyingRemote = false
+        local = nil
+        remote = SDPRevision(sdp)
+    }
+
+    mutating func retryDue(now: TimeInterval) -> Bool {
+        guard !applyingRemote, local != nil, now >= retryAt else { return false }
+        retryAt = now + delay
+        delay = min(32, delay * 2)
+        return true
+    }
+}
+
 /// A quiet Opus stream can still be healthy. Require two consecutive 2s intervals of
 /// increasing loss concealment without a single new RTP packet on an established stream.
 struct InboundAudioWatchdog {
     private var last: (packets: UInt64, concealed: UInt64, time: TimeInterval)?
     private var stalledSince: TimeInterval?
     private var lastRestart: TimeInterval?
+    var needsHandoff = false
+    var disconnectedAt: TimeInterval?
+    var offers = OfferRecovery()
     var onHold = false {
         didSet { if onHold { resetSamples() } }
     }
@@ -38,8 +116,14 @@ struct InboundAudioWatchdog {
     mutating func beginRestart(negotiated: Bool, now: TimeInterval) -> Bool {
         guard negotiated, !onHold, lastRestart.map({ now - $0 >= 8 }) ?? true else { return false }
         lastRestart = now
+        needsHandoff = false
         resetSamples()
         return true
+    }
+
+    // Re-check deferred handoffs and disconnects after hold, negotiation or cooldown ends.
+    func needsRestart(failed: Bool, now: TimeInterval) -> Bool {
+        !onHold && (needsHandoff || failed || disconnectedAt.map { now - $0 >= 3.5 } == true)
     }
 }
 
@@ -61,8 +145,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
     private var pathMonitor: NWPathMonitor?
     private let pathQueue = DispatchQueue(label: "com.cellbridge.ios.rtc.path")
     private let teardownQueue = DispatchQueue(label: "com.cellbridge.ios.rtc.teardown", qos: .userInitiated)
-    private var lastNetworkSignature: String = ""
-    private var disconnectedIceWorkItem: DispatchWorkItem?
+    private var lastNetworkSignature: String?
     private var watchdog = InboundAudioWatchdog()
 
     #if canImport(WebRTC)
@@ -101,6 +184,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         if let pc, let creds, let urls = creds.urls, !urls.isEmpty {
             let config = RTCConfiguration()
             config.sdpSemantics = .unifiedPlan
+            config.enableImplicitRollback = true
             config.continualGatheringPolicy = .gatherContinually
             config.iceServers = [
                 RTCIceServer(
@@ -127,7 +211,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
 
     public func createOffer(callID: String, completion: @escaping @Sendable (String?) -> Void) {
         #if canImport(WebRTC)
-        guard let pc = prepareOrReusePeerConnection(callID: callID, resetRemoteReady: false) else {
+        guard let pc = prepareOrReusePeerConnection(callID: callID) else {
             completion(nil)
             return
         }
@@ -165,6 +249,10 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
                     completion(nil)
                     return
                 }
+                self.lock.lock()
+                guard self.peerConnection === pc else { self.lock.unlock(); return }
+                self.watchdog.offers.sent(tuned.sdp, now: ProcessInfo.processInfo.systemUptime)
+                self.lock.unlock()
                 if iceRestart {
                     self.delegate?.webRTCClient(
                         self,
@@ -185,7 +273,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
     /// Applies a Server SDP Offer (e.g. embedded in PushKit VoIP wake payload) and produces an SDP Answer.
     public func acceptRemoteOfferAndCreateAnswer(callID: String, offerSDP: String, completion: @escaping @Sendable (String?) -> Void) {
         #if canImport(WebRTC)
-        guard let pc = prepareOrReusePeerConnection(callID: callID, resetRemoteReady: true) else {
+        guard let pc = prepareOrReusePeerConnection(callID: callID, remoteOffer: offerSDP) else {
             completion(nil)
             return
         }
@@ -194,10 +282,16 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         pc.setRemoteDescription(remoteDesc) { [weak self] error in
             guard let self, self.isCurrentPeer(pc) else { return }
             guard error == nil else {
+                self.lock.withLock {
+                    if self.peerConnection === pc { self.watchdog.offers.rejectRemote() }
+                }
+                if pc.signalingState == .stable && pc.remoteDescription != nil {
+                    _ = self.markRemoteReadyAndFlushCandidates(for: pc)
+                }
                 completion(nil)
                 return
             }
-            guard self.markRemoteReadyAndFlushCandidates(for: pc) else { return }
+            guard self.markRemoteReadyAndFlushCandidates(for: pc, accepted: offerSDP) else { return }
             let constraints = RTCMediaConstraints(
                 mandatoryConstraints: [
                     kRTCMediaConstraintsOfferToReceiveAudio: kRTCMediaConstraintsValueTrue,
@@ -232,23 +326,28 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
 
     public func acceptRemoteAnswer(callID: String, answerSDP: String) {
         #if canImport(WebRTC)
-        lock.lock()
-        guard activeCallID == callID, let pc = peerConnection else {
-            lock.unlock()
+        guard let pc = lock.withLock({ activeCallID == callID ? peerConnection : nil }),
+              pc.signalingState == .haveLocalOffer else { return }
+        let previous = pc.remoteDescription?.sdp
+        guard lock.withLock({
+            peerConnection === pc && !remoteDescriptionReady && watchdog.offers.beginAnswer(answerSDP, previous: previous)
+        }) else {
             NSLog("AirCallAudio remoteAnswer=ignored")
             return
         }
-        lock.unlock()
 
         let remoteDesc = RTCSessionDescription(type: .answer, sdp: answerSDP)
         pc.setRemoteDescription(remoteDesc) { [weak self] error in
             guard let self, self.isCurrentPeer(pc) else { return }
             if let error {
+                self.lock.withLock {
+                    if self.peerConnection === pc { self.watchdog.offers.rejectRemote() }
+                }
                 NSLog("AirCallAudio remoteAnswer=failed code=%ld", (error as NSError).code)
                 return
             }
             NSLog("AirCallAudio remoteAnswer=accepted")
-            _ = self.markRemoteReadyAndFlushCandidates(for: pc)
+            _ = self.markRemoteReadyAndFlushCandidates(for: pc, accepted: answerSDP)
         }
         #endif
     }
@@ -287,7 +386,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         guard let pc = lock.withLock({ sessionGeneration == generation ? peerConnection : nil }),
               pc.signalingState == .stable else { return }
         lock.lock()
-        guard peerConnection === pc, let callID = activeCallID,
+        guard peerConnection === pc, let callID = activeCallID, lastNetworkSignature != "",
               watchdog.beginRestart(negotiated: remoteDescriptionReady, now: ProcessInfo.processInfo.systemUptime) else {
             lock.unlock()
             return
@@ -303,10 +402,25 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
             }
         }
     }
+
+    private func resendOffer(on pc: RTCPeerConnection, callID: String) {
+        guard pc.signalingState == .haveLocalOffer,
+              let offer = pc.localDescription, offer.type == .offer else { return }
+        let retry = RtcSdpWire(call_id: callID, sdp_type: .offer, sdp: offer.sdp, ice_restart: pc.remoteDescription != nil)
+        guard isPendingOffer(retry) else { return }
+        NSLog("AirCallAudio retrying unanswered SDP offer")
+        delegate?.webRTCClient(self, didGenerateLocalSDP: retry)
+    }
     #endif
 
     public func isCurrentCall(_ callID: String) -> Bool {
         lock.withLock { activeCallID == callID }
+    }
+
+    public func isPendingOffer(_ offer: RtcSdpWire) -> Bool {
+        lock.withLock {
+            activeCallID == offer.call_id && offer.sdp_type == .offer && watchdog.offers.isPending(offer.sdp)
+        }
     }
 
     public func close(callID: String) {
@@ -320,8 +434,6 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         }
         sessionGeneration &+= 1
         activeCallID = nil
-        disconnectedIceWorkItem?.cancel()
-        disconnectedIceWorkItem = nil
         watchdog = InboundAudioWatchdog()
         #if canImport(WebRTC)
         remoteDescriptionReady = false
@@ -352,10 +464,18 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         }
     }
 
-    private func prepareOrReusePeerConnection(callID: String, resetRemoteReady: Bool) -> RTCPeerConnection? {
+    private func prepareOrReusePeerConnection(callID: String, remoteOffer: String? = nil) -> RTCPeerConnection? {
         lock.lock()
+        // A delayed server re-offer must never take over another call.
+        if let remoteOffer, activeCallID != nil {
+            guard activeCallID == callID,
+                  watchdog.offers.beginRemoteOffer(remoteOffer, negotiated: remoteDescriptionReady) else {
+                lock.unlock()
+                return nil
+            }
+        }
         if activeCallID == callID, let existing = peerConnection {
-            if resetRemoteReady {
+            if remoteOffer != nil {
                 remoteDescriptionReady = false
             }
             lock.unlock()
@@ -365,8 +485,6 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         sessionGeneration &+= 1
         let expectedGen = sessionGeneration
         activeCallID = callID
-        disconnectedIceWorkItem?.cancel()
-        disconnectedIceWorkItem = nil
         watchdog = InboundAudioWatchdog()
         remoteDescriptionReady = false
         queuedRemoteCandidates.removeAll()
@@ -385,6 +503,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         // Create RTCPeerConnection & RTCAudioTrack completely outside `self.lock`!
         let config = RTCConfiguration()
         config.sdpSemantics = .unifiedPlan
+        config.enableImplicitRollback = true
         config.continualGatheringPolicy = .gatherContinually
         if let creds, let urls = creds.urls, !urls.isEmpty {
             config.iceServers = [
@@ -439,15 +558,23 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
                 let playing = session.isActive && session.isAudioEnabled && (ice == .connected || ice == .completed)
                 let packets = (audio?.values["packetsReceived"] as? NSNumber)?.uint64Value
                 let concealed = (audio?.values["concealedSamples"] as? NSNumber)?.uint64Value
+                let now = ProcessInfo.processInfo.systemUptime
                 self.lock.lock()
-                guard self.peerConnection === pc else { self.lock.unlock(); return }
+                guard self.peerConnection === pc, let callID = self.activeCallID else { self.lock.unlock(); return }
                 let stalled = self.watchdog.observe(
                     packets: packets, concealed: concealed, playing: playing && self.remoteDescriptionReady,
-                    now: ProcessInfo.processInfo.systemUptime
+                    now: now
                 )
+                let retry = !self.remoteDescriptionReady && self.lastNetworkSignature != ""
+                    && !self.watchdog.onHold && self.watchdog.offers.retryDue(now: now)
+                let recover = self.remoteDescriptionReady && self.watchdog.needsRestart(failed: ice == .failed, now: now)
                 self.lock.unlock()
                 self.sampleInboundAudio(generation: generation, initialLogs: max(0, initialLogs - 1))
-                if stalled { self.restartICE(generation: generation, reason: "rtp-stalled") }
+                if retry {
+                    self.resendOffer(on: pc, callID: callID)
+                } else if stalled || recover {
+                    self.restartICE(generation: generation, reason: stalled ? "rtp-stalled" : "path-recovery")
+                }
                 guard initialLogs > 0 || stalled else { return }
                 let state = "active=\(session.isActive) enabled=\(session.isAudioEnabled) pair=\(Self.selectedPair(report))"
                 let keys = ["packetsReceived", "bytesReceived", "totalSamplesReceived",
@@ -479,21 +606,24 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
     private func startNetworkHandoffMonitor() {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
-            guard let self, path.status == .satisfied else { return }
-            // Preserve Network.framework's preference order across primary cellular/Wi-Fi/Ethernet routes
-            let orderedPrimary = path.availableInterfaces
-                .filter { path.usesInterfaceType($0.type) && ($0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet) }
-                .map { "\($0.type):\($0.name)" }
-                .joined(separator: ">")
-            guard !orderedPrimary.isEmpty else { return }
+            guard let self else { return }
+            // Remember offline transitions too: a new NAT binding may use the same Wi-Fi interface.
+            let primary: String
+            if path.status != .satisfied { primary = "" }
+            else if path.usesInterfaceType(.wiredEthernet) { primary = "ethernet" }
+            else if path.usesInterfaceType(.wifi) { primary = "wifi" }
+            else if path.usesInterfaceType(.cellular) { primary = "cellular" }
+            else { primary = "other" }
 
             self.lock.lock()
             let prev = self.lastNetworkSignature
-            self.lastNetworkSignature = orderedPrimary
+            self.lastNetworkSignature = primary
+            let changed = self.activeCallID != nil && prev != nil && prev != primary && !primary.isEmpty
+            if changed { self.watchdog.needsHandoff = true }
             let generation = self.sessionGeneration
             self.lock.unlock()
 
-            if !prev.isEmpty && prev != orderedPrimary {
+            if changed {
                 // Seamless Wi-Fi <-> 5G handoff: perform ICE Restart without dropping active voice call!
                 #if canImport(WebRTC)
                 self.restartICE(generation: generation, reason: "network-change")
@@ -515,12 +645,13 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
     }
 
     #if canImport(WebRTC)
-    private func markRemoteReadyAndFlushCandidates(for pc: RTCPeerConnection) -> Bool {
+    private func markRemoteReadyAndFlushCandidates(for pc: RTCPeerConnection, accepted sdp: String? = nil) -> Bool {
         lock.lock()
         guard peerConnection === pc else {
             lock.unlock()
             return false
         }
+        if let sdp { watchdog.offers.accepted(sdp) }
         remoteDescriptionReady = true
         let pending = queuedRemoteCandidates
         queuedRemoteCandidates.removeAll()
@@ -563,24 +694,7 @@ extension WebRTCClient: RTCPeerConnectionDelegate {
         if newState != .connected && newState != .completed {
             watchdog.resetSamples()
         }
-        switch newState {
-        case .connected, .completed, .closed, .failed:
-            disconnectedIceWorkItem?.cancel()
-            disconnectedIceWorkItem = nil
-        case .disconnected:
-            disconnectedIceWorkItem?.cancel()
-            let item = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                let curPC = self.lock.withLock { self.sessionGeneration == generation ? self.peerConnection : nil }
-                if curPC?.iceConnectionState == .disconnected {
-                    self.restartICE(generation: generation, reason: "disconnected")
-                }
-            }
-            disconnectedIceWorkItem = item
-            pathQueue.asyncAfter(deadline: .now() + 3.5, execute: item)
-        default:
-            break
-        }
+        watchdog.disconnectedAt = newState == .disconnected ? ProcessInfo.processInfo.systemUptime : nil
         lock.unlock()
         NSLog("AirCallAudio ICE=%@", label)
         delegate?.webRTCClient(self, didChangeConnectionState: label)
