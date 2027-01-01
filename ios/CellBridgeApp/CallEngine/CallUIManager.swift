@@ -107,12 +107,8 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         let resolvedName = (callerName?.isEmpty == false)
             ? callerName
             : ContactResolver.shared.displayName(for: callerNumber)
-        let displayTitle: String
-        if let resolvedName, !resolvedName.isEmpty {
-            displayTitle = "[\(simLabel)] \(resolvedName) (\(callerNumber))"
-        } else {
-            displayTitle = "[\(simLabel)] \(callerNumber)"
-        }
+        // System CallKit / LiveCommunicationKit UI displays only the raw phone number without SIM tags or extra labels.
+        let displayTitle = callerNumber
 
         lock.lock()
         pruneEndedLocked()
@@ -231,12 +227,7 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         notifySessionLocked()
         lock.unlock()
 
-        let displayTitle: String
-        if let resolvedName, !resolvedName.isEmpty {
-            displayTitle = "[\(simLabel)] \(resolvedName) (\(calleeNumber))"
-        } else {
-            displayTitle = "[\(simLabel)] \(calleeNumber)"
-        }
+        let displayTitle = calleeNumber
         currentAdapter.startOutgoingCall(
             uuid: uuid,
             calleeNumber: calleeNumber,

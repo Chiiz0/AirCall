@@ -53,7 +53,7 @@ public final class CallKitAdapter: NSObject, CallUIAdapter, CXProviderDelegate, 
     ) {
         let handle = CXHandle(type: .phoneNumber, value: calleeNumber)
         let startAction = CXStartCallAction(call: uuid, handle: handle)
-        startAction.contactIdentifier = displayName
+        startAction.contactIdentifier = nil
         startAction.isVideo = false
         callController.request(CXTransaction(action: startAction)) { [weak self] err in
             if err == nil, let self {
@@ -116,9 +116,7 @@ public final class CallKitAdapter: NSObject, CallUIAdapter, CXProviderDelegate, 
     public func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
         let update = CXCallUpdate()
         update.remoteHandle = action.handle
-        if let name = action.contactIdentifier, !name.isEmpty {
-            update.localizedCallerName = name
-        }
+        update.localizedCallerName = action.handle.value
         update.supportsDTMF = true
         update.supportsHolding = true
         provider.reportCall(with: action.callUUID, updated: update)
