@@ -240,18 +240,19 @@ private struct ActiveCallOverlayView: View {
             }
 
             if showKeypad {
-                VStack(spacing: 12) {
+                VStack(spacing: 14) {
                     ForEach(dtmfRows, id: \.self) { row in
-                        HStack(spacing: 22) {
+                        HStack(spacing: 24) {
                             ForEach(row, id: \.self) { key in
                                 Button {
+                                    DialerFeedbackEngine.shared.playKeypadPress(key, playTone: true)
                                     dtmfHistory.append(key)
                                     state.sendDTMF(key)
                                 } label: {
                                     Text(key)
-                                        .font(.title2.weight(.medium))
-                                        .frame(width: 64, height: 64)
-                                        .background(Color.white.opacity(0.15), in: Circle())
+                                        .font(.system(size: 32, weight: .regular))
+                                        .frame(width: 74, height: 74)
+                                        .background(Color.white.opacity(0.16), in: Circle())
                                         .foregroundStyle(.white)
                                 }
                             }
@@ -265,45 +266,48 @@ private struct ActiveCallOverlayView: View {
 
             if !call.isOutgoing && call.connectedAt == nil {
                 // Incoming call ringing in-app: present Decline + Answer side-by-side!
-                HStack(spacing: 64) {
+                HStack(spacing: 72) {
                     VStack(spacing: 10) {
                         Button {
+                            DialerFeedbackEngine.shared.playCallAction()
                             state.callUIManager.hangupActiveCallLocally()
                         } label: {
                             Image(systemName: "phone.down.fill")
-                                .font(.title)
+                                .font(.system(size: 30, weight: .medium))
                                 .foregroundStyle(.white)
-                                .frame(width: 74, height: 74)
+                                .frame(width: 78, height: 78)
                                 .background(Color.red, in: Circle())
                         }
                         Text("拒接")
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(.white.opacity(0.85))
                     }
 
                     VStack(spacing: 10) {
                         Button {
+                            DialerFeedbackEngine.shared.playCallAction()
                             state.callUIManager.answerActiveCallLocally()
                         } label: {
                             Image(systemName: "phone.fill")
-                                .font(.title)
+                                .font(.system(size: 30, weight: .medium))
                                 .foregroundStyle(.white)
-                                .frame(width: 74, height: 74)
+                                .frame(width: 78, height: 78)
                                 .background(Color.green, in: Circle())
                         }
                         Text("接听")
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(.white.opacity(0.85))
                     }
                 }
-                .padding(.bottom, 42)
+                .padding(.bottom, 44)
             } else {
-                HStack(spacing: 24) {
+                HStack(spacing: 26) {
                     callControlCircle(
                         icon: call.isMuted ? "mic.slash.fill" : "mic.fill",
                         title: "静音",
                         active: call.isMuted
                     ) {
+                        DialerFeedbackEngine.shared.playSelectionTick()
                         state.callUIManager.setMutedLocally(!call.isMuted)
                     }
 
@@ -313,6 +317,7 @@ private struct ActiveCallOverlayView: View {
                             title: "保持",
                             active: call.isOnHold
                         ) {
+                            DialerFeedbackEngine.shared.playSelectionTick()
                             state.callUIManager.setOnHoldLocally(!call.isOnHold)
                         }
                     }
@@ -322,6 +327,7 @@ private struct ActiveCallOverlayView: View {
                         title: "拨号键盘",
                         active: showKeypad
                     ) {
+                        DialerFeedbackEngine.shared.playSelectionTick()
                         showKeypad.toggle()
                     }
 
@@ -330,20 +336,22 @@ private struct ActiveCallOverlayView: View {
                         title: "免提",
                         active: call.isSpeakerOn
                     ) {
+                        DialerFeedbackEngine.shared.playSelectionTick()
                         state.callUIManager.setSpeakerLocally(!call.isSpeakerOn)
                     }
                 }
 
                 Button {
+                    DialerFeedbackEngine.shared.playCallAction()
                     state.callUIManager.hangupActiveCallLocally()
                 } label: {
                     Image(systemName: "phone.down.fill")
-                        .font(.title)
+                        .font(.system(size: 31, weight: .medium))
                         .foregroundStyle(.white)
-                        .frame(width: 74, height: 74)
+                        .frame(width: 78, height: 78)
                         .background(Color.red, in: Circle())
                 }
-                .padding(.bottom, 36)
+                .padding(.bottom, 38)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

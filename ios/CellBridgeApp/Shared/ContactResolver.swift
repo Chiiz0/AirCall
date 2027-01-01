@@ -143,6 +143,37 @@ public final class ContactResolver: @unchecked Sendable {
         PhoneNumberNormalizer.matchKeys(for: rawNumber)
     }
 
+    /// Suggests a matching contact `(number, name)` when the user types >= 3 digits on the dialer keypad.
+    public func suggestContact(matchingDigits rawDigits: String) -> (number: String, name: String)? {
+        let digitsOnly = rawDigits.filter { $0.isNumber || $0 == "+" }
+        let pureDigits = digitsOnly.filter(\.isNumber)
+        guard pureDigits.count >= 3 else { return nil }
+
+        lock.lock()
+        let snapshot = nameByNormalizedNumber
+        lock.unlock()
+        if snapshot.isEmpty { return nil }
+
+        var bestMatch: (number: String, name: String)?
+        for (normNum, name) in snapshot {
+            let candDigits = normNum.filter(\.isNumber)
+            guard candDigits.count > pureDigits.count else { continue }
+            if normNum.hasPrefix(digitsOnly) || candDigits.hasPrefix(pureDigits) {
+                if let cur = bestMatch {
+                    // Prefer +86 / full canonical format or shorter exact mobile match
+                    if normNum.count < cur.number.count {
+                        bestMatch = (normNum, name)
+                    }
+                } else {
+                    bestMatch = (normNum, name)
+                }
+            } else if bestMatch == nil && candDigits.hasSuffix(pureDigits) && pureDigits.count >= 4 {
+                bestMatch = (normNum, name)
+            }
+        }
+        return bestMatch
+    }
+
     /// Returns privacy-preserving 16-hex-char SHA-256 contact tokens for Call Shield stranger filtering.
     public func allIndexedContactHashes(limit: Int = 5000) -> [String] {
         lock.lock()
