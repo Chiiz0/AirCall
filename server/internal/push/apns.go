@@ -211,10 +211,14 @@ func (s *Sender) bearerToken() (string, error) {
 }
 
 func (s *Sender) resolveBaseURL(sandbox bool) string {
+	return s.apnsEndpointForEnv(s.cfg.Sandbox || sandbox)
+}
+
+func (s *Sender) apnsEndpointForEnv(useSandbox bool) string {
 	if s.cfg.EndpointOverride != "" {
 		return strings.TrimRight(s.cfg.EndpointOverride, "/")
 	}
-	if s.cfg.Sandbox || sandbox {
+	if useSandbox {
 		return SandboxAPNsEndpoint
 	}
 	return ProductionAPNsEndpoint
@@ -504,16 +508,16 @@ func (s *Sender) SendSystemAlert(ctx context.Context, deviceToken, bundleID stri
 }
 
 func (s *Sender) doPost(ctx context.Context, deviceToken string, sandbox bool, headers map[string]string, body []byte) error {
-	return s.doPostAttempt(ctx, deviceToken, sandbox, headers, body, true)
+	return s.doPostAttempt(ctx, deviceToken, s.cfg.Sandbox || sandbox, headers, body, true)
 }
 
-func (s *Sender) doPostAttempt(ctx context.Context, deviceToken string, sandbox bool, headers map[string]string, body []byte, allowEnvFallback bool) error {
+func (s *Sender) doPostAttempt(ctx context.Context, deviceToken string, useSandbox bool, headers map[string]string, body []byte, allowEnvFallback bool) error {
 	jwt, err := s.bearerToken()
 	if err != nil {
 		return err
 	}
 
-	url := fmt.Sprintf("%s/3/device/%s", s.resolveBaseURL(sandbox), strings.TrimSpace(deviceToken))
+	url := fmt.Sprintf("%s/3/device/%s", s.apnsEndpointForEnv(useSandbox), strings.TrimSpace(deviceToken))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -539,7 +543,7 @@ func (s *Sender) doPostAttempt(ctx context.Context, deviceToken string, sandbox 
 	// can register the opposite `sandbox` boolean; retry once against the alternate Apple APNs environment.
 	if allowEnvFallback && strings.TrimSpace(s.cfg.EndpointOverride) == "" &&
 		resp.StatusCode == http.StatusBadRequest && strings.Contains(trimmed, "BadDeviceToken") {
-		if retryErr := s.doPostAttempt(ctx, deviceToken, !sandbox, headers, body, false); retryErr == nil {
+		if retryErr := s.doPostAttempt(ctx, deviceToken, !useSandbox, headers, body, false); retryErr == nil {
 			return nil
 		}
 	}

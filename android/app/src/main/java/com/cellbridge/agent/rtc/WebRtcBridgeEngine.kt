@@ -36,6 +36,10 @@ import java.lang.reflect.Method
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -84,8 +88,27 @@ class WebRtcBridgeEngine(
 
     private val stateLock = Any()
     private val remoteTrackLock = Any()
+    private val admJniLock = Any()
     private val remoteDescReady = AtomicBoolean(false)
     private val digitalBridgeActive = AtomicBoolean(false)
+    private val admRecordingActive = AtomicBoolean(false)
+
+    // Single persistent high-priority OS thread (`tid`) feeding AudioRecordJni::OnDataIsRecorded so libwebrtc's
+    // C++ `RTC_DCHECK_RUN_ON(&race_checker_)` never aborts across strategy hot-swaps or call transitions.
+    private val admJniExecutor = ThreadPoolExecutor(
+        1,
+        1,
+        0L,
+        TimeUnit.MILLISECONDS,
+        LinkedBlockingQueue(6),
+        ThreadFactory { r ->
+            Thread(r, "AirCall-WebRtcADM").apply {
+                isDaemon = true
+                priority = Thread.MAX_PRIORITY
+            }
+        },
+        ThreadPoolExecutor.DiscardOldestPolicy()
+    )
     private val pendingIce = CopyOnWriteArrayList<IceCandidate>()
     private val preSessionIceByCallId = java.util.concurrent.ConcurrentHashMap<String, CopyOnWriteArrayList<IceCandidate>>()
     private val recoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -194,9 +217,18 @@ class WebRtcBridgeEngine(
             .setAudioRecordStateCallback(object : JavaAudioDeviceModule.AudioRecordStateCallback {
                 override fun onWebRtcAudioRecordStart() {
                     detachDefaultMicCaptureThread()
+                    synchronized(admJniLock) {
+                        admRecordingActive.set(true)
+                    }
+                    Log.i(TAG, "WebRtcAudioRecord JNI recording active")
                 }
 
-                override fun onWebRtcAudioRecordStop() {}
+                override fun onWebRtcAudioRecordStop() {
+                    synchronized(admJniLock) {
+                        admRecordingActive.set(false)
+                    }
+                    Log.i(TAG, "WebRtcAudioRecord JNI recording stopped")
+                }
             })
             .createAudioDeviceModule()
 
@@ -276,31 +308,40 @@ class WebRtcBridgeEngine(
     private fun pushDigitalDownlinkPcm20msToWebRtc(pcm20ms: ByteArray) {
         if (!digitalBridgeActive.get()) return
         lastDownlinkRms = WavPcmToolkit.computeRms(pcm20ms)
+        if (!admRecordingActive.get()) return
 
-        val wrar = admAudioInputObj ?: return
-        val directBuf = byteBufferField?.get(wrar) as? ByteBuffer ?: return
-        val nativePtr = nativeAudioRecordField?.getLong(wrar) ?: 0L
-        val recordMethod = nativeDataIsRecordedMethod ?: return
-        if (nativePtr == 0L) return
+        val srcRate = audioEngine.activeSampleRateHz
+        val dstRate = admSampleRateHz
+        val frameCopy = pcm20ms.copyOf()
 
-        val resampled = WavPcmToolkit.resamplePcm16Mono(
-            pcm16Le = pcm20ms,
-            srcRateHz = audioEngine.activeSampleRateHz,
-            dstRateHz = admSampleRateHz
-        )
+        admJniExecutor.execute {
+            if (!digitalBridgeActive.get() || !admRecordingActive.get()) return@execute
+            val resampled = WavPcmToolkit.resamplePcm16Mono(
+                pcm16Le = frameCopy,
+                srcRateHz = srcRate,
+                dstRateHz = dstRate
+            )
 
-        val chunkBytes = directBuf.capacity() // 10ms = 960 bytes @ 48kHz (or 320 bytes @ 16kHz)
-        if (chunkBytes <= 0 || resampled.size < chunkBytes) return
+            synchronized(admJniLock) {
+                if (!digitalBridgeActive.get() || !admRecordingActive.get()) return@execute
+                val wrar = admAudioInputObj ?: return@execute
+                val directBuf = byteBufferField?.get(wrar) as? ByteBuffer ?: return@execute
+                val nativePtr = nativeAudioRecordField?.getLong(wrar) ?: 0L
+                val recordMethod = nativeDataIsRecordedMethod ?: return@execute
+                if (nativePtr == 0L) return@execute
 
-        var offset = 0
-        while (offset + chunkBytes <= resampled.size && digitalBridgeActive.get()) {
-            synchronized(directBuf) {
-                directBuf.clear()
-                directBuf.put(resampled, offset, chunkBytes)
-                directBuf.rewind()
-                recordMethod.invoke(wrar, nativePtr, chunkBytes, System.nanoTime())
+                val chunkBytes = directBuf.capacity() // 10ms = 960 bytes @ 48kHz (or 320 bytes @ 16kHz)
+                if (chunkBytes <= 0 || resampled.size < chunkBytes) return@execute
+
+                var offset = 0
+                while (offset + chunkBytes <= resampled.size && digitalBridgeActive.get() && admRecordingActive.get()) {
+                    directBuf.clear()
+                    directBuf.put(resampled, offset, chunkBytes)
+                    directBuf.rewind()
+                    recordMethod.invoke(wrar, nativePtr, chunkBytes, System.nanoTime())
+                    offset += chunkBytes
+                }
             }
-            offset += chunkBytes
         }
     }
 
@@ -482,6 +523,10 @@ class WebRtcBridgeEngine(
         val oldPc: PeerConnection?
         val oldTrack: AudioTrack?
         val oldSrc: AudioSource?
+        digitalBridgeActive.set(false)
+        synchronized(admJniLock) {
+            admRecordingActive.set(false)
+        }
         synchronized(stateLock) {
             disconnectedIceJob?.cancel()
             disconnectedIceJob = null

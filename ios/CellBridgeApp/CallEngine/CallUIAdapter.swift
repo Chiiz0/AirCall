@@ -14,6 +14,12 @@ public enum CallUIModePreference: String, CaseIterable, Codable, Sendable {
         }
     }
 
+    private static let hardwareCallKitRestrictedKey = "aircall_callkit_hardware_restricted"
+
+    public static func markHardwareCallKitRestricted() {
+        UserDefaults.standard.set(true, forKey: hardwareCallKitRestrictedKey)
+    }
+
     public func resolvedBackendIsLiveCommunicationKit() -> Bool {
         switch self {
         case .callKit:
@@ -21,6 +27,9 @@ public enum CallUIModePreference: String, CaseIterable, Codable, Sendable {
         case .liveCommunicationKit:
             return true
         case .auto:
+            if UserDefaults.standard.bool(forKey: Self.hardwareCallKitRestrictedKey) {
+                return true
+            }
             // Default to LiveCommunicationKit when region is mainland China (CN) to avoid CallKit restrictions
             let region = Locale.current.region?.identifier ?? ""
             return region.uppercased() == "CN"

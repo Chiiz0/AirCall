@@ -87,6 +87,7 @@ public struct DualSimDialerView: View {
     @State private var showContactPicker = false
     @State private var suppressedZeroTap = false
     @State private var backspaceTimer: Timer?
+    @AppStorage("aircall_last_viewed_call_history_ms") private var lastViewedCallHistoryMs: Double = 0
 
     private let keypadRows: [[(digit: String, sub: String)]] = [
         [("1", ""), ("2", "ABC"), ("3", "DEF")],
@@ -102,13 +103,20 @@ public struct DualSimDialerView: View {
     }
 
     private var unreadMissedCallCount: Int {
-        let cutoffMs = Int64(Date().timeIntervalSince1970 * 1000) - 24 * 3600 * 1000
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let cutoffMs = max(Int64(lastViewedCallHistoryMs), nowMs - 24 * 3600 * 1000)
         return state.recentCalls.filter {
             $0.direction == "inbound"
                 && !$0.isIntercepted
                 && ($0.answered_at_ms?.value ?? 0) == 0
-                && (($0.started_at_ms?.value ?? 0) >= cutoffMs)
+                && (($0.started_at_ms?.value ?? 0) > cutoffMs)
         }.count
+    }
+
+    private func markCallHistoryViewedNow() {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let maxLogMs = state.recentCalls.compactMap { $0.started_at_ms?.value }.max() ?? 0
+        lastViewedCallHistoryMs = Double(max(nowMs, maxLogMs))
     }
 
     public var body: some View {
@@ -173,6 +181,7 @@ public struct DualSimDialerView: View {
 
                         Button {
                             DialerFeedbackEngine.shared.playSelectionTick()
+                            markCallHistoryViewedNow()
                             showHistorySheet = true
                         } label: {
                             ZStack(alignment: .topTrailing) {
@@ -215,6 +224,9 @@ public struct DualSimDialerView: View {
                         state.pendingNavigationSmsPeer = PhoneNumberNormalizer.normalize(selectedNumber)
                     }
                 )
+                .onAppear {
+                    markCallHistoryViewedNow()
+                }
             }
         }
     }

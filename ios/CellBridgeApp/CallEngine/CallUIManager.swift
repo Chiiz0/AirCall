@@ -81,6 +81,7 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         lock.lock()
         self.preference = preference
         let oldAdapter = self.adapter
+        oldAdapter.eventsDelegate = nil
         let nextAdapter: any CallUIAdapter = preference.resolvedBackendIsLiveCommunicationKit()
             ? LiveCommunicationKitAdapter()
             : CallKitAdapter()
@@ -183,8 +184,10 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         ) { [weak self] error in
             // Automatic China CH/A hardware fallback if CallKit is restricted despite non-CN locale
             if error != nil, let self, currentPref == .auto, currentAdapter is CallKitAdapter {
+                CallUIModePreference.markHardwareCallKitRestricted()
                 self.lock.lock()
                 let old = self.adapter
+                old.eventsDelegate = nil
                 let lck = LiveCommunicationKitAdapter()
                 lck.eventsDelegate = self
                 self.adapter = lck
@@ -242,11 +245,13 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
             guard let self else { return }
             if error != nil, currentPref == .auto, currentAdapter is CallKitAdapter {
                 // Automatic China CH/A hardware fallback on outgoing calls when CallKit rejects CXStartCallAction!
+                CallUIModePreference.markHardwareCallKitRestricted()
                 self.lock.lock()
                 let stillActive = self.sessionsByUUID[uuid] != nil
                 var nextLCK: LiveCommunicationKitAdapter?
                 if stillActive {
                     let old = self.adapter
+                    old.eventsDelegate = nil
                     let lck = LiveCommunicationKitAdapter()
                     lck.eventsDelegate = self
                     self.adapter = lck
@@ -552,6 +557,11 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
 
     public func callUIAdapterDidReset(_ adapter: any CallUIAdapter) {
         lock.lock()
+        // Ignore late `providerDidReset` callbacks from a retired adapter after CallKit -> LCK fallback!
+        guard adapter === self.adapter else {
+            lock.unlock()
+            return
+        }
         let orphaned = Array(sessionsByUUID.values)
         for s in orphaned {
             recentlyEndedCallIDs[s.callID] = Date()
