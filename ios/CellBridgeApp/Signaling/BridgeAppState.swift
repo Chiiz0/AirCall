@@ -897,14 +897,35 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
     // MARK: - Envelope Processing
 
+    private static func detectAPNsSandboxEnvironment() -> Bool {
+        // Inspect embedded.mobileprovision at runtime so Release builds signed with an Apple Development
+        // certificate (`aps-environment = development`) accurately register `sandbox = true`!
+        if let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+           let raw = try? Data(contentsOf: url),
+           let latin1 = String(data: raw, encoding: .isoLatin1) {
+            if latin1.contains("<key>aps-environment</key>") {
+                if let range = latin1.range(of: "<key>aps-environment</key>") {
+                    let tail = String(latin1[range.upperBound...].prefix(120))
+                    if tail.contains("<string>development</string>") {
+                        return true
+                    }
+                    if tail.contains("<string>production</string>") {
+                        return false
+                    }
+                }
+            }
+        }
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }
+
     private func sendPushTokenRegistration() {
         guard !voipTokenHex.isEmpty || !alertTokenHex.isEmpty else { return }
         var env = BridgeEnvelope(type: "push.register")
-        #if DEBUG
-        let isSandbox = true
-        #else
-        let isSandbox = false
-        #endif
+        let isSandbox = Self.detectAPNsSandboxEnvironment()
         env.push_token_register = PushTokenRegisterWire(
             voip_push_token: voipTokenHex,
             alert_push_token: alertTokenHex,
@@ -925,8 +946,22 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
                 applySimStatus(st)
             }
             if let calls = snap.recent_calls {
+                let prevIDs = Set(recentCalls.map(\.call_id))
                 LocalBridgeStore.shared.upsertCallLogs(calls)
                 reloadCallsFromSQLite()
+                let fiveMinAgoMs = Int64(Date().timeIntervalSince1970 * 1000) - 5 * 60 * 1000
+                if let freshMissed = calls.first(where: {
+                    !prevIDs.contains($0.call_id)
+                        && $0.direction == "inbound"
+                        && !$0.isIntercepted
+                        && ($0.hangup_reason == .remoteCancel || $0.hangup_reason == .parkingTimeout)
+                        && (($0.ended_at_ms?.value ?? 0) >= fiveMinAgoMs)
+                }) {
+                    let caller = freshMissed.remote_number ?? "未知号码"
+                    let name = displayName(for: caller) ?? caller
+                    let sim = freshMissed.sim_label ?? "SIM"
+                    pairingBannerMessage = "未接来电：[\(sim)] \(name)"
+                }
             }
             if let shieldPol = snap.call_shield_policy {
                 callShieldPolicy = shieldPol

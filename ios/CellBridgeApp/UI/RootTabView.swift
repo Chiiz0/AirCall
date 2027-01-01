@@ -98,8 +98,9 @@ public struct RootTabView: View {
                 .buttonStyle(.plain)
             }
         }
-        .onChange(of: state.activeCall?.callID) { _, _ in
+        .onChange(of: state.activeCall?.callID) { _, newCallID in
             isCallMinimized = false
+            UIApplication.shared.isIdleTimerDisabled = (newCallID != nil)
         }
         .overlay(alignment: .top) {
             if let banner = state.pairingBannerMessage {

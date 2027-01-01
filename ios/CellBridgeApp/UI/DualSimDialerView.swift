@@ -17,7 +17,8 @@ public struct DualSimDialerView: View {
 
     public var body: some View {
         NavigationStack {
-            VStack(spacing: 18) {
+            VStack(spacing: 14) {
+                gatewayStatusCapsule
                 simSelectorBar
 
                 Spacer(minLength: 6)
@@ -127,16 +128,6 @@ public struct DualSimDialerView: View {
             .navigationTitle("双卡拨号")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(state.serverConnected && state.androidOnline ? Color.green : Color.orange)
-                            .frame(width: 8, height: 8)
-                        Text(state.androidOnline ? "\(state.gatewayModel) 在线" : "网关待连接")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 14) {
                         Button {
@@ -185,6 +176,26 @@ public struct DualSimDialerView: View {
                 )
             }
         }
+    }
+
+    private var gatewayStatusCapsule: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(state.serverConnected && state.androidOnline ? Color.green : Color.orange)
+                .frame(width: 8, height: 8)
+            Text(state.serverConnected && state.androidOnline ? "\(state.gatewayModel) 在线" : (state.serverConnected ? "等待安卓网关上线" : "服务器连接中..."))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+            if state.serverConnected, !state.activeServerNodeLabel.isEmpty {
+                Text("· \(state.activeServerNodeLabel)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color(.secondarySystemBackground), in: Capsule())
     }
 
     private var simSelectorBar: some View {

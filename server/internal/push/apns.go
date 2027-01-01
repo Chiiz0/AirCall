@@ -504,6 +504,10 @@ func (s *Sender) SendSystemAlert(ctx context.Context, deviceToken, bundleID stri
 }
 
 func (s *Sender) doPost(ctx context.Context, deviceToken string, sandbox bool, headers map[string]string, body []byte) error {
+	return s.doPostAttempt(ctx, deviceToken, sandbox, headers, body, true)
+}
+
+func (s *Sender) doPostAttempt(ctx context.Context, deviceToken string, sandbox bool, headers map[string]string, body []byte, allowEnvFallback bool) error {
 	jwt, err := s.bearerToken()
 	if err != nil {
 		return err
@@ -531,6 +535,14 @@ func (s *Sender) doPost(ctx context.Context, deviceToken string, sandbox bool, h
 	}
 	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 	trimmed := strings.TrimSpace(string(errBody))
+	// When talking to real Apple APNs, a Release build signed with a Development profile (or vice versa)
+	// can register the opposite `sandbox` boolean; retry once against the alternate Apple APNs environment.
+	if allowEnvFallback && strings.TrimSpace(s.cfg.EndpointOverride) == "" &&
+		resp.StatusCode == http.StatusBadRequest && strings.Contains(trimmed, "BadDeviceToken") {
+		if retryErr := s.doPostAttempt(ctx, deviceToken, !sandbox, headers, body, false); retryErr == nil {
+			return nil
+		}
+	}
 	if resp.StatusCode == http.StatusGone ||
 		(resp.StatusCode == http.StatusBadRequest && (strings.Contains(trimmed, "BadDeviceToken") || strings.Contains(trimmed, "Unregistered"))) {
 		return fmt.Errorf("%w: status=%d body=%s", ErrInvalidPushToken, resp.StatusCode, trimmed)
