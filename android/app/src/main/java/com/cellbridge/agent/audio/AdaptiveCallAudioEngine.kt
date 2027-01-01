@@ -38,9 +38,12 @@ class AdaptiveCallAudioEngine(private val context: Context) {
     private var watchdogJob: Job? = null
 
     private val phase0Active = AtomicBoolean(false)
+    private val callAlerting = AtomicBoolean(false)
     private val callConnected = AtomicBoolean(false)
     private val totalFramesDelivered = AtomicLong(0L)
     private val consecutiveZeroEnergyFrames = AtomicInteger(0)
+    private val alertingSilentFrames = AtomicInteger(0)
+    private val ringbackSampleCursor = AtomicLong(0L)
 
     val isPhase0ProbeRunning: Boolean
         get() = phase0Active.get()
@@ -54,9 +57,20 @@ class AdaptiveCallAudioEngine(private val context: Context) {
     val isCallAudioActive: Boolean
         get() = activeTap?.isRunning == true
 
+    fun notifyCallAlerting(alerting: Boolean) {
+        callAlerting.set(alerting)
+        if (!alerting) {
+            alertingSilentFrames.set(0)
+            ringbackSampleCursor.set(0L)
+        }
+    }
+
     fun notifyCallConnected(connected: Boolean) {
         callConnected.set(connected)
         if (connected) {
+            callAlerting.set(false)
+            alertingSilentFrames.set(0)
+            ringbackSampleCursor.set(0L)
             consecutiveZeroEnergyFrames.set(0)
             (activeTap as? CallRedirectAudioStrategy)?.ensureRedirectModeAndRouting()
         }
@@ -88,18 +102,40 @@ class AdaptiveCallAudioEngine(private val context: Context) {
 
         totalFramesDelivered.set(0L)
         consecutiveZeroEnergyFrames.set(0)
+        alertingSilentFrames.set(0)
+        ringbackSampleCursor.set(0L)
 
         val wrappedCallback: (ByteArray) -> Unit = { frame ->
             totalFramesDelivered.incrementAndGet()
+            val rms = WavPcmToolkit.computeRms(frame)
             if (callConnected.get()) {
-                val rms = WavPcmToolkit.computeRms(frame)
                 if (rms < 1e-6) {
                     consecutiveZeroEnergyFrames.incrementAndGet()
                 } else {
                     consecutiveZeroEnergyFrames.set(0)
                 }
+                onDownlinkPcm20ms(frame)
+            } else if (!forPhase0Probe && callAlerting.get()) {
+                // Outgoing SIP 180 Ringing: if carrier sends real early media (CRBT / voice prompt), stream it directly;
+                // if carrier uses out-of-band alerting (pure digital silence on Telephony Rx while Telecom's local
+                // RingbackPlayer is muted on OnePlus 11), synthesize a smooth 450Hz comfort ringback tone (1s ON / 4s OFF)
+                // so the user hears native waiting ringback exclusively on iOS!
+                if (rms < 0.00045) {
+                    val silentCnt = alertingSilentFrames.incrementAndGet()
+                    if (silentCnt >= 20) { // >= 400ms without carrier early media
+                        val rate = activeTap?.sampleRateHz ?: preferredRateHz
+                        onDownlinkPcm20ms(synthesizeComfortRingback20ms(rate))
+                    } else {
+                        onDownlinkPcm20ms(frame)
+                    }
+                } else {
+                    alertingSilentFrames.set(0)
+                    ringbackSampleCursor.set(0L)
+                    onDownlinkPcm20ms(frame)
+                }
+            } else {
+                onDownlinkPcm20ms(frame)
             }
-            onDownlinkPcm20ms(frame)
         }
 
         for (strategy in candidates) {
@@ -190,8 +226,49 @@ class AdaptiveCallAudioEngine(private val context: Context) {
     @Synchronized
     fun stopCallBridge() {
         phase0Active.set(false)
+        callAlerting.set(false)
         callConnected.set(false)
+        alertingSilentFrames.set(0)
+        ringbackSampleCursor.set(0L)
         stopInternal(preservePhase0Flag = false)
+    }
+
+    /**
+     * Generates one click-free 20ms mono PCM16 comfort ringback frame (450Hz, 1.0s ON / 4.0s OFF cadence,
+     * with 12ms raised-cosine envelope edges) for out-of-band VoLTE SIP 180 Ringing.
+     */
+    private fun synthesizeComfortRingback20ms(sampleRateHz: Int): ByteArray {
+        val frameBytes = WavPcmToolkit.frameBytesForRate(sampleRateHz)
+        val samplesPerFrame = frameBytes / 2
+        val cycleSamples = sampleRateHz * 5L // 5.0s full cycle
+        val onSamples = sampleRateHz * 1L    // 1.0s tone ON, 4.0s silence
+        val fadeSamples = (sampleRateHz * 12) / 1000 // 12ms smooth fade in/out
+        val startCursor = ringbackSampleCursor.getAndAdd(samplesPerFrame.toLong())
+
+        val out = ByteArray(frameBytes)
+        var byteIdx = 0
+        val twoPiF = 2.0 * Math.PI * 450.0 / sampleRateHz.toDouble()
+        for (i in 0 until samplesPerFrame) {
+            val posInCycle = (startCursor + i) % cycleSamples
+            val sampleShort: Short = if (posInCycle < onSamples) {
+                val env = when {
+                    posInCycle < fadeSamples ->
+                        0.5 * (1.0 - kotlin.math.cos(Math.PI * posInCycle.toDouble() / fadeSamples))
+                    posInCycle > onSamples - fadeSamples ->
+                        0.5 * (1.0 - kotlin.math.cos(Math.PI * (onSamples - posInCycle).toDouble() / fadeSamples))
+                    else -> 1.0
+                }
+                val v = kotlin.math.sin(twoPiF * (startCursor + i).toDouble()) * 0.10 * env * 32767.0
+                v.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            } else {
+                0
+            }
+            val iv = sampleShort.toInt()
+            out[byteIdx] = (iv and 0xFF).toByte()
+            out[byteIdx + 1] = ((iv ushr 8) and 0xFF).toByte()
+            byteIdx += 2
+        }
+        return out
     }
 
     private fun stopInternal(preservePhase0Flag: Boolean) {

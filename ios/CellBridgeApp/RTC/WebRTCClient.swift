@@ -375,7 +375,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         sdp.components(separatedBy: "\r\n").map { line in
             if line.hasPrefix("a=fmtp:") && line.contains("minptime=") {
                 let prefix = line.components(separatedBy: " ").first ?? line
-                return "\(prefix) minptime=10;ptime=20;useinbandfec=1;usedtx=1;maxaveragebitrate=32000"
+                return "\(prefix) minptime=10;ptime=20;useinbandfec=1;usedtx=0;maxaveragebitrate=48000"
             }
             return line
         }.joined(separator: "\r\n")

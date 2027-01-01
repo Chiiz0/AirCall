@@ -3,6 +3,7 @@ package com.cellbridge.agent.rtc
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaRecorder
+import android.os.Process
 import android.util.Log
 import com.cellbridge.agent.CellBridgeApplication
 import com.cellbridge.agent.audio.AdaptiveCallAudioEngine
@@ -35,6 +36,7 @@ import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadFactory
@@ -101,15 +103,44 @@ class WebRtcBridgeEngine(
         1,
         0L,
         TimeUnit.MILLISECONDS,
-        LinkedBlockingQueue(6),
+        LinkedBlockingQueue(24),
         ThreadFactory { r ->
-            Thread(r, "AirCall-WebRtcADM").apply {
+            Thread({
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                r.run()
+            }, "AirCall-WebRtcADM").apply {
                 isDaemon = true
                 priority = Thread.MAX_PRIORITY
             }
         },
         ThreadPoolExecutor.DiscardOldestPolicy()
     )
+
+    // Dedicated real-time uplink drain queue & thread so AudioTrack.WRITE_BLOCKING on Telephony Tx NEVER stalls
+    // WebRTC's 10ms NetEq playout thread (preventing NetEq WSOLA time-stretching / robotic "电音" artifacts!).
+    private val uplinkPcmQueue = ArrayBlockingQueue<ByteArray>(10)
+    @Volatile
+    private var nextDownlinkCaptureNs: Long = 0L
+
+    init {
+        Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+            while (true) {
+                val frame = try {
+                    uplinkPcmQueue.take()
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (digitalBridgeActive.get()) {
+                    audioEngine.writeUplinkFrame(frame)
+                }
+            }
+        }, "AirCall-UplinkTX").apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY
+            start()
+        }
+    }
     private val pendingIce = CopyOnWriteArrayList<IceCandidate>()
     private val preSessionIceByCallId = java.util.concurrent.ConcurrentHashMap<String, CopyOnWriteArrayList<IceCandidate>>()
     private val recoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -177,7 +208,12 @@ class WebRtcBridgeEngine(
                 srcOffset += toCopy
 
                 if (stagedBytes == stagingBuffer.size) {
-                    audioEngine.writeUplinkFrame(stagingBuffer.copyOf())
+                    val outFrame = stagingBuffer.copyOf()
+                    if (!uplinkPcmQueue.offer(outFrame)) {
+                        // Absorb clock drift between WebRTC AP clock and Qualcomm modem vocoder without blocking NetEq!
+                        uplinkPcmQueue.poll()
+                        uplinkPcmQueue.offer(outFrame)
+                    }
                     stagedBytes = 0
                 }
             }
@@ -327,11 +363,15 @@ class WebRtcBridgeEngine(
 
         admJniExecutor.execute {
             if (!digitalBridgeActive.get() || !admRecordingActive.get()) return@execute
-            val resampled = WavPcmToolkit.resamplePcm16Mono(
-                pcm16Le = frameCopy,
-                srcRateHz = srcRate,
-                dstRateHz = dstRate
-            )
+            val resampled = if (srcRate == dstRate) {
+                frameCopy
+            } else {
+                WavPcmToolkit.resamplePcm16Mono(
+                    pcm16Le = frameCopy,
+                    srcRateHz = srcRate,
+                    dstRateHz = dstRate
+                )
+            }
 
             synchronized(admJniLock) {
                 if (!digitalBridgeActive.get() || !admRecordingActive.get()) return@execute
@@ -347,14 +387,28 @@ class WebRtcBridgeEngine(
                 val chunkBytes = directBuf.capacity() // 10ms = 960 bytes @ 48kHz (or 320 bytes @ 16kHz)
                 if (chunkBytes <= 0 || resampled.size < chunkBytes) return@execute
 
+                // Pace monotonic 10ms capture timestamps so splitting a 20ms frame into two 10ms JNI slices
+                // never injects artificial +-10ms sawtooth clock jitter into WebRTC's Opus packetizer.
+                val stepNs = 10_000_000L
+                val chunksCount = resampled.size / chunkBytes
+                val nowNs = System.nanoTime()
+                var baseTs = nextDownlinkCaptureNs
+                if (baseTs == 0L || kotlin.math.abs(nowNs - baseTs) > 80_000_000L) {
+                    baseTs = nowNs - (chunksCount - 1) * stepNs
+                }
+
                 var offset = 0
+                var chunkIdx = 0
                 while (offset + chunkBytes <= resampled.size && digitalBridgeActive.get() && admRecordingActive.get()) {
                     directBuf.clear()
                     directBuf.put(resampled, offset, chunkBytes)
                     directBuf.rewind()
-                    recordMethod.invoke(wrar, nativePtr, chunkBytes, System.nanoTime())
+                    val ts = baseTs + chunkIdx * stepNs
+                    recordMethod.invoke(wrar, nativePtr, chunkBytes, ts)
                     offset += chunkBytes
+                    chunkIdx++
                 }
+                nextDownlinkCaptureNs = baseTs + chunksCount * stepNs
             }
         }
     }
@@ -500,6 +554,8 @@ class WebRtcBridgeEngine(
         }
         if (!started) {
             digitalBridgeActive.set(false)
+            uplinkPcmQueue.clear()
+            nextDownlinkCaptureNs = 0L
             Log.e(TAG, "AdaptiveCallAudioEngine failed to start digital call bridge")
         }
     }
@@ -538,6 +594,8 @@ class WebRtcBridgeEngine(
         val oldTrack: AudioTrack?
         val oldSrc: AudioSource?
         digitalBridgeActive.set(false)
+        uplinkPcmQueue.clear()
+        nextDownlinkCaptureNs = 0L
         synchronized(admJniLock) {
             admRecordingActive.set(false)
         }
@@ -692,7 +750,7 @@ class WebRtcBridgeEngine(
         return sdp.lines().joinToString("\r\n") { line ->
             if (line.startsWith("a=fmtp:") && line.contains("minptime=")) {
                 val prefix = line.substringBefore(" ")
-                "$prefix minptime=10;ptime=20;useinbandfec=1;usedtx=1;stereo=0;sprop-stereo=0;maxaveragebitrate=32000"
+                "$prefix minptime=10;ptime=20;useinbandfec=1;usedtx=0;stereo=0;sprop-stereo=0;maxaveragebitrate=48000"
             } else {
                 line
             }

@@ -148,10 +148,10 @@ class SignalingClient(
         if (started.getAndSet(true)) return
         loadDurableUnackedSms()
         runCatching {
-            val req = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            connectivityManager?.registerNetworkCallback(req, networkCallback)
+            // Monitor ONLY Android's active default route (e.g. Wi-Fi <-> Cellular handoff).
+            // Using registerNetworkCallback(NET_CAPABILITY_INTERNET) fires falsely on Dual-SIM DSDS/IMS
+            // sub-network bearer updates 1s into outgoing VoLTE calls, causing spurious mid-call ICE restarts!
+            connectivityManager?.registerDefaultNetworkCallback(networkCallback)
         }
         scheduleReconnect(0L)
     }

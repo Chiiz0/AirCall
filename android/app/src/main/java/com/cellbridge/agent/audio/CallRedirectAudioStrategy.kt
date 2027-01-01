@@ -1,7 +1,10 @@
 package com.cellbridge.agent.audio
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -38,11 +41,11 @@ import kotlin.concurrent.thread
  *    (e.g. during `STATE_DIALING -> STATE_ACTIVE`), immediately restoring `MODE_CALL_REDIRECT`.
  */
 class CallRedirectAudioStrategy(
-    context: Context,
+    private val appContext: Context,
     private val allowInCallModeCompat: Boolean = false
 ) : CallAudioTap {
 
-    private val audioManager = context.getSystemService(AudioManager::class.java)
+    private val audioManager = appContext.getSystemService(AudioManager::class.java)
     private val modeListenerExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "CellBridge-ModeGuard").apply { isDaemon = true }
     }
@@ -67,6 +70,7 @@ class CallRedirectAudioStrategy(
 
     private var captureThread: Thread? = null
     private var modeGuardListener: AudioManager.OnModeChangedListener? = null
+    private var volumeGuardReceiver: BroadcastReceiver? = null
     private var activeDownlinkCallback: ((ByteArray) -> Unit)? = null
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var mutedVoiceStreamCompat: Boolean = false
@@ -119,6 +123,7 @@ class CallRedirectAudioStrategy(
                 if (!allowInCallModeCompat) {
                     registerContinuousModeGuard()
                 }
+                registerVoiceStreamMuteGuard()
                 return true
             }
         }
@@ -178,6 +183,43 @@ class CallRedirectAudioStrategy(
         modeGuardListener = null
     }
 
+    private fun enforceVoiceStreamMuted() {
+        if (!audioManager.isStreamMute(AudioManager.STREAM_VOICE_CALL)) {
+            runCatching {
+                audioManager.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_MUTE, 0)
+                mutedVoiceStreamCompat = true
+            }
+        }
+    }
+
+    private fun registerVoiceStreamMuteGuard() {
+        unregisterVoiceStreamMuteGuard()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (!running.get() || intent?.action != VOLUME_CHANGED_ACTION) return
+                val streamType = intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1)
+                if (streamType == AudioManager.STREAM_VOICE_CALL &&
+                    !audioManager.isStreamMute(AudioManager.STREAM_VOICE_CALL)
+                ) {
+                    // Telecom resets STREAM_VOICE_CALL volume index (e.g. index=6) upon entering MODE_IN_CALL
+                    // right before local RingbackPlayer ToneGenerator starts; re-mute immediately in <2ms!
+                    enforceVoiceStreamMuted()
+                }
+            }
+        }
+        volumeGuardReceiver = receiver
+        runCatching {
+            appContext.registerReceiver(receiver, IntentFilter(VOLUME_CHANGED_ACTION), Context.RECEIVER_EXPORTED)
+        }
+    }
+
+    private fun unregisterVoiceStreamMuteGuard() {
+        volumeGuardReceiver?.let { r ->
+            runCatching { appContext.unregisterReceiver(r) }
+        }
+        volumeGuardReceiver = null
+    }
+
     /**
      * Invoked on `Call.STATE_ACTIVE` or whenever `Telecom` steals `MODE_IN_CALL`, ensuring `MODE_CALL_REDIRECT`
      * remains committed in `audioserver` and streams remain patched to `TYPE_TELEPHONY`.
@@ -190,6 +232,7 @@ class CallRedirectAudioStrategy(
                 if (audioManager.mode != MODE_CALL_REDIRECT) {
                     commitCallRedirectMode(waitTimeoutMs = 1_000L)
                 }
+                enforceVoiceStreamMuted()
                 val rxType = downlinkRecord?.routedDevice?.type
                 val txType = uplinkTrack?.routedDevice?.type
                 if (rxType != AudioDeviceInfo.TYPE_TELEPHONY || txType != AudioDeviceInfo.TYPE_TELEPHONY) {
@@ -299,13 +342,16 @@ class CallRedirectAudioStrategy(
                 return false
             }
 
-            if (allowInCallModeCompat) {
-                if (!audioManager.isStreamMute(AudioManager.STREAM_VOICE_CALL)) {
-                    runCatching {
-                        audioManager.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_MUTE, 0)
-                        mutedVoiceStreamCompat = true
-                    }
+            // Always mute physical handset/speaker STREAM_VOICE_CALL output even in Strategy A so Telecom's
+            // local RingbackPlayer (ToneGenerator on STREAM_VOICE_CALL without FLAG_CALL_REDIRECTION) stays 100% silent
+            // on OnePlus 11 during SIP 180 Ringing! (Hardware voice_tx / Telephony Tx operates at fixed 0dB unity gain.)
+            if (!audioManager.isStreamMute(AudioManager.STREAM_VOICE_CALL)) {
+                runCatching {
+                    audioManager.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_MUTE, 0)
+                    mutedVoiceStreamCompat = true
                 }
+            }
+            if (allowInCallModeCompat) {
                 if (!audioManager.isMicrophoneMute) {
                     runCatching {
                         audioManager.isMicrophoneMute = true
@@ -382,6 +428,7 @@ class CallRedirectAudioStrategy(
         val wasRunning = running.getAndSet(false)
         activeDownlinkCallback = null
         unregisterContinuousModeGuard()
+        unregisterVoiceStreamMuteGuard()
         // Stop native AudioRecord/AudioTrack BEFORE joining captureThread so blocked JNI read/write unblocks in 0ms!
         runCatching { downlinkRecord?.stop() }
         runCatching {
@@ -437,12 +484,13 @@ class CallRedirectAudioStrategy(
 
         var fallbackInitialized: AudioRecord? = null
 
-        // Try VOICE_CALL (4) and VOICE_DOWNLINK (3) with setForCallRedirection() enabled,
-        // preferring the preset that AudioPolicyManager directly binds to TYPE_TELEPHONY (Telephony Rx).
+        // CRITICAL: Strictly prefer VOICE_DOWNLINK (3 = remote cellular RX ONLY) over VOICE_CALL (4 = UL+DL mix)!
+        // Selecting VOICE_CALL mixes our own injected uplink voice back into the downlink stream, causing
+        // ~180ms digital self-echo on iOS and triggering iOS VoiceProcessingIO NLP robotic distortion ("电音").
+        // Never include VOICE_COMMUNICATION / MIC here so the physical handset microphone is never opened.
         for (preset in intArrayOf(
-            MediaRecorder.AudioSource.VOICE_CALL,
             MediaRecorder.AudioSource.VOICE_DOWNLINK,
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            MediaRecorder.AudioSource.VOICE_CALL
         )) {
             val record = runCatching {
                 val attrBuilder = AudioAttributes.Builder()
@@ -586,5 +634,7 @@ class CallRedirectAudioStrategy(
         private const val TAG = "CallRedirectAudio"
         const val MODE_CALL_REDIRECT = 5 // AudioManager.MODE_CALL_REDIRECT (Android 13+)
         private const val USAGE_CALL_ASSISTANT_SYSTEM = 17 // AudioAttributes.USAGE_CALL_ASSISTANT (@SystemApi)
+        private const val VOLUME_CHANGED_ACTION = "android.media.VOLUME_CHANGED_ACTION"
+        private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
     }
 }

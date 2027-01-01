@@ -325,11 +325,15 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         val mapped = when (telecomState) {
             Call.STATE_CONNECTING -> {
                 acquireCallWakeLock()
+                promoteForegroundCallMode(inCall = true)
+                audioEngine.notifyCallAlerting(false)
+                rtcEngine.activateDigitalCallAudio(callConnected = false)
                 CallState.CALL_STATE_DIALING
             }
             Call.STATE_DIALING -> {
                 acquireCallWakeLock()
                 promoteForegroundCallMode(inCall = true)
+                audioEngine.notifyCallAlerting(true)
                 rtcEngine.activateDigitalCallAudio(callConnected = false)
                 CallState.CALL_STATE_ALERTING
             }
@@ -337,6 +341,7 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
             Call.STATE_ACTIVE -> {
                 acquireCallWakeLock()
                 promoteForegroundCallMode(inCall = true)
+                audioEngine.notifyCallAlerting(false)
                 rtcEngine.activateDigitalCallAudio(callConnected = true)
                 CallState.CALL_STATE_ACTIVE
             }
@@ -436,9 +441,14 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
                 acquireCallWakeLock()
                 activeBridgedCallId = dial.callId
                 BridgeInCallService.registerPendingOutboundCall(dial.callId, dial.calleeNumber)
+                promoteForegroundCallMode(inCall = true)
                 if (dial.sdpOffer.isNotEmpty()) {
                     rtcEngine.acceptServerOffer(dial.callId, dial.sdpOffer, startMuted = false)
                 }
+                // Pre-engage MODE_CALL_REDIRECT & STREAM_VOICE_CALL mute BEFORE TelecomManager.placeCall()
+                // so OnePlus 11's physical earpiece never leaks early ringback/waiting tones!
+                audioEngine.notifyCallAlerting(false)
+                rtcEngine.activateDigitalCallAudio(callConnected = false)
                 val placed = telecomController.placeOutgoingCall(dial.calleeNumber, subId = dial.subId)
                 if (!placed) {
                     if (activeBridgedCallId == dial.callId) activeBridgedCallId = null
