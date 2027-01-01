@@ -2,6 +2,7 @@ import SwiftUI
 
 public struct RootTabView: View {
     @Bindable var state: BridgeAppState
+    @State private var isCallMinimized: Bool = false
 
     public init(state: BridgeAppState) {
         self.state = state
@@ -9,33 +10,110 @@ public struct RootTabView: View {
 
     public var body: some View {
         ZStack {
-            TabView {
+            TabView(selection: $state.selectedTab) {
                 DualSimDialerView(state: state)
                     .tabItem {
                         Label("双卡拨号", systemImage: "phone.fill")
                     }
+                    .tag(BridgeTab.dialer)
 
                 SmsConversationsView(state: state)
                     .tabItem {
                         Label("短信会话", systemImage: "message.fill")
                     }
                     .badge(totalUnreadCount)
+                    .tag(BridgeTab.sms)
+
+                CallShieldView(state: state)
+                    .tabItem {
+                        Label("骚扰拦截", systemImage: "shield.lefthalf.filled")
+                    }
+                    .badge(state.unreadInterceptCount)
+                    .tag(BridgeTab.shield)
 
                 OnePlusMonitorView(state: state)
                     .tabItem {
-                        Label("一加11监控", systemImage: "antenna.radiowaves.left.and.right")
+                        Label("网关监控", systemImage: "antenna.radiowaves.left.and.right")
                     }
+                    .tag(BridgeTab.monitor)
 
                 GatewaySettingsView(state: state)
                     .tabItem {
                         Label("网关配置", systemImage: "gearshape.fill")
                     }
+                    .tag(BridgeTab.settings)
             }
 
-            if let call = state.activeCall {
-                ActiveCallOverlayView(state: state, call: call)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .zIndex(10)
+            if let call = state.activeCall, !isCallMinimized {
+                ActiveCallOverlayView(state: state, call: call) {
+                    withAnimation(.spring(duration: 0.28)) {
+                        isCallMinimized = true
+                    }
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .zIndex(10)
+            }
+        }
+        .safeAreaInset(edge: .top) {
+            if let call = state.activeCall, isCallMinimized {
+                Button {
+                    withAnimation(.spring(duration: 0.28)) {
+                        isCallMinimized = false
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "phone.fill")
+                            .foregroundStyle(.white)
+                        Text("\(call.simLabel) · \(call.remoteDisplayName ?? state.displayName(for: call.remoteNumber) ?? call.remoteNumber)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Spacer()
+                        if let connectedAt = call.connectedAt {
+                            TimelineView(.periodic(from: .now, by: 1.0)) { ctx in
+                                let sec = max(0, Int(ctx.date.timeIntervalSince(connectedAt)))
+                                Text(String(format: "%02d:%02d", sec / 60, sec % 60))
+                                    .font(.caption.monospacedDigit().weight(.bold))
+                                    .foregroundStyle(.white)
+                            }
+                        } else {
+                            Text("呼叫中")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.white.opacity(0.9))
+                        }
+                        Text("返回通话")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.white.opacity(0.22), in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Color.green.gradient, in: Capsule())
+                    .padding(.horizontal, 12)
+                    .padding(.top, 4)
+                    .shadow(radius: 4)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .onChange(of: state.activeCall?.callID) { _, _ in
+            isCallMinimized = false
+        }
+        .overlay(alignment: .top) {
+            if let banner = state.pairingBannerMessage {
+                Text(banner)
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.top, 8)
+                    .zIndex(20)
+                    .task(id: banner) {
+                        try? await Task.sleep(for: .seconds(2.5))
+                        state.pairingBannerMessage = nil
+                    }
             }
         }
         .animation(.spring(duration: 0.3), value: state.activeCall != nil)
@@ -49,9 +127,17 @@ public struct RootTabView: View {
 private struct ActiveCallOverlayView: View {
     @Bindable var state: BridgeAppState
     let call: ActiveCallSession
+    let onMinimize: () -> Void
 
     @State private var showKeypad = false
     @State private var dtmfHistory = ""
+
+    private var recentFreshOtp: String? {
+        let cutoffMs = Int64(Date().timeIntervalSince1970 * 1000) - 10 * 60 * 1000
+        return state.allMessages.reversed().first {
+            $0.direction == "inbound" && $0.timestampMs >= cutoffMs && ($0.extractedOtp?.isEmpty == false)
+        }?.extractedOtp
+    }
 
     private let dtmfRows: [[String]] = [
         ["1", "2", "3"],
@@ -63,16 +149,29 @@ private struct ActiveCallOverlayView: View {
     var body: some View {
         VStack(spacing: 24) {
             HStack {
+                Button {
+                    onMinimize()
+                } label: {
+                    Label("查看短信", systemImage: "chevron.down.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.16), in: Capsule())
+                }
+
                 Text(call.simLabel)
                     .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(Color.blue.opacity(0.25), in: Capsule())
+                    .background(Color.blue.opacity(0.35), in: Capsule())
 
                 Spacer()
 
                 Text("RTC: \(state.rtcConnectionState.uppercased())")
                     .font(.caption2.monospaced())
+                    .foregroundStyle(.white.opacity(0.9))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(Color.white.opacity(0.12), in: Capsule())
@@ -83,19 +182,35 @@ private struct ActiveCallOverlayView: View {
             Spacer()
 
             VStack(spacing: 10) {
-                Text(call.remoteNumber)
+                let resolvedName = call.remoteDisplayName ?? state.displayName(for: call.remoteNumber)
+                Text(resolvedName ?? call.remoteNumber)
                     .font(.system(size: 34, weight: .semibold, design: .rounded))
                     .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
 
-                if let connectedAt = call.connectedAt {
+                if resolvedName != nil {
+                    Text(call.remoteNumber)
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+
+                if call.isOnHold {
+                    Text("通话保持中 (HOLD)")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.orange)
+                } else if let connectedAt = call.connectedAt {
                     TimelineView(.periodic(from: .now, by: 1.0)) { context in
                         let elapsed = max(0, Int(context.date.timeIntervalSince(connectedAt)))
                         Text(String(format: "%02d:%02d", elapsed / 60, elapsed % 60))
                             .font(.title3.monospacedDigit())
                             .foregroundStyle(.green)
                     }
+                } else if call.isOutgoing && call.state == .alerting {
+                    Text("对方振铃中...")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.green.opacity(0.9))
                 } else {
-                    Text(call.isOutgoing ? "正在通过一加 11 基带呼出..." : "来电振铃中...")
+                    Text(call.isOutgoing ? "正在通过 \(state.gatewayModel) 基带呼出..." : "来电振铃中...")
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.75))
                 }
@@ -104,6 +219,22 @@ private struct ActiveCallOverlayView: View {
                     Text(dtmfHistory)
                         .font(.headline.monospaced())
                         .foregroundStyle(.yellow)
+                }
+
+                if call.connectedAt != nil, let otp = recentFreshOtp {
+                    Button {
+                        for ch in otp {
+                            dtmfHistory.append(ch)
+                            state.sendDTMF(String(ch))
+                        }
+                    } label: {
+                        Label("一键按键输入最新短信验证码 \(otp)", systemImage: "number.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.blue.opacity(0.45), in: Capsule())
+                    }
                 }
             }
 
@@ -131,42 +262,88 @@ private struct ActiveCallOverlayView: View {
 
             Spacer()
 
-            HStack(spacing: 36) {
-                callControlCircle(
-                    icon: call.isMuted ? "mic.slash.fill" : "mic.fill",
-                    title: "静音",
-                    active: call.isMuted
-                ) {
-                    state.callUIManager.setMutedLocally(!call.isMuted)
+            if !call.isOutgoing && call.connectedAt == nil {
+                // Incoming call ringing in-app: present Decline + Answer side-by-side!
+                HStack(spacing: 64) {
+                    VStack(spacing: 10) {
+                        Button {
+                            state.callUIManager.hangupActiveCallLocally()
+                        } label: {
+                            Image(systemName: "phone.down.fill")
+                                .font(.title)
+                                .foregroundStyle(.white)
+                                .frame(width: 74, height: 74)
+                                .background(Color.red, in: Circle())
+                        }
+                        Text("拒接")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
+
+                    VStack(spacing: 10) {
+                        Button {
+                            state.callUIManager.answerActiveCallLocally()
+                        } label: {
+                            Image(systemName: "phone.fill")
+                                .font(.title)
+                                .foregroundStyle(.white)
+                                .frame(width: 74, height: 74)
+                                .background(Color.green, in: Circle())
+                        }
+                        Text("接听")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
+                }
+                .padding(.bottom, 42)
+            } else {
+                HStack(spacing: 24) {
+                    callControlCircle(
+                        icon: call.isMuted ? "mic.slash.fill" : "mic.fill",
+                        title: "静音",
+                        active: call.isMuted
+                    ) {
+                        state.callUIManager.setMutedLocally(!call.isMuted)
+                    }
+
+                    if call.connectedAt != nil {
+                        callControlCircle(
+                            icon: "pause.fill",
+                            title: "保持",
+                            active: call.isOnHold
+                        ) {
+                            state.callUIManager.setOnHoldLocally(!call.isOnHold)
+                        }
+                    }
+
+                    callControlCircle(
+                        icon: "circle.grid.3x3.fill",
+                        title: "拨号键盘",
+                        active: showKeypad
+                    ) {
+                        showKeypad.toggle()
+                    }
+
+                    callControlCircle(
+                        icon: call.isSpeakerOn ? "speaker.wave.3.fill" : "speaker.wave.1.fill",
+                        title: "免提",
+                        active: call.isSpeakerOn
+                    ) {
+                        state.callUIManager.setSpeakerLocally(!call.isSpeakerOn)
+                    }
                 }
 
-                callControlCircle(
-                    icon: "circle.grid.3x3.fill",
-                    title: "拨号键盘",
-                    active: showKeypad
-                ) {
-                    showKeypad.toggle()
+                Button {
+                    state.callUIManager.hangupActiveCallLocally()
+                } label: {
+                    Image(systemName: "phone.down.fill")
+                        .font(.title)
+                        .foregroundStyle(.white)
+                        .frame(width: 74, height: 74)
+                        .background(Color.red, in: Circle())
                 }
-
-                callControlCircle(
-                    icon: call.isSpeakerOn ? "speaker.wave.3.fill" : "speaker.wave.1.fill",
-                    title: "免提",
-                    active: call.isSpeakerOn
-                ) {
-                    state.callUIManager.setSpeakerLocally(!call.isSpeakerOn)
-                }
+                .padding(.bottom, 36)
             }
-
-            Button {
-                state.callUIManager.hangupActiveCallLocally()
-            } label: {
-                Image(systemName: "phone.down.fill")
-                    .font(.title)
-                    .foregroundStyle(.white)
-                    .frame(width: 74, height: 74)
-                    .background(Color.red, in: Circle())
-            }
-            .padding(.bottom, 36)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(

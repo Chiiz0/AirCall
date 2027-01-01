@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import com.cellbridge.agent.audio.AdaptiveCallAudioEngine
+import com.cellbridge.agent.config.GatewayConfig
 import com.cellbridge.agent.service.BridgeForegroundService
 import com.cellbridge.agent.telecom.DualSimTelecomController
 
@@ -55,6 +56,15 @@ class Phase0DebugReceiver : BroadcastReceiver() {
                 probeFallbackEngine?.stopCallBridge()
                 Log.i(TAG, "Stopped Phase 0 audio probe")
             }
+
+            ACTION_PHASE0_PROVISION -> {
+                val path = intent.getStringExtra("file") ?: GatewayConfig.DEFAULT_PROVISION_PATH
+                val ok = GatewayConfig(appCtx).loadFromProvisionFile(path)
+                Log.i(TAG, "ACTION_PHASE0_PROVISION path=$path applied=$ok")
+                if (ok) {
+                    BridgeForegroundService.ensureRunning(appCtx, reloadConfig = true)
+                }
+            }
         }
     }
 
@@ -63,6 +73,7 @@ class Phase0DebugReceiver : BroadcastReceiver() {
         const val ACTION_PHASE0_DIAL = "com.cellbridge.agent.ACTION_PHASE0_DIAL"
         const val ACTION_PHASE0_AUDIO_PROBE = "com.cellbridge.agent.ACTION_PHASE0_AUDIO_PROBE"
         const val ACTION_PHASE0_STOP_PROBE = "com.cellbridge.agent.ACTION_PHASE0_STOP_PROBE"
+        const val ACTION_PHASE0_PROVISION = "com.cellbridge.agent.ACTION_PHASE0_PROVISION"
 
         @Volatile
         private var probeFallbackEngine: AdaptiveCallAudioEngine? = null

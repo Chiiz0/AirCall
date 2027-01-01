@@ -33,13 +33,16 @@ public protocol CallUIEventsDelegate: AnyObject {
     func callUIAdapter(_ adapter: any CallUIAdapter, userDidEndCall uuid: UUID)
     func callUIAdapter(_ adapter: any CallUIAdapter, userDidStartOutgoingCall uuid: UUID, handle: String)
     func callUIAdapter(_ adapter: any CallUIAdapter, userDidSetMuted muted: Bool, for uuid: UUID)
+    func callUIAdapter(_ adapter: any CallUIAdapter, userDidSetHeld onHold: Bool, for uuid: UUID)
     func callUIAdapter(_ adapter: any CallUIAdapter, userDidPlayDTMF digits: String, for uuid: UUID)
     func callUIAdapter(_ adapter: any CallUIAdapter, didActivateAudioSession audioSession: AVAudioSession)
     func callUIAdapter(_ adapter: any CallUIAdapter, didDeactivateAudioSession audioSession: AVAudioSession)
+    func callUIAdapterDidReset(_ adapter: any CallUIAdapter)
 }
 
-public protocol CallUIAdapter: AnyObject {
+public protocol CallUIAdapter: AnyObject, Sendable {
     var backendName: String { get }
+    var wireModeIdentifier: String { get }
     var eventsDelegate: (any CallUIEventsDelegate)? { get set }
 
     func reportIncomingCall(
@@ -49,9 +52,18 @@ public protocol CallUIAdapter: AnyObject {
         completion: @escaping @Sendable ((any Error)?) -> Void
     )
 
-    func startOutgoingCall(uuid: UUID, calleeNumber: String, displayName: String)
+    func startOutgoingCall(
+        uuid: UUID,
+        calleeNumber: String,
+        displayName: String,
+        completion: @escaping @Sendable ((any Error)?) -> Void
+    )
+    func reportOutgoingCallConnecting(uuid: UUID)
     func reportOutgoingCallConnected(uuid: UUID)
     func reportRemoteCallEnded(uuid: UUID, isCancelledBeforeAnswer: Bool)
+    func requestLocalAnswerCall(uuid: UUID)
     func requestLocalEndCall(uuid: UUID)
     func requestSetMuted(uuid: UUID, muted: Bool)
+    func requestSetHeld(uuid: UUID, onHold: Bool)
+    func invalidate()
 }

@@ -50,6 +50,12 @@ public  final class Envelope extends
     PUSH_TOKEN_REGISTER(29),
     SYSTEM_ALERT(30),
     HEARTBEAT(31),
+    CALL_HOLD(32),
+    CALL_SHIELD_POLICY(33),
+    CALL_INTERCEPTED(34),
+    SHIELD_LOOKUP_REQUEST(35),
+    SHIELD_LOOKUP_RESPONSE(36),
+    SHIELD_INTEL_REPORT(37),
     PAYLOAD_NOT_SET(0);
     private final int value;
     private PayloadCase(int value) {
@@ -87,6 +93,12 @@ public  final class Envelope extends
         case 29: return PUSH_TOKEN_REGISTER;
         case 30: return SYSTEM_ALERT;
         case 31: return HEARTBEAT;
+        case 32: return CALL_HOLD;
+        case 33: return CALL_SHIELD_POLICY;
+        case 34: return CALL_INTERCEPTED;
+        case 35: return SHIELD_LOOKUP_REQUEST;
+        case 36: return SHIELD_LOOKUP_RESPONSE;
+        case 37: return SHIELD_INTEL_REPORT;
         case 0: return PAYLOAD_NOT_SET;
         default: return null;
       }
@@ -1552,6 +1564,318 @@ public  final class Envelope extends
    */
   private void clearHeartbeat() {
     if (payloadCase_ == 31) {
+      payloadCase_ = 0;
+      payload_ = null;
+    }
+  }
+
+  public static final int CALL_HOLD_FIELD_NUMBER = 32;
+  /**
+   * <code>.cellbridge.v1.CallHold call_hold = 32;</code>
+   */
+  @java.lang.Override
+  public boolean hasCallHold() {
+    return payloadCase_ == 32;
+  }
+  /**
+   * <code>.cellbridge.v1.CallHold call_hold = 32;</code>
+   */
+  @java.lang.Override
+  public com.cellbridge.agent.proto.v1.CallHold getCallHold() {
+    if (payloadCase_ == 32) {
+       return (com.cellbridge.agent.proto.v1.CallHold) payload_;
+    }
+    return com.cellbridge.agent.proto.v1.CallHold.getDefaultInstance();
+  }
+  /**
+   * <code>.cellbridge.v1.CallHold call_hold = 32;</code>
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void setCallHold(com.cellbridge.agent.proto.v1.CallHold value) {
+    value.getClass();  // minimal bytecode null check
+    payload_ = value;
+    payloadCase_ = 32;
+  }
+  /**
+   * <code>.cellbridge.v1.CallHold call_hold = 32;</code>
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void mergeCallHold(com.cellbridge.agent.proto.v1.CallHold value) {
+    value.getClass();  // minimal bytecode null check
+    if (payloadCase_ == 32 &&
+        payload_ != com.cellbridge.agent.proto.v1.CallHold.getDefaultInstance()) {
+      payload_ = com.cellbridge.agent.proto.v1.CallHold.newBuilder((com.cellbridge.agent.proto.v1.CallHold) payload_)
+          .mergeFrom(value).buildPartial();
+    } else {
+      payload_ = value;
+    }
+    payloadCase_ = 32;
+  }
+  /**
+   * <code>.cellbridge.v1.CallHold call_hold = 32;</code>
+   */
+  private void clearCallHold() {
+    if (payloadCase_ == 32) {
+      payloadCase_ = 0;
+      payload_ = null;
+    }
+  }
+
+  public static final int CALL_SHIELD_POLICY_FIELD_NUMBER = 33;
+  /**
+   * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 33;</code>
+   */
+  @java.lang.Override
+  public boolean hasCallShieldPolicy() {
+    return payloadCase_ == 33;
+  }
+  /**
+   * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 33;</code>
+   */
+  @java.lang.Override
+  public com.cellbridge.agent.proto.v1.CallShieldPolicy getCallShieldPolicy() {
+    if (payloadCase_ == 33) {
+       return (com.cellbridge.agent.proto.v1.CallShieldPolicy) payload_;
+    }
+    return com.cellbridge.agent.proto.v1.CallShieldPolicy.getDefaultInstance();
+  }
+  /**
+   * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 33;</code>
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void setCallShieldPolicy(com.cellbridge.agent.proto.v1.CallShieldPolicy value) {
+    value.getClass();  // minimal bytecode null check
+    payload_ = value;
+    payloadCase_ = 33;
+  }
+  /**
+   * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 33;</code>
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void mergeCallShieldPolicy(com.cellbridge.agent.proto.v1.CallShieldPolicy value) {
+    value.getClass();  // minimal bytecode null check
+    if (payloadCase_ == 33 &&
+        payload_ != com.cellbridge.agent.proto.v1.CallShieldPolicy.getDefaultInstance()) {
+      payload_ = com.cellbridge.agent.proto.v1.CallShieldPolicy.newBuilder((com.cellbridge.agent.proto.v1.CallShieldPolicy) payload_)
+          .mergeFrom(value).buildPartial();
+    } else {
+      payload_ = value;
+    }
+    payloadCase_ = 33;
+  }
+  /**
+   * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 33;</code>
+   */
+  private void clearCallShieldPolicy() {
+    if (payloadCase_ == 33) {
+      payloadCase_ = 0;
+      payload_ = null;
+    }
+  }
+
+  public static final int CALL_INTERCEPTED_FIELD_NUMBER = 34;
+  /**
+   * <code>.cellbridge.v1.CallLogEntry call_intercepted = 34;</code>
+   */
+  @java.lang.Override
+  public boolean hasCallIntercepted() {
+    return payloadCase_ == 34;
+  }
+  /**
+   * <code>.cellbridge.v1.CallLogEntry call_intercepted = 34;</code>
+   */
+  @java.lang.Override
+  public com.cellbridge.agent.proto.v1.CallLogEntry getCallIntercepted() {
+    if (payloadCase_ == 34) {
+       return (com.cellbridge.agent.proto.v1.CallLogEntry) payload_;
+    }
+    return com.cellbridge.agent.proto.v1.CallLogEntry.getDefaultInstance();
+  }
+  /**
+   * <code>.cellbridge.v1.CallLogEntry call_intercepted = 34;</code>
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void setCallIntercepted(com.cellbridge.agent.proto.v1.CallLogEntry value) {
+    value.getClass();  // minimal bytecode null check
+    payload_ = value;
+    payloadCase_ = 34;
+  }
+  /**
+   * <code>.cellbridge.v1.CallLogEntry call_intercepted = 34;</code>
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void mergeCallIntercepted(com.cellbridge.agent.proto.v1.CallLogEntry value) {
+    value.getClass();  // minimal bytecode null check
+    if (payloadCase_ == 34 &&
+        payload_ != com.cellbridge.agent.proto.v1.CallLogEntry.getDefaultInstance()) {
+      payload_ = com.cellbridge.agent.proto.v1.CallLogEntry.newBuilder((com.cellbridge.agent.proto.v1.CallLogEntry) payload_)
+          .mergeFrom(value).buildPartial();
+    } else {
+      payload_ = value;
+    }
+    payloadCase_ = 34;
+  }
+  /**
+   * <code>.cellbridge.v1.CallLogEntry call_intercepted = 34;</code>
+   */
+  private void clearCallIntercepted() {
+    if (payloadCase_ == 34) {
+      payloadCase_ = 0;
+      payload_ = null;
+    }
+  }
+
+  public static final int SHIELD_LOOKUP_REQUEST_FIELD_NUMBER = 35;
+  /**
+   * <code>.cellbridge.v1.ShieldLookupRequest shield_lookup_request = 35;</code>
+   */
+  @java.lang.Override
+  public boolean hasShieldLookupRequest() {
+    return payloadCase_ == 35;
+  }
+  /**
+   * <code>.cellbridge.v1.ShieldLookupRequest shield_lookup_request = 35;</code>
+   */
+  @java.lang.Override
+  public com.cellbridge.agent.proto.v1.ShieldLookupRequest getShieldLookupRequest() {
+    if (payloadCase_ == 35) {
+       return (com.cellbridge.agent.proto.v1.ShieldLookupRequest) payload_;
+    }
+    return com.cellbridge.agent.proto.v1.ShieldLookupRequest.getDefaultInstance();
+  }
+  /**
+   * <code>.cellbridge.v1.ShieldLookupRequest shield_lookup_request = 35;</code>
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void setShieldLookupRequest(com.cellbridge.agent.proto.v1.ShieldLookupRequest value) {
+    value.getClass();  // minimal bytecode null check
+    payload_ = value;
+    payloadCase_ = 35;
+  }
+  /**
+   * <code>.cellbridge.v1.ShieldLookupRequest shield_lookup_request = 35;</code>
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void mergeShieldLookupRequest(com.cellbridge.agent.proto.v1.ShieldLookupRequest value) {
+    value.getClass();  // minimal bytecode null check
+    if (payloadCase_ == 35 &&
+        payload_ != com.cellbridge.agent.proto.v1.ShieldLookupRequest.getDefaultInstance()) {
+      payload_ = com.cellbridge.agent.proto.v1.ShieldLookupRequest.newBuilder((com.cellbridge.agent.proto.v1.ShieldLookupRequest) payload_)
+          .mergeFrom(value).buildPartial();
+    } else {
+      payload_ = value;
+    }
+    payloadCase_ = 35;
+  }
+  /**
+   * <code>.cellbridge.v1.ShieldLookupRequest shield_lookup_request = 35;</code>
+   */
+  private void clearShieldLookupRequest() {
+    if (payloadCase_ == 35) {
+      payloadCase_ = 0;
+      payload_ = null;
+    }
+  }
+
+  public static final int SHIELD_LOOKUP_RESPONSE_FIELD_NUMBER = 36;
+  /**
+   * <code>.cellbridge.v1.ShieldLookupResponse shield_lookup_response = 36;</code>
+   */
+  @java.lang.Override
+  public boolean hasShieldLookupResponse() {
+    return payloadCase_ == 36;
+  }
+  /**
+   * <code>.cellbridge.v1.ShieldLookupResponse shield_lookup_response = 36;</code>
+   */
+  @java.lang.Override
+  public com.cellbridge.agent.proto.v1.ShieldLookupResponse getShieldLookupResponse() {
+    if (payloadCase_ == 36) {
+       return (com.cellbridge.agent.proto.v1.ShieldLookupResponse) payload_;
+    }
+    return com.cellbridge.agent.proto.v1.ShieldLookupResponse.getDefaultInstance();
+  }
+  /**
+   * <code>.cellbridge.v1.ShieldLookupResponse shield_lookup_response = 36;</code>
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void setShieldLookupResponse(com.cellbridge.agent.proto.v1.ShieldLookupResponse value) {
+    value.getClass();  // minimal bytecode null check
+    payload_ = value;
+    payloadCase_ = 36;
+  }
+  /**
+   * <code>.cellbridge.v1.ShieldLookupResponse shield_lookup_response = 36;</code>
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void mergeShieldLookupResponse(com.cellbridge.agent.proto.v1.ShieldLookupResponse value) {
+    value.getClass();  // minimal bytecode null check
+    if (payloadCase_ == 36 &&
+        payload_ != com.cellbridge.agent.proto.v1.ShieldLookupResponse.getDefaultInstance()) {
+      payload_ = com.cellbridge.agent.proto.v1.ShieldLookupResponse.newBuilder((com.cellbridge.agent.proto.v1.ShieldLookupResponse) payload_)
+          .mergeFrom(value).buildPartial();
+    } else {
+      payload_ = value;
+    }
+    payloadCase_ = 36;
+  }
+  /**
+   * <code>.cellbridge.v1.ShieldLookupResponse shield_lookup_response = 36;</code>
+   */
+  private void clearShieldLookupResponse() {
+    if (payloadCase_ == 36) {
+      payloadCase_ = 0;
+      payload_ = null;
+    }
+  }
+
+  public static final int SHIELD_INTEL_REPORT_FIELD_NUMBER = 37;
+  /**
+   * <code>.cellbridge.v1.ShieldIntelReport shield_intel_report = 37;</code>
+   */
+  @java.lang.Override
+  public boolean hasShieldIntelReport() {
+    return payloadCase_ == 37;
+  }
+  /**
+   * <code>.cellbridge.v1.ShieldIntelReport shield_intel_report = 37;</code>
+   */
+  @java.lang.Override
+  public com.cellbridge.agent.proto.v1.ShieldIntelReport getShieldIntelReport() {
+    if (payloadCase_ == 37) {
+       return (com.cellbridge.agent.proto.v1.ShieldIntelReport) payload_;
+    }
+    return com.cellbridge.agent.proto.v1.ShieldIntelReport.getDefaultInstance();
+  }
+  /**
+   * <code>.cellbridge.v1.ShieldIntelReport shield_intel_report = 37;</code>
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void setShieldIntelReport(com.cellbridge.agent.proto.v1.ShieldIntelReport value) {
+    value.getClass();  // minimal bytecode null check
+    payload_ = value;
+    payloadCase_ = 37;
+  }
+  /**
+   * <code>.cellbridge.v1.ShieldIntelReport shield_intel_report = 37;</code>
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void mergeShieldIntelReport(com.cellbridge.agent.proto.v1.ShieldIntelReport value) {
+    value.getClass();  // minimal bytecode null check
+    if (payloadCase_ == 37 &&
+        payload_ != com.cellbridge.agent.proto.v1.ShieldIntelReport.getDefaultInstance()) {
+      payload_ = com.cellbridge.agent.proto.v1.ShieldIntelReport.newBuilder((com.cellbridge.agent.proto.v1.ShieldIntelReport) payload_)
+          .mergeFrom(value).buildPartial();
+    } else {
+      payload_ = value;
+    }
+    payloadCase_ = 37;
+  }
+  /**
+   * <code>.cellbridge.v1.ShieldIntelReport shield_intel_report = 37;</code>
+   */
+  private void clearShieldIntelReport() {
+    if (payloadCase_ == 37) {
       payloadCase_ = 0;
       payload_ = null;
     }
@@ -3045,6 +3369,294 @@ public  final class Envelope extends
       return this;
     }
 
+    /**
+     * <code>.cellbridge.v1.CallHold call_hold = 32;</code>
+     */
+    @java.lang.Override
+    public boolean hasCallHold() {
+      return instance.hasCallHold();
+    }
+    /**
+     * <code>.cellbridge.v1.CallHold call_hold = 32;</code>
+     */
+    @java.lang.Override
+    public com.cellbridge.agent.proto.v1.CallHold getCallHold() {
+      return instance.getCallHold();
+    }
+    /**
+     * <code>.cellbridge.v1.CallHold call_hold = 32;</code>
+     */
+    public Builder setCallHold(com.cellbridge.agent.proto.v1.CallHold value) {
+      copyOnWrite();
+      instance.setCallHold(value);
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.CallHold call_hold = 32;</code>
+     */
+    public Builder setCallHold(
+        com.cellbridge.agent.proto.v1.CallHold.Builder builderForValue) {
+      copyOnWrite();
+      instance.setCallHold(builderForValue.build());
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.CallHold call_hold = 32;</code>
+     */
+    public Builder mergeCallHold(com.cellbridge.agent.proto.v1.CallHold value) {
+      copyOnWrite();
+      instance.mergeCallHold(value);
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.CallHold call_hold = 32;</code>
+     */
+    public Builder clearCallHold() {
+      copyOnWrite();
+      instance.clearCallHold();
+      return this;
+    }
+
+    /**
+     * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 33;</code>
+     */
+    @java.lang.Override
+    public boolean hasCallShieldPolicy() {
+      return instance.hasCallShieldPolicy();
+    }
+    /**
+     * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 33;</code>
+     */
+    @java.lang.Override
+    public com.cellbridge.agent.proto.v1.CallShieldPolicy getCallShieldPolicy() {
+      return instance.getCallShieldPolicy();
+    }
+    /**
+     * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 33;</code>
+     */
+    public Builder setCallShieldPolicy(com.cellbridge.agent.proto.v1.CallShieldPolicy value) {
+      copyOnWrite();
+      instance.setCallShieldPolicy(value);
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 33;</code>
+     */
+    public Builder setCallShieldPolicy(
+        com.cellbridge.agent.proto.v1.CallShieldPolicy.Builder builderForValue) {
+      copyOnWrite();
+      instance.setCallShieldPolicy(builderForValue.build());
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 33;</code>
+     */
+    public Builder mergeCallShieldPolicy(com.cellbridge.agent.proto.v1.CallShieldPolicy value) {
+      copyOnWrite();
+      instance.mergeCallShieldPolicy(value);
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 33;</code>
+     */
+    public Builder clearCallShieldPolicy() {
+      copyOnWrite();
+      instance.clearCallShieldPolicy();
+      return this;
+    }
+
+    /**
+     * <code>.cellbridge.v1.CallLogEntry call_intercepted = 34;</code>
+     */
+    @java.lang.Override
+    public boolean hasCallIntercepted() {
+      return instance.hasCallIntercepted();
+    }
+    /**
+     * <code>.cellbridge.v1.CallLogEntry call_intercepted = 34;</code>
+     */
+    @java.lang.Override
+    public com.cellbridge.agent.proto.v1.CallLogEntry getCallIntercepted() {
+      return instance.getCallIntercepted();
+    }
+    /**
+     * <code>.cellbridge.v1.CallLogEntry call_intercepted = 34;</code>
+     */
+    public Builder setCallIntercepted(com.cellbridge.agent.proto.v1.CallLogEntry value) {
+      copyOnWrite();
+      instance.setCallIntercepted(value);
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.CallLogEntry call_intercepted = 34;</code>
+     */
+    public Builder setCallIntercepted(
+        com.cellbridge.agent.proto.v1.CallLogEntry.Builder builderForValue) {
+      copyOnWrite();
+      instance.setCallIntercepted(builderForValue.build());
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.CallLogEntry call_intercepted = 34;</code>
+     */
+    public Builder mergeCallIntercepted(com.cellbridge.agent.proto.v1.CallLogEntry value) {
+      copyOnWrite();
+      instance.mergeCallIntercepted(value);
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.CallLogEntry call_intercepted = 34;</code>
+     */
+    public Builder clearCallIntercepted() {
+      copyOnWrite();
+      instance.clearCallIntercepted();
+      return this;
+    }
+
+    /**
+     * <code>.cellbridge.v1.ShieldLookupRequest shield_lookup_request = 35;</code>
+     */
+    @java.lang.Override
+    public boolean hasShieldLookupRequest() {
+      return instance.hasShieldLookupRequest();
+    }
+    /**
+     * <code>.cellbridge.v1.ShieldLookupRequest shield_lookup_request = 35;</code>
+     */
+    @java.lang.Override
+    public com.cellbridge.agent.proto.v1.ShieldLookupRequest getShieldLookupRequest() {
+      return instance.getShieldLookupRequest();
+    }
+    /**
+     * <code>.cellbridge.v1.ShieldLookupRequest shield_lookup_request = 35;</code>
+     */
+    public Builder setShieldLookupRequest(com.cellbridge.agent.proto.v1.ShieldLookupRequest value) {
+      copyOnWrite();
+      instance.setShieldLookupRequest(value);
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.ShieldLookupRequest shield_lookup_request = 35;</code>
+     */
+    public Builder setShieldLookupRequest(
+        com.cellbridge.agent.proto.v1.ShieldLookupRequest.Builder builderForValue) {
+      copyOnWrite();
+      instance.setShieldLookupRequest(builderForValue.build());
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.ShieldLookupRequest shield_lookup_request = 35;</code>
+     */
+    public Builder mergeShieldLookupRequest(com.cellbridge.agent.proto.v1.ShieldLookupRequest value) {
+      copyOnWrite();
+      instance.mergeShieldLookupRequest(value);
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.ShieldLookupRequest shield_lookup_request = 35;</code>
+     */
+    public Builder clearShieldLookupRequest() {
+      copyOnWrite();
+      instance.clearShieldLookupRequest();
+      return this;
+    }
+
+    /**
+     * <code>.cellbridge.v1.ShieldLookupResponse shield_lookup_response = 36;</code>
+     */
+    @java.lang.Override
+    public boolean hasShieldLookupResponse() {
+      return instance.hasShieldLookupResponse();
+    }
+    /**
+     * <code>.cellbridge.v1.ShieldLookupResponse shield_lookup_response = 36;</code>
+     */
+    @java.lang.Override
+    public com.cellbridge.agent.proto.v1.ShieldLookupResponse getShieldLookupResponse() {
+      return instance.getShieldLookupResponse();
+    }
+    /**
+     * <code>.cellbridge.v1.ShieldLookupResponse shield_lookup_response = 36;</code>
+     */
+    public Builder setShieldLookupResponse(com.cellbridge.agent.proto.v1.ShieldLookupResponse value) {
+      copyOnWrite();
+      instance.setShieldLookupResponse(value);
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.ShieldLookupResponse shield_lookup_response = 36;</code>
+     */
+    public Builder setShieldLookupResponse(
+        com.cellbridge.agent.proto.v1.ShieldLookupResponse.Builder builderForValue) {
+      copyOnWrite();
+      instance.setShieldLookupResponse(builderForValue.build());
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.ShieldLookupResponse shield_lookup_response = 36;</code>
+     */
+    public Builder mergeShieldLookupResponse(com.cellbridge.agent.proto.v1.ShieldLookupResponse value) {
+      copyOnWrite();
+      instance.mergeShieldLookupResponse(value);
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.ShieldLookupResponse shield_lookup_response = 36;</code>
+     */
+    public Builder clearShieldLookupResponse() {
+      copyOnWrite();
+      instance.clearShieldLookupResponse();
+      return this;
+    }
+
+    /**
+     * <code>.cellbridge.v1.ShieldIntelReport shield_intel_report = 37;</code>
+     */
+    @java.lang.Override
+    public boolean hasShieldIntelReport() {
+      return instance.hasShieldIntelReport();
+    }
+    /**
+     * <code>.cellbridge.v1.ShieldIntelReport shield_intel_report = 37;</code>
+     */
+    @java.lang.Override
+    public com.cellbridge.agent.proto.v1.ShieldIntelReport getShieldIntelReport() {
+      return instance.getShieldIntelReport();
+    }
+    /**
+     * <code>.cellbridge.v1.ShieldIntelReport shield_intel_report = 37;</code>
+     */
+    public Builder setShieldIntelReport(com.cellbridge.agent.proto.v1.ShieldIntelReport value) {
+      copyOnWrite();
+      instance.setShieldIntelReport(value);
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.ShieldIntelReport shield_intel_report = 37;</code>
+     */
+    public Builder setShieldIntelReport(
+        com.cellbridge.agent.proto.v1.ShieldIntelReport.Builder builderForValue) {
+      copyOnWrite();
+      instance.setShieldIntelReport(builderForValue.build());
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.ShieldIntelReport shield_intel_report = 37;</code>
+     */
+    public Builder mergeShieldIntelReport(com.cellbridge.agent.proto.v1.ShieldIntelReport value) {
+      copyOnWrite();
+      instance.mergeShieldIntelReport(value);
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.ShieldIntelReport shield_intel_report = 37;</code>
+     */
+    public Builder clearShieldIntelReport() {
+      copyOnWrite();
+      instance.clearShieldIntelReport();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:cellbridge.v1.Envelope)
   }
   @java.lang.Override
@@ -3092,14 +3704,20 @@ public  final class Envelope extends
             com.cellbridge.agent.proto.v1.PushTokenRegister.class,
             com.cellbridge.agent.proto.v1.SystemAlert.class,
             com.cellbridge.agent.proto.v1.Heartbeat.class,
+            com.cellbridge.agent.proto.v1.CallHold.class,
+            com.cellbridge.agent.proto.v1.CallShieldPolicy.class,
+            com.cellbridge.agent.proto.v1.CallLogEntry.class,
+            com.cellbridge.agent.proto.v1.ShieldLookupRequest.class,
+            com.cellbridge.agent.proto.v1.ShieldLookupResponse.class,
+            com.cellbridge.agent.proto.v1.ShieldIntelReport.class,
           };
           java.lang.String info =
-              "\u0000\u001d\u0001\u0000\u0001\u001f\u001d\u0000\u0000\u0000\u0001\u0003\u0002\u0003" +
-              "\u0003\u0208\u0004\u0208\u0005\u0002\u0006\f\u0007\u0208\n<\u0000\u000b<\u0000\f" +
-              "<\u0000\r<\u0000\u000e<\u0000\u000f<\u0000\u0010<\u0000\u0011<\u0000\u0012<\u0000" +
-              "\u0013<\u0000\u0014<\u0000\u0015<\u0000\u0016<\u0000\u0017<\u0000\u0018<\u0000\u0019" +
-              "<\u0000\u001a<\u0000\u001b<\u0000\u001c<\u0000\u001d<\u0000\u001e<\u0000\u001f<\u0000" +
-              "";
+              "\u0000#\u0001\u0000\u0001%#\u0000\u0000\u0000\u0001\u0003\u0002\u0003\u0003\u0208" +
+              "\u0004\u0208\u0005\u0002\u0006\f\u0007\u0208\n<\u0000\u000b<\u0000\f<\u0000\r<\u0000" +
+              "\u000e<\u0000\u000f<\u0000\u0010<\u0000\u0011<\u0000\u0012<\u0000\u0013<\u0000\u0014" +
+              "<\u0000\u0015<\u0000\u0016<\u0000\u0017<\u0000\u0018<\u0000\u0019<\u0000\u001a<\u0000" +
+              "\u001b<\u0000\u001c<\u0000\u001d<\u0000\u001e<\u0000\u001f<\u0000 <\u0000!<\u0000" +
+              "\"<\u0000#<\u0000$<\u0000%<\u0000";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

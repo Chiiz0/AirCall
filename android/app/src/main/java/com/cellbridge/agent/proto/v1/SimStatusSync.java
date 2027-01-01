@@ -217,7 +217,7 @@ public  final class SimStatusSync extends
   private java.lang.String deviceModel_;
   /**
    * <pre>
-   * "PHB110"
+   * e.g. "OnePlus PHB110", "Pixel 8 Pro", "Xiaomi 14"
    * </pre>
    *
    * <code>string device_model = 4;</code>
@@ -229,7 +229,7 @@ public  final class SimStatusSync extends
   }
   /**
    * <pre>
-   * "PHB110"
+   * e.g. "OnePlus PHB110", "Pixel 8 Pro", "Xiaomi 14"
    * </pre>
    *
    * <code>string device_model = 4;</code>
@@ -242,7 +242,7 @@ public  final class SimStatusSync extends
   }
   /**
    * <pre>
-   * "PHB110"
+   * e.g. "OnePlus PHB110", "Pixel 8 Pro", "Xiaomi 14"
    * </pre>
    *
    * <code>string device_model = 4;</code>
@@ -257,7 +257,7 @@ public  final class SimStatusSync extends
   }
   /**
    * <pre>
-   * "PHB110"
+   * e.g. "OnePlus PHB110", "Pixel 8 Pro", "Xiaomi 14"
    * </pre>
    *
    * <code>string device_model = 4;</code>
@@ -268,7 +268,7 @@ public  final class SimStatusSync extends
   }
   /**
    * <pre>
-   * "PHB110"
+   * e.g. "OnePlus PHB110", "Pixel 8 Pro", "Xiaomi 14"
    * </pre>
    *
    * <code>string device_model = 4;</code>
@@ -285,7 +285,7 @@ public  final class SimStatusSync extends
   private java.lang.String osVersion_;
   /**
    * <pre>
-   * ColorOS / Android build display
+   * Android release + ROM family + SoC summary
    * </pre>
    *
    * <code>string os_version = 5;</code>
@@ -297,7 +297,7 @@ public  final class SimStatusSync extends
   }
   /**
    * <pre>
-   * ColorOS / Android build display
+   * Android release + ROM family + SoC summary
    * </pre>
    *
    * <code>string os_version = 5;</code>
@@ -310,7 +310,7 @@ public  final class SimStatusSync extends
   }
   /**
    * <pre>
-   * ColorOS / Android build display
+   * Android release + ROM family + SoC summary
    * </pre>
    *
    * <code>string os_version = 5;</code>
@@ -325,7 +325,7 @@ public  final class SimStatusSync extends
   }
   /**
    * <pre>
-   * ColorOS / Android build display
+   * Android release + ROM family + SoC summary
    * </pre>
    *
    * <code>string os_version = 5;</code>
@@ -336,7 +336,7 @@ public  final class SimStatusSync extends
   }
   /**
    * <pre>
-   * ColorOS / Android build display
+   * Android release + ROM family + SoC summary
    * </pre>
    *
    * <code>string os_version = 5;</code>
@@ -696,7 +696,7 @@ public  final class SimStatusSync extends
 
     /**
      * <pre>
-     * "PHB110"
+     * e.g. "OnePlus PHB110", "Pixel 8 Pro", "Xiaomi 14"
      * </pre>
      *
      * <code>string device_model = 4;</code>
@@ -708,7 +708,7 @@ public  final class SimStatusSync extends
     }
     /**
      * <pre>
-     * "PHB110"
+     * e.g. "OnePlus PHB110", "Pixel 8 Pro", "Xiaomi 14"
      * </pre>
      *
      * <code>string device_model = 4;</code>
@@ -721,7 +721,7 @@ public  final class SimStatusSync extends
     }
     /**
      * <pre>
-     * "PHB110"
+     * e.g. "OnePlus PHB110", "Pixel 8 Pro", "Xiaomi 14"
      * </pre>
      *
      * <code>string device_model = 4;</code>
@@ -736,7 +736,7 @@ public  final class SimStatusSync extends
     }
     /**
      * <pre>
-     * "PHB110"
+     * e.g. "OnePlus PHB110", "Pixel 8 Pro", "Xiaomi 14"
      * </pre>
      *
      * <code>string device_model = 4;</code>
@@ -749,7 +749,7 @@ public  final class SimStatusSync extends
     }
     /**
      * <pre>
-     * "PHB110"
+     * e.g. "OnePlus PHB110", "Pixel 8 Pro", "Xiaomi 14"
      * </pre>
      *
      * <code>string device_model = 4;</code>
@@ -765,7 +765,7 @@ public  final class SimStatusSync extends
 
     /**
      * <pre>
-     * ColorOS / Android build display
+     * Android release + ROM family + SoC summary
      * </pre>
      *
      * <code>string os_version = 5;</code>
@@ -777,7 +777,7 @@ public  final class SimStatusSync extends
     }
     /**
      * <pre>
-     * ColorOS / Android build display
+     * Android release + ROM family + SoC summary
      * </pre>
      *
      * <code>string os_version = 5;</code>
@@ -790,7 +790,7 @@ public  final class SimStatusSync extends
     }
     /**
      * <pre>
-     * ColorOS / Android build display
+     * Android release + ROM family + SoC summary
      * </pre>
      *
      * <code>string os_version = 5;</code>
@@ -805,7 +805,7 @@ public  final class SimStatusSync extends
     }
     /**
      * <pre>
-     * ColorOS / Android build display
+     * Android release + ROM family + SoC summary
      * </pre>
      *
      * <code>string os_version = 5;</code>
@@ -818,7 +818,7 @@ public  final class SimStatusSync extends
     }
     /**
      * <pre>
-     * ColorOS / Android build display
+     * Android release + ROM family + SoC summary
      * </pre>
      *
      * <code>string os_version = 5;</code>

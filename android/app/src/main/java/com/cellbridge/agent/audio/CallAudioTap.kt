@@ -16,6 +16,8 @@ interface CallAudioTap {
     val strategyName: String
     val sampleRateHz: Int
     val isRunning: Boolean
+    val consecutiveReadErrors: Int
+        get() = 0
 
     /**
      * Starts full-duplex 20ms PCM16 mono capture (baseband RX -> [onDownlinkFrame])
@@ -35,8 +37,8 @@ interface CallAudioTap {
 }
 
 /**
- * Pure Kotlin PCM16 & RIFF WAV utilities used by WebRTC 20ms framing, Phase 0 ADB WAV verification,
- * and Phase 3 remote audio loopback diagnostics.
+ * Pure Kotlin PCM16 & RIFF WAV utilities used by WebRTC 20ms framing, 16kHz <-> 48kHz resampling,
+ * Phase 0 ADB WAV verification, and Phase 3 remote audio loopback diagnostics.
  */
 object WavPcmToolkit {
 
@@ -46,6 +48,54 @@ object WavPcmToolkit {
      * Exact byte size of one 20ms mono 16-bit PCM frame (e.g. 1920 bytes @ 48kHz, 640 bytes @ 16kHz).
      */
     fun frameBytesForRate(sampleRateHz: Int): Int = (sampleRateHz / (1000 / FRAME_DURATION_MS)) * 2
+
+    /**
+     * Resamples mono 16-bit little-endian PCM between arbitrary sample rates (e.g. 16000Hz <-> 48000Hz)
+     * with anti-aliased averaging on decimation and linear interpolation on upsampling.
+     */
+    fun resamplePcm16Mono(pcm16Le: ByteArray, srcRateHz: Int, dstRateHz: Int): ByteArray {
+        if (srcRateHz <= 0 || dstRateHz <= 0 || srcRateHz == dstRateHz || pcm16Le.size < 2) {
+            return pcm16Le
+        }
+        val inSamples = pcm16Le.size / 2
+        val outSamples = ((inSamples.toLong() * dstRateHz) / srcRateHz).toInt().coerceAtLeast(1)
+        val srcBuf = ByteBuffer.wrap(pcm16Le).order(ByteOrder.LITTLE_ENDIAN)
+        val samples = ShortArray(inSamples) { srcBuf.short }
+        val outBuf = ByteBuffer.allocate(outSamples * 2).order(ByteOrder.LITTLE_ENDIAN)
+
+        if (dstRateHz < srcRateHz && srcRateHz % dstRateHz == 0) {
+            // Exact integer decimation (e.g. 48000 -> 16000 = 3:1 box filter)
+            val factor = srcRateHz / dstRateHz
+            for (i in 0 until outSamples) {
+                val start = i * factor
+                var acc = 0
+                var count = 0
+                for (k in 0 until factor) {
+                    val idx = start + k
+                    if (idx < inSamples) {
+                        acc += samples[idx].toInt()
+                        count++
+                    }
+                }
+                val avg = if (count > 0) (acc / count) else 0
+                outBuf.putShort(avg.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+            }
+        } else {
+            // Linear interpolation (e.g. 16000 -> 48000 = 1:3 smooth upsampling)
+            val ratio = srcRateHz.toDouble() / dstRateHz.toDouble()
+            for (i in 0 until outSamples) {
+                val srcPos = i * ratio
+                val idx0 = srcPos.toInt().coerceIn(0, inSamples - 1)
+                val idx1 = (idx0 + 1).coerceIn(0, inSamples - 1)
+                val frac = srcPos - idx0
+                val interpolated = samples[idx0] * (1.0 - frac) + samples[idx1] * frac
+                outBuf.putShort(
+                    interpolated.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                )
+            }
+        }
+        return outBuf.array()
+    }
 
     /**
      * Computes normalized RMS amplitude in [0.0, 1.0] for a little-endian PCM16 frame.
@@ -89,35 +139,61 @@ object WavPcmToolkit {
     }
 
     /**
-     * Reads mono 16-bit PCM payload from a standard 44-byte RIFF WAV file, chunked into 20ms frames.
+     * Reads 16-bit PCM payload from a RIFF WAV file, downmixing stereo if needed and resampling to
+     * [targetSampleRateHz] before slicing into exact 20ms mono frames.
      */
     fun readWavFrames(file: File, targetSampleRateHz: Int): List<ByteArray> {
         if (!file.exists() || file.length() <= 44L) return emptyList()
         val raw = file.readBytes()
-        // Locate "data" chunk dynamically in case optional chunks (LIST/JUNK) precede it.
         var offset = 12
+        var wavSampleRate = targetSampleRateHz
+        var wavChannels = 1
         var dataStart = 44
-        var dataLen = raw.size - 44
+        var dataLen = (raw.size - 44).coerceAtLeast(0)
+
         while (offset + 8 <= raw.size) {
             val id = String(raw, offset, 4, Charsets.US_ASCII)
             val chunkSize = ByteBuffer.wrap(raw, offset + 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
-            if (id == "data" && chunkSize >= 0 && offset + 8 <= raw.size) {
+            if (chunkSize < 0) break
+            if (id == "fmt " && chunkSize >= 16 && offset + 24 <= raw.size) {
+                val fmtBuf = ByteBuffer.wrap(raw, offset + 8, 16).order(ByteOrder.LITTLE_ENDIAN)
+                fmtBuf.short // audioFormat
+                wavChannels = fmtBuf.short.toInt().coerceAtLeast(1)
+                wavSampleRate = fmtBuf.int.takeIf { it > 0 } ?: targetSampleRateHz
+            } else if (id == "data" && offset + 8 <= raw.size) {
                 dataStart = offset + 8
                 dataLen = chunkSize.coerceAtMost(raw.size - dataStart)
                 break
             }
-            if (chunkSize < 0) break
             offset += 8 + chunkSize + (chunkSize and 1)
         }
 
-        val frameBytes = frameBytesForRate(targetSampleRateHz)
-        val frames = ArrayList<ByteArray>((dataLen / frameBytes) + 1)
-        var pos = dataStart
         val end = (dataStart + dataLen).coerceAtMost(raw.size)
-        while (pos < end) {
+        val rawPcm = raw.copyOfRange(dataStart, end)
+        val monoPcm = if (wavChannels <= 1) {
+            rawPcm
+        } else {
+            val frameCount = rawPcm.size / (wavChannels * 2)
+            val inBuf = ByteBuffer.wrap(rawPcm).order(ByteOrder.LITTLE_ENDIAN)
+            val outBuf = ByteBuffer.allocate(frameCount * 2).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until frameCount) {
+                var sum = 0
+                for (ch in 0 until wavChannels) {
+                    sum += inBuf.short.toInt()
+                }
+                outBuf.putShort((sum / wavChannels).toShort())
+            }
+            outBuf.array()
+        }
+        val resampled = resamplePcm16Mono(monoPcm, wavSampleRate, targetSampleRateHz)
+
+        val frameBytes = frameBytesForRate(targetSampleRateHz)
+        val frames = ArrayList<ByteArray>((resampled.size / frameBytes) + 1)
+        var pos = 0
+        while (pos < resampled.size) {
             val frame = ByteArray(frameBytes)
-            val toCopy = (end - pos).coerceAtMost(frameBytes)
-            System.arraycopy(raw, pos, frame, 0, toCopy)
+            val toCopy = (resampled.size - pos).coerceAtMost(frameBytes)
+            System.arraycopy(resampled, pos, frame, 0, toCopy)
             frames.add(frame)
             pos += toCopy
         }

@@ -36,12 +36,17 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
     private var uplinkTrack: AudioTrack? = null
     private var captureThread: Thread? = null
     private var wasVoiceStreamMutedByUs: Boolean = false
+    private var wasMicMutedByUs: Boolean = false
+
+    @Volatile
+    override var consecutiveReadErrors: Int = 0
+        private set
 
     @SuppressLint("MissingPermission")
     override fun start(sampleRateHz: Int, onDownlinkFrame: (ByteArray) -> Unit): Boolean {
         if (running.get()) return true
 
-        val candidateRates = listOf(sampleRateHz, 48000, 16000).distinct()
+        val candidateRates = listOf(sampleRateHz, 48000, 32000, 16000, 8000).distinct()
         for (rate in candidateRates) {
             if (tryStart(rate, onDownlinkFrame)) {
                 return true
@@ -62,8 +67,8 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
                 .getDevices(AudioManager.GET_DEVICES_INPUTS)
                 .firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY }
 
-            if (telephonyOut == null && telephonyIn == null) {
-                Log.w(TAG, "No TYPE_TELEPHONY audio endpoints enumerated")
+            if (telephonyOut == null) {
+                Log.w(TAG, "No TYPE_TELEPHONY output endpoint enumerated; refusing speaker leak")
                 return false
             }
 
@@ -80,19 +85,43 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(frameBytes * 4)
 
-            val record = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_DOWNLINK,
-                rate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minRecBuf
-            )
-            if (record.state != AudioRecord.STATE_INITIALIZED) {
-                record.release()
-                return false
+            // Try VOICE_DOWNLINK first, then VOICE_CALL (for Xiaomi/Samsung/MTK HALs); only allow VOICE_RECOGNITION when bound to telephonyIn.
+            val candidateSources = buildList {
+                add(MediaRecorder.AudioSource.VOICE_DOWNLINK)
+                add(MediaRecorder.AudioSource.VOICE_CALL)
+                if (telephonyIn != null) {
+                    add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                }
             }
-            if (telephonyIn != null) {
-                record.setPreferredDevice(telephonyIn)
+            var record: AudioRecord? = null
+            for (src in candidateSources) {
+                val candidate = runCatching {
+                    AudioRecord(
+                        src,
+                        rate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        minRecBuf
+                    )
+                }.getOrNull()
+                if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                    if (telephonyIn != null) {
+                        runCatching { candidate.setPreferredDevice(telephonyIn) }
+                    }
+                    val startedOk = runCatching {
+                        candidate.startRecording()
+                        candidate.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                    }.getOrDefault(false)
+                    if (startedOk) {
+                        record = candidate
+                        break
+                    }
+                    runCatching { candidate.stop() }
+                }
+                candidate?.release()
+            }
+            if (record == null) {
+                return false
             }
 
             val track = AudioTrack.Builder()
@@ -115,13 +144,12 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
                 .build()
 
             if (track.state != AudioTrack.STATE_INITIALIZED) {
+                runCatching { record.stop() }
                 record.release()
                 track.release()
                 return false
             }
-            if (telephonyOut != null) {
-                track.setPreferredDevice(telephonyOut)
-            }
+            track.setPreferredDevice(telephonyOut)
 
             if (!audioManager.isStreamMute(AudioManager.STREAM_VOICE_CALL)) {
                 audioManager.adjustStreamVolume(
@@ -131,13 +159,19 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
                 )
                 wasVoiceStreamMutedByUs = true
             }
+            if (!audioManager.isMicrophoneMute) {
+                runCatching {
+                    audioManager.isMicrophoneMute = true
+                    wasMicMutedByUs = true
+                }
+            }
 
-            record.startRecording()
             track.play()
 
             this.sampleRateHz = rate
             this.downlinkRecord = record
             this.uplinkTrack = track
+            this.consecutiveReadErrors = 0
             running.set(true)
 
             captureThread = thread(start = true, name = "CellBridge-Telephony-RX") {
@@ -147,11 +181,18 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
                     var offset = 0
                     while (offset < frameBytes && running.get()) {
                         val n = record.read(frameBuf, offset, frameBytes - offset)
-                        if (n <= 0) break
+                        if (n <= 0) {
+                            consecutiveReadErrors++
+                            break
+                        }
+                        consecutiveReadErrors = 0
                         offset += n
                     }
                     if (offset == frameBytes && running.get()) {
                         onDownlinkFrame(frameBuf.copyOf())
+                    } else if (running.get()) {
+                        if (consecutiveReadErrors >= 50) break
+                        runCatching { Thread.sleep(5L) }
                     }
                 }
             }
@@ -173,24 +214,23 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
 
     override fun stop() {
         running.set(false)
+        // Stop native AudioRecord/AudioTrack BEFORE joining captureThread so blocked JNI read/write unblocks in 0ms!
+        runCatching { downlinkRecord?.stop() }
+        runCatching {
+            uplinkTrack?.pause()
+            uplinkTrack?.flush()
+            uplinkTrack?.stop()
+        }
         try {
             captureThread?.join(400)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         } finally {
             captureThread = null
-            runCatching {
-                downlinkRecord?.stop()
-                downlinkRecord?.release()
-            }
+            runCatching { downlinkRecord?.release() }
             downlinkRecord = null
 
-            runCatching {
-                uplinkTrack?.pause()
-                uplinkTrack?.flush()
-                uplinkTrack?.stop()
-                uplinkTrack?.release()
-            }
+            runCatching { uplinkTrack?.release() }
             uplinkTrack = null
 
             if (wasVoiceStreamMutedByUs) {
@@ -201,6 +241,12 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
                         AudioManager.ADJUST_UNMUTE,
                         0
                     )
+                }
+            }
+            if (wasMicMutedByUs) {
+                wasMicMutedByUs = false
+                runCatching {
+                    audioManager.isMicrophoneMute = false
                 }
             }
         }

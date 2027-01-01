@@ -333,5 +333,71 @@ public interface EnvelopeOrBuilder extends
    */
   com.cellbridge.agent.proto.v1.Heartbeat getHeartbeat();
 
+  /**
+   * <code>.cellbridge.v1.CallHold call_hold = 32;</code>
+   * @return Whether the callHold field is set.
+   */
+  boolean hasCallHold();
+  /**
+   * <code>.cellbridge.v1.CallHold call_hold = 32;</code>
+   * @return The callHold.
+   */
+  com.cellbridge.agent.proto.v1.CallHold getCallHold();
+
+  /**
+   * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 33;</code>
+   * @return Whether the callShieldPolicy field is set.
+   */
+  boolean hasCallShieldPolicy();
+  /**
+   * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 33;</code>
+   * @return The callShieldPolicy.
+   */
+  com.cellbridge.agent.proto.v1.CallShieldPolicy getCallShieldPolicy();
+
+  /**
+   * <code>.cellbridge.v1.CallLogEntry call_intercepted = 34;</code>
+   * @return Whether the callIntercepted field is set.
+   */
+  boolean hasCallIntercepted();
+  /**
+   * <code>.cellbridge.v1.CallLogEntry call_intercepted = 34;</code>
+   * @return The callIntercepted.
+   */
+  com.cellbridge.agent.proto.v1.CallLogEntry getCallIntercepted();
+
+  /**
+   * <code>.cellbridge.v1.ShieldLookupRequest shield_lookup_request = 35;</code>
+   * @return Whether the shieldLookupRequest field is set.
+   */
+  boolean hasShieldLookupRequest();
+  /**
+   * <code>.cellbridge.v1.ShieldLookupRequest shield_lookup_request = 35;</code>
+   * @return The shieldLookupRequest.
+   */
+  com.cellbridge.agent.proto.v1.ShieldLookupRequest getShieldLookupRequest();
+
+  /**
+   * <code>.cellbridge.v1.ShieldLookupResponse shield_lookup_response = 36;</code>
+   * @return Whether the shieldLookupResponse field is set.
+   */
+  boolean hasShieldLookupResponse();
+  /**
+   * <code>.cellbridge.v1.ShieldLookupResponse shield_lookup_response = 36;</code>
+   * @return The shieldLookupResponse.
+   */
+  com.cellbridge.agent.proto.v1.ShieldLookupResponse getShieldLookupResponse();
+
+  /**
+   * <code>.cellbridge.v1.ShieldIntelReport shield_intel_report = 37;</code>
+   * @return Whether the shieldIntelReport field is set.
+   */
+  boolean hasShieldIntelReport();
+  /**
+   * <code>.cellbridge.v1.ShieldIntelReport shield_intel_report = 37;</code>
+   * @return The shieldIntelReport.
+   */
+  com.cellbridge.agent.proto.v1.ShieldIntelReport getShieldIntelReport();
+
   public com.cellbridge.agent.proto.v1.Envelope.PayloadCase getPayloadCase();
 }

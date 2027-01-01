@@ -52,16 +52,29 @@ public final class VoIPPushManager: NSObject, PKPushRegistryDelegate, @unchecked
         let dict = payload.dictionaryPayload
         let voipDict = dict["cellbridge_voip"] as? [String: Any]
 
-        let callID = (voipDict?["call_id"] as? String)
+        // Prefer end-to-end AES-256-GCM encrypted VoIP payload (`encrypted_voip`, used by Official App Store Push Relay
+        // and E2EE direct mode); fall back seamlessly to `cellbridge_voip` or placeholder while honoring synchronous report!
+        let decryptedVoIP: DecryptedVoIPPayload? = {
+            guard let encB64 = dict["encrypted_voip"] as? String,
+                  !encB64.isEmpty,
+                  let keyData = SharedKeychain.loadSMSKeyData() else {
+                return nil
+            }
+            return try? SmsCrypto.decryptVoIP(combinedBase64: encB64, keyData: keyData)
+        }()
+
+        let callID = decryptedVoIP?.call_id
+            ?? (voipDict?["call_id"] as? String)
             ?? (dict["call_id"] as? String)
             ?? UUID().uuidString.lowercased()
-        let callerNumber = (voipDict?["caller_number"] as? String)
+        let callerNumber = decryptedVoIP?.caller_number
+            ?? (voipDict?["caller_number"] as? String)
             ?? (dict["caller_number"] as? String)
-            ?? "未知号码"
-        let callerName = voipDict?["caller_name"] as? String
-        let simLabel = (voipDict?["sim_label"] as? String) ?? "SIM1"
-        let subID = Int32((voipDict?["sub_id"] as? Int) ?? 1)
-        let sdpOffer = voipDict?["sdp_offer"] as? String
+            ?? ((dict["encrypted_voip"] != nil) ? "加密来电" : "未知号码")
+        let callerName = decryptedVoIP?.caller_name ?? (voipDict?["caller_name"] as? String)
+        let simLabel = decryptedVoIP?.sim_label ?? (voipDict?["sim_label"] as? String) ?? "SIM1"
+        let subID = decryptedVoIP?.sub_id ?? (voipDict?["sub_id"] as? NSNumber)?.int32Value ?? 1
+        let sdpOffer = decryptedVoIP?.sdp_offer ?? (voipDict?["sdp_offer"] as? String)
 
         nonisolated(unsafe) let rawCompletion = completion
         let sendableCompletion: @Sendable () -> Void = {
@@ -78,6 +91,7 @@ public final class VoIPPushManager: NSObject, PKPushRegistryDelegate, @unchecked
             simLabel: simLabel,
             subID: subID,
             sdpOffer: sdpOffer,
+            isFromVoIPPush: true,
             completion: sendableCompletion
         )
 

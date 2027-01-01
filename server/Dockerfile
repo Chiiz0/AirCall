@@ -6,14 +6,23 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/cellbridge-server ./cmd/cellbridge-server
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/cellbridge-server ./cmd/cellbridge-server && \
+    mkdir -p /out/data && chmod 0700 /out/data
 
 FROM gcr.io/distroless/static-debian12:nonroot
 WORKDIR /app
 COPY --from=builder /out/cellbridge-server /usr/local/bin/cellbridge-server
+# Pre-populate /data owned by nonroot (65532:65532) so fresh Docker named volumes inherit write permissions on first boot
+COPY --from=builder --chown=65532:65532 /out/data /data
 
-# 8443/tcp: TLS 1.3 WebSocket Control Plane
+VOLUME ["/data"]
+
+# 8443/tcp: TLS 1.3 WebSocket Control Plane & OTA Enrollment
+# 3479/udp: Pion WebRTC Single-Port ICEUDPMux Media Plane
 # 3478/udp + 49152-49252/udp: Embedded pion/turn Relay Plane
-EXPOSE 8443/tcp 3478/udp 49152-49252/udp
+EXPOSE 8443/tcp 3478/udp 3479/udp 49152-49252/udp
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["/usr/local/bin/cellbridge-server", "healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/cellbridge-server"]

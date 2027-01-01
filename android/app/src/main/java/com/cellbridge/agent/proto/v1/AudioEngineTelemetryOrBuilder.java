@@ -12,7 +12,7 @@ public interface AudioEngineTelemetryOrBuilder extends
 
   /**
    * <pre>
-   * "MODE_CALL_REDIRECT" or "TYPE_TELEPHONY"
+   * "MODE_CALL_REDIRECT", "TYPE_TELEPHONY", or "INCALL_REDIRECT_COMPAT"
    * </pre>
    *
    * <code>string active_strategy = 1;</code>
@@ -21,7 +21,7 @@ public interface AudioEngineTelemetryOrBuilder extends
   java.lang.String getActiveStrategy();
   /**
    * <pre>
-   * "MODE_CALL_REDIRECT" or "TYPE_TELEPHONY"
+   * "MODE_CALL_REDIRECT", "TYPE_TELEPHONY", or "INCALL_REDIRECT_COMPAT"
    * </pre>
    *
    * <code>string active_strategy = 1;</code>
@@ -32,7 +32,7 @@ public interface AudioEngineTelemetryOrBuilder extends
 
   /**
    * <pre>
-   * 48000 or 16000
+   * 48000, 32000, 16000, or 8000
    * </pre>
    *
    * <code>int32 sample_rate_hz = 2;</code>

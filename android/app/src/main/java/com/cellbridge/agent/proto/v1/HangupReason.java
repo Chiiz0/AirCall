@@ -83,6 +83,14 @@ public enum HangupReason
    * <code>HANGUP_REASON_NO_CARRIER = 9;</code>
    */
   HANGUP_REASON_NO_CARRIER(9),
+  /**
+   * <pre>
+   * Blocked silently by Universal Call Shield before ringing iOS
+   * </pre>
+   *
+   * <code>HANGUP_REASON_SPAM_INTERCEPTED = 10;</code>
+   */
+  HANGUP_REASON_SPAM_INTERCEPTED(10),
   UNRECOGNIZED(-1),
   ;
 
@@ -154,6 +162,14 @@ public enum HangupReason
    * <code>HANGUP_REASON_NO_CARRIER = 9;</code>
    */
   public static final int HANGUP_REASON_NO_CARRIER_VALUE = 9;
+  /**
+   * <pre>
+   * Blocked silently by Universal Call Shield before ringing iOS
+   * </pre>
+   *
+   * <code>HANGUP_REASON_SPAM_INTERCEPTED = 10;</code>
+   */
+  public static final int HANGUP_REASON_SPAM_INTERCEPTED_VALUE = 10;
 
 
   @java.lang.Override
@@ -186,6 +202,7 @@ public enum HangupReason
       case 7: return HANGUP_REASON_PARKING_TIMEOUT;
       case 8: return HANGUP_REASON_MEDIA_FAILURE;
       case 9: return HANGUP_REASON_NO_CARRIER;
+      case 10: return HANGUP_REASON_SPAM_INTERCEPTED;
       default: return null;
     }
   }

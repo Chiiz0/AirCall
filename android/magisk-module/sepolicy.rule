@@ -1,3 +1,8 @@
-# Allow privileged system app access to Oplus battery charge management sysfs if SELinux enforces sysfs_batteryinfo
+# Universal AOSP SELinux battery telemetry rules (OEM-specific rules such as sysfs_oplus_chg are appended dynamically in customize.sh)
+allow priv_app sysfs_batteryinfo dir { search read open getattr }
 allow priv_app sysfs_batteryinfo file { read open write getattr }
+allow priv_app sysfs_batteryinfo lnk_file { read getattr }
+typeattribute sysfs_batteryinfo mlstrustedobject
+allow priv_app sysfs dir { search read open getattr }
 allow priv_app sysfs file { read open getattr }
+allow priv_app sysfs lnk_file { read getattr }

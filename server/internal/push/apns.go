@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -40,10 +41,12 @@ type Config struct {
 	TeamID          string // 10-character Apple Developer Team ID
 	DefaultBundleID string // e.g. "com.cellbridge.ios"
 	Sandbox         bool
-	EndpointOverride string      // Optional custom base URL for integration tests
-	TLSConfig       *tls.Config  // Optional custom TLS config for test HTTP/2 servers
-	SMSAESKey       []byte       // 32-byte AES-256-GCM pre-shared key for SMS push encryption
-	Logger          *slog.Logger
+	EndpointOverride string       // Optional custom base URL for integration tests
+	RelayEndpoint    string       // Optional zero-knowledge App Store Push Relay URL (when self-hosting without an Apple .p8 key)
+	RelayHTTPClient  *http.Client // Optional HTTP client override for RelayEndpoint tests
+	TLSConfig        *tls.Config  // Optional custom TLS config for test HTTP/2 servers
+	SMSAESKey        []byte       // 32-byte AES-256-GCM pre-shared key for E2EE VoIP & SMS push encryption
+	Logger           *slog.Logger
 }
 
 // VoIPCallPayload carries incoming call metadata inside a single PushKit VoIP wake push.
@@ -60,10 +63,11 @@ type VoIPCallPayload struct {
 
 // Sender dispatches PushKit VoIP wakeups and encrypted Time-Sensitive APNs alerts over HTTP/2.
 type Sender struct {
-	cfg        Config
-	privKey    *ecdsa.PrivateKey
-	httpClient *http.Client
-	log        *slog.Logger
+	cfg             Config
+	privKey         *ecdsa.PrivateKey
+	httpClient      *http.Client
+	relayHTTPClient *http.Client
+	log             *slog.Logger
 
 	mu          sync.Mutex
 	cachedJWT   string
@@ -98,6 +102,10 @@ func NewSender(cfg Config) (*Sender, error) {
 		privKey = key
 	}
 
+	if len(pemBytes) > 0 && len(cfg.SMSAESKey) != 32 {
+		log.Warn("APNs enabled without 32-byte SMSAESKey; configure --sms-aes-key-b64 for end-to-end encrypted SMS pushes")
+	}
+
 	tlsCfg := cfg.TLSConfig
 	if tlsCfg == nil {
 		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
@@ -108,6 +116,11 @@ func NewSender(cfg Config) (*Sender, error) {
 		PingTimeout:     10 * time.Second,
 	}
 
+	relayClient := cfg.RelayHTTPClient
+	if relayClient == nil {
+		relayClient = &http.Client{Timeout: 10 * time.Second}
+	}
+
 	return &Sender{
 		cfg:     cfg,
 		privKey: privKey,
@@ -115,14 +128,25 @@ func NewSender(cfg Config) (*Sender, error) {
 			Transport: h2Transport,
 			Timeout:   10 * time.Second,
 		},
-		log:           log,
-		sentVoIPCalls: make(map[string]time.Time),
+		relayHTTPClient: relayClient,
+		log:             log,
+		sentVoIPCalls:   make(map[string]time.Time),
 	}, nil
 }
 
-// Enabled reports whether a real .p8 signing key is loaded.
-func (s *Sender) Enabled() bool {
+// DirectEnabled reports whether a local Apple .p8 signing key is configured.
+func (s *Sender) DirectEnabled() bool {
 	return s.privKey != nil && s.cfg.KeyID != "" && s.cfg.TeamID != ""
+}
+
+// RelayEnabled reports whether a zero-knowledge App Store Push Relay URL is configured.
+func (s *Sender) RelayEnabled() bool {
+	return strings.TrimSpace(s.cfg.RelayEndpoint) != ""
+}
+
+// Enabled reports whether either direct .p8 APNs or zero-knowledge Push Relay is active.
+func (s *Sender) Enabled() bool {
+	return s.DirectEnabled() || s.RelayEnabled()
 }
 
 func parseP8PrivateKey(pemBytes []byte) (*ecdsa.PrivateKey, error) {
@@ -190,7 +214,7 @@ func (s *Sender) resolveBaseURL(sandbox bool) string {
 	if s.cfg.EndpointOverride != "" {
 		return strings.TrimRight(s.cfg.EndpointOverride, "/")
 	}
-	if sandbox {
+	if s.cfg.Sandbox || sandbox {
 		return SandboxAPNsEndpoint
 	}
 	return ProductionAPNsEndpoint
@@ -206,6 +230,9 @@ func (s *Sender) resolveBundleID(override string) string {
 // ErrDuplicateVoIPPush is returned if code attempts to send a second PushKit push for the same callId.
 var ErrDuplicateVoIPPush = errors.New("voip push already dispatched for call_id; refusing second push per PushKit Iron Law")
 
+// ErrInvalidPushToken is returned when Apple APNs reports 410 Unregistered or 400 BadDeviceToken so the store can purge stale tokens.
+var ErrInvalidPushToken = errors.New("apns device token unregistered or invalid")
+
 // SendVoIPIncomingCall sends a single high-priority non-expiring PushKit VoIP push to wake iOS for an incoming call.
 // Enforces the PushKit Iron Law: at most ONE VoIP push is ever transmitted per callId.
 func (s *Sender) SendVoIPIncomingCall(ctx context.Context, deviceToken, bundleID string, sandbox bool, call VoIPCallPayload) error {
@@ -213,6 +240,7 @@ func (s *Sender) SendVoIPIncomingCall(ctx context.Context, deviceToken, bundleID
 		return errors.New("call_id is required for VoIP push")
 	}
 
+	voipDedupKey := call.CallID + "|" + strings.ToLower(strings.TrimSpace(deviceToken))
 	s.mu.Lock()
 	// Prune entries older than 15 minutes to keep memory bounded.
 	cutoff := time.Now().Add(-15 * time.Minute)
@@ -221,11 +249,11 @@ func (s *Sender) SendVoIPIncomingCall(ctx context.Context, deviceToken, bundleID
 			delete(s.sentVoIPCalls, k)
 		}
 	}
-	if _, exists := s.sentVoIPCalls[call.CallID]; exists {
+	if _, exists := s.sentVoIPCalls[voipDedupKey]; exists {
 		s.mu.Unlock()
 		return ErrDuplicateVoIPPush
 	}
-	s.sentVoIPCalls[call.CallID] = time.Now()
+	s.sentVoIPCalls[voipDedupKey] = time.Now()
 	s.mu.Unlock()
 
 	if call.SentAtMs == 0 {
@@ -238,18 +266,57 @@ func (s *Sender) SendVoIPIncomingCall(ctx context.Context, deviceToken, bundleID
 		return nil
 	}
 
+	// Zero-Knowledge App Store Push Relay mode (no local .p8 required; payload sealed with user's AES-256-GCM key!)
+	if !s.DirectEnabled() && s.RelayEnabled() {
+		if len(s.cfg.SMSAESKey) != 32 {
+			return errors.New("32-byte AES-256-GCM key required to seal VoIP push over Push Relay")
+		}
+		encVoIP, err := EncryptVoIPPayload(s.cfg.SMSAESKey, call)
+		if err != nil {
+			return err
+		}
+		if len(encVoIP) > 3400 && call.SDPOffer != "" {
+			slim := call
+			slim.SDPOffer = ""
+			encVoIP, err = EncryptVoIPPayload(s.cfg.SMSAESKey, slim)
+			if err != nil {
+				return err
+			}
+		}
+		dedupSum := sha256.Sum256([]byte("voip:" + voipDedupKey))
+		return s.doRelayPost(ctx, RelayPushRequest{
+			PushType:         "voip",
+			DeviceToken:      deviceToken,
+			Sandbox:          s.cfg.Sandbox || sandbox,
+			DedupID:          hex.EncodeToString(dedupSum[:]),
+			EncryptedPayload: encVoIP,
+		})
+	}
+
 	resolvedBundle := s.resolveBundleID(bundleID)
 	topic := resolvedBundle
 	if !strings.HasSuffix(topic, ".voip") {
 		topic += ".voip"
 	}
 
-	bodyBytes, err := json.Marshal(map[string]any{
+	var encryptedVoIP string
+	if len(s.cfg.SMSAESKey) == 32 {
+		encryptedVoIP, _ = EncryptVoIPPayload(s.cfg.SMSAESKey, call)
+	}
+
+	apnsMap := map[string]any{
 		"aps": map[string]any{
 			"content-available": 1,
 		},
-		"cellbridge_voip": call,
-	})
+	}
+	if encryptedVoIP != "" {
+		// Zero-Knowledge Push Privacy: omit plaintext caller/SDP fields whenever 32-byte AES-256-GCM key is configured!
+		apnsMap["encrypted_voip"] = encryptedVoIP
+	} else {
+		apnsMap["cellbridge_voip"] = call
+	}
+
+	bodyBytes, err := json.Marshal(apnsMap)
 	if err != nil {
 		return err
 	}
@@ -261,12 +328,19 @@ func (s *Sender) SendVoIPIncomingCall(ctx context.Context, deviceToken, bundleID
 			"call_id", call.CallID, "raw_bytes", len(bodyBytes))
 		slimCall := call
 		slimCall.SDPOffer = ""
-		bodyBytes, err = json.Marshal(map[string]any{
+		slimMap := map[string]any{
 			"aps": map[string]any{
 				"content-available": 1,
 			},
-			"cellbridge_voip": slimCall,
-		})
+		}
+		if len(s.cfg.SMSAESKey) == 32 {
+			if slimEnc, encErr := EncryptVoIPPayload(s.cfg.SMSAESKey, slimCall); encErr == nil {
+				slimMap["encrypted_voip"] = slimEnc
+			}
+		} else {
+			slimMap["cellbridge_voip"] = slimCall
+		}
+		bodyBytes, err = json.Marshal(slimMap)
 		if err != nil {
 			return err
 		}
@@ -299,23 +373,51 @@ func (s *Sender) SendEncryptedSMSAlert(ctx context.Context, deviceToken, bundleI
 		return nil
 	}
 
+	if !s.DirectEnabled() && s.RelayEnabled() {
+		if encryptedB64 == "" {
+			return errors.New("32-byte AES-256-GCM key required to seal SMS push over Push Relay")
+		}
+		return s.doRelayPost(ctx, RelayPushRequest{
+			PushType:         "sms",
+			DeviceToken:      deviceToken,
+			Sandbox:          s.cfg.Sandbox || sandbox,
+			EncryptedPayload: encryptedB64,
+		})
+	}
+
 	topic := strings.TrimSuffix(s.resolveBundleID(bundleID), ".voip")
-	payload := map[string]any{
-		"aps": map[string]any{
-			"alert": map[string]string{
-				"title": fmt.Sprintf("[%s] 新短信", nonEmpty(sms.SimLabel, "SIM")),
-				"body":  "收到端到端加密短信，点击查看详情",
+	var payload map[string]any
+	if encryptedB64 != "" {
+		payload = map[string]any{
+			"aps": map[string]any{
+				"alert": map[string]string{
+					"title": "新短信通知",
+					"body":  "收到端到端加密短信，点击查看详情",
+				},
+				"mutable-content":    1,
+				"interruption-level": "time-sensitive",
+				"sound":              "default",
+				"category":           "CELLBRIDGE_OTP_SMS",
 			},
-			"mutable-content":    1,
-			"interruption-level": "time-sensitive",
-			"sound":              "default",
-			"category":           "CELLBRIDGE_OTP_SMS",
-		},
-		"msg_id":        sms.MsgId,
-		"sub_id":        sms.SubId,
-		"slot_index":    sms.SlotIndex,
-		"sim_label":     sms.SimLabel,
-		"encrypted_sms": encryptedB64,
+			"encrypted_sms": encryptedB64,
+		}
+	} else {
+		payload = map[string]any{
+			"aps": map[string]any{
+				"alert": map[string]string{
+					"title": fmt.Sprintf("[%s] 新短信", nonEmpty(sms.SimLabel, "SIM")),
+					"body":  "收到短信通知，点击查看详情",
+				},
+				"mutable-content":    1,
+				"interruption-level": "time-sensitive",
+				"sound":              "default",
+				"category":           "CELLBRIDGE_OTP_SMS",
+			},
+			"msg_id":     sms.MsgId,
+			"sub_id":     sms.SubId,
+			"slot_index": sms.SlotIndex,
+			"sim_label":  sms.SimLabel,
+		}
 	}
 
 	bodyBytes, err := json.Marshal(payload)
@@ -339,18 +441,54 @@ func (s *Sender) SendSystemAlert(ctx context.Context, deviceToken, bundleID stri
 		return nil
 	}
 
+	if !s.DirectEnabled() && s.RelayEnabled() {
+		if len(s.cfg.SMSAESKey) != 32 {
+			return nil
+		}
+		encAlert, err := EncryptAlertPayload(s.cfg.SMSAESKey, alert)
+		if err != nil {
+			return err
+		}
+		return s.doRelayPost(ctx, RelayPushRequest{
+			PushType:         "alert",
+			DeviceToken:      deviceToken,
+			Sandbox:          s.cfg.Sandbox || sandbox,
+			EncryptedPayload: encAlert,
+		})
+	}
+
 	topic := strings.TrimSuffix(s.resolveBundleID(bundleID), ".voip")
-	payload := map[string]any{
-		"aps": map[string]any{
-			"alert": map[string]string{
-				"title": alert.Title,
-				"body":  alert.Body,
+	var payload map[string]any
+	if len(s.cfg.SMSAESKey) == 32 {
+		encAlert, err := EncryptAlertPayload(s.cfg.SMSAESKey, alert)
+		if err != nil {
+			return err
+		}
+		payload = map[string]any{
+			"aps": map[string]any{
+				"alert": map[string]string{
+					"title": "网关状态提醒",
+					"body":  "收到端到端加密硬件告警",
+				},
+				"mutable-content":    1,
+				"interruption-level": "time-sensitive",
+				"sound":              "default",
 			},
-			"interruption-level": "time-sensitive",
-			"sound":              "default",
-		},
-		"alert_id": alert.AlertId,
-		"severity": alert.Severity,
+			"encrypted_alert": encAlert,
+		}
+	} else {
+		payload = map[string]any{
+			"aps": map[string]any{
+				"alert": map[string]string{
+					"title": alert.Title,
+					"body":  alert.Body,
+				},
+				"interruption-level": "time-sensitive",
+				"sound":              "default",
+			},
+			"alert_id": alert.AlertId,
+			"severity": alert.Severity,
+		}
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -392,7 +530,48 @@ func (s *Sender) doPost(ctx context.Context, deviceToken string, sandbox bool, h
 		return nil
 	}
 	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-	return fmt.Errorf("apns rejected status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	trimmed := strings.TrimSpace(string(errBody))
+	if resp.StatusCode == http.StatusGone ||
+		(resp.StatusCode == http.StatusBadRequest && (strings.Contains(trimmed, "BadDeviceToken") || strings.Contains(trimmed, "Unregistered"))) {
+		return fmt.Errorf("%w: status=%d body=%s", ErrInvalidPushToken, resp.StatusCode, trimmed)
+	}
+	return fmt.Errorf("apns rejected status=%d body=%s", resp.StatusCode, trimmed)
+}
+
+func (s *Sender) doRelayPost(ctx context.Context, payload RelayPushRequest) error {
+	base := strings.TrimRight(strings.TrimSpace(s.cfg.RelayEndpoint), "/")
+	targetURL := base
+	if !strings.HasSuffix(targetURL, "/v1/push") {
+		targetURL += "/v1/push"
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := s.relayHTTPClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("push relay post: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	trimmed := strings.TrimSpace(string(errBody))
+	if resp.StatusCode == http.StatusGone {
+		return fmt.Errorf("%w: relay 410 %s", ErrInvalidPushToken, trimmed)
+	}
+	if resp.StatusCode == http.StatusConflict {
+		return ErrDuplicateVoIPPush
+	}
+	return fmt.Errorf("push relay rejected status=%d body=%s", resp.StatusCode, trimmed)
 }
 
 func nonEmpty(v, fallback string) string {

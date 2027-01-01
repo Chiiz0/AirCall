@@ -1,6 +1,6 @@
 # CellBridge (AirCall) — Engineering Constraints & Agent Architecture Guide
 
-> **Target Hardware Baseline**: OnePlus 11 China SKU (`PHB110`), Qualcomm Snapdragon 8 Gen 2 (`SM8550` / `kalama`), ColorOS (Android 13+, MinSDK 33) ↔ Self-Hosted Go Relay (`cellbridge-server`) ↔ iPhone (`iOS 17.4+`, China `CH/A` & Global SKUs).
+> **Target Hardware Baseline**: Universal Rooted Android 13+ Smartphones (MinSDK 33 — OnePlus/OPPO/Realme, Google Pixel, Xiaomi/Redmi/POCO, Samsung Galaxy, vivo/iQOO, Honor, Nothing/Sony/ASUS/Motorola/LineageOS across Qualcomm Snapdragon, MediaTek Dimensity, Google Tensor & Samsung Exynos) ↔ Self-Hosted Go Relay (`cellbridge-server`) ↔ iPhone (`iOS 17.4+`, China `CH/A` & Global SKUs).
 
 All coding agents (Claude Code, Codex, Cursor, Antigravity) modifying this repository **MUST** obey the hardware facts and protocol invariants documented below before writing or refactoring any code.
 
@@ -8,41 +8,38 @@ All coding agents (Claude Code, Codex, Cursor, Antigravity) modifying this repos
 
 ## 1. Non-Negotiable Hardware & OS Redlines
 
-### 1.1 Qualcomm `SM8550` (`kalama`) Digital Call Audio — NEVER Use `tinymix`
-- **FORBIDDEN**: Legacy Qualcomm `tinyalsa` mixer commands (`tinymix`, `Incall_Music Audio Mixer MultiMedia1`, `Voc_Rec_DL`, ALSA PCM card scraping). OnePlus 11 (`SM8550`) uses **Qualcomm AudioReach (AGM + PAL)**; legacy `tinyalsa` incall mixer controls **do not exist** on `SM8550`.
-- **REQUIRED ARCHITECTURE (`android/app/.../audio/`)**:
+### 1.1 Cross-SoC Android 13+ Digital Call Audio — NEVER Use `tinymix`
+- **FORBIDDEN**: Legacy `tinyalsa` mixer commands (`tinymix`, `Incall_Music Audio Mixer MultiMedia1`, `Voc_Rec_DL`, ALSA PCM card scraping). Modern Qualcomm AudioReach (`SM8550`+), MediaTek Dimensity, Google Tensor, and Samsung Exynos HALs do not expose legacy `tinyalsa` incall controls.
+- **REQUIRED 3-TIER ARCHITECTURE (`android/app/.../audio/`)**:
   - Unlock hidden framework APIs at process startup (`Application.attachBaseContext`) via `org.lsposed.hiddenapibypass:hiddenapibypass`.
-  - **Strategy A (Primary — Android 13+ Call Redirection)**:
+  - Negotiate sample rates across `48000Hz`, `32000Hz`, `16000Hz`, and `8000Hz` (`PCM_16BIT`, `MONO`, exact `20ms` frames) with automatic resampling to WebRTC's `48000Hz` Opus pipeline.
+  - **Strategy A (Primary — Android 13+ Call Redirection `MODE_CALL_REDIRECT`)**:
     1. Require `android.permission.CALL_AUDIO_INTERCEPTION`, `MODIFY_AUDIO_ROUTING`, `CAPTURE_AUDIO_OUTPUT`, and `CAPTURE_VOICE_COMMUNICATION_OUTPUT` via `/system/priv-app` whitelist.
-    2. Invoke `AudioAttributes.Builder.setForCallRedirection()` reflectively on both:
-       - **Downlink Capture (`AudioRecord`)**: Capture remote party voice (`VOICE_DOWNLINK` / `VOICE_CALL`, `48000Hz` with `16000Hz` fallback, `PCM_16BIT`, `MONO`, exact `20ms` frames) → feed WebRTC uplink track.
-       - **Uplink Injection (`AudioTrack`)**: Inject WebRTC remote audio (`USAGE_VOICE_COMMUNICATION` + `setForCallRedirection()`, `PCM_16BIT`, `MONO`, `20ms` frames) → cellular baseband TX.
-    3. Set `audioManager.mode = 5` (`AudioManager.MODE_CALL_REDIRECT`). `AudioPolicyService` automatically disconnects physical earpiece and physical microphone hardware patches on the OnePlus 11 (zero room noise pickup, silent handset).
-    4. Always restore `audioManager.mode = AudioManager.MODE_NORMAL` in `finally` upon call termination.
-  - **Strategy B (Automatic Fallback — `TYPE_TELEPHONY` Direct Routing)**:
-    - If ColorOS firmware rejects `MODE_CALL_REDIRECT` or produces stalled zero-energy reads, enumerate `audioManager.getDevices(GET_DEVICES_OUTPUTS / GET_DEVICES_INPUTS)` for `AudioDeviceInfo.TYPE_TELEPHONY`, bind `audioTrack.setPreferredDevice(telephonyOut)` and `AudioRecord(VOICE_DOWNLINK)`, and mute handset speaker via `audioManager.adjustStreamVolume(STREAM_VOICE_CALL, ADJUST_MUTE, 0)`.
-  - **WebRTC Audio Processing**: Disable software & hardware **AEC** (Acoustic Echo Canceler) and **NS** (Noise Suppressor) on Android `JavaAudioDeviceModule` (`setUseHardwareAcousticEchoCanceler(false)`, `setUseHardwareNoiseSuppressor(false)`). Pure digital capture has zero acoustic echo; disabling AEC preserves full-duplex double-talk clarity.
+    2. Invoke `AudioAttributes.Builder.setForCallRedirection()` reflectively on both downlink `AudioRecord` (`VOICE_DOWNLINK` / `VOICE_CALL`) and uplink `AudioTrack` (`USAGE_VOICE_COMMUNICATION`).
+    3. Set `audioManager.mode = 5` (`AudioManager.MODE_CALL_REDIRECT`), disconnecting physical earpiece and physical microphone patches; always restore `MODE_NORMAL` in `finally`.
+  - **Strategy B (Automatic Hot-Swap Fallback — `TYPE_TELEPHONY` Direct Routing)**:
+    - If vendor firmware rejects `MODE_CALL_REDIRECT` or produces stalled/zero-energy reads, bind `AudioTrack` to `AudioDeviceInfo.TYPE_TELEPHONY` output, capture `VOICE_DOWNLINK` / `VOICE_CALL` (or `VOICE_RECOGNITION` bound strictly to `telephonyIn`), and mute physical voice stream + handset mic.
+  - **Strategy C (Vendor ROM Compatibility — `INCALL_REDIRECT_COMPAT`)**:
+    - For heavily customized OEM ROMs whose Java `AudioManager.setMode(5)` wrapper blocks `MODE_CALL_REDIRECT` while native `AudioPolicyManager` still honors `setForCallRedirection()`, open redirection streams under `MODE_IN_CALL` while muting physical speaker & microphone.
+  - **WebRTC Audio Processing**: Disable software & hardware **AEC** and **NS** on Android `JavaAudioDeviceModule` (`setUseHardwareAcousticEchoCanceler(false)`, `setUseHardwareNoiseSuppressor(false)`). Pure digital capture has zero acoustic echo; disabling AEC preserves full-duplex double-talk clarity.
 
-### 1.2 ColorOS (`PHB110`) Anti-Freeze & Hardware Persistence
-- **OplusHansManager Freeze Bypass**:
-  - Deploy APK as `/system/priv-app/CellBridgeAgent/CellBridgeAgent.apk` via Magisk / KernelSU / APatch module (`android/magisk-module/`).
-  - Whitelist in Doze (`dumpsys deviceidle whitelist +com.cellbridge.agent`), grant SMS/Audio `appops`, and run `BridgeForegroundService` continuously from `service.sh` and `BOOT_COMPLETED`.
-- **Oplus Battery Charge Bypass (`HardwareGuardian`)**:
-  - Primary sysfs node: `/sys/class/oplus_chg/battery/mmi_charging_enable`
-  - Fallback sysfs node: `/sys/devices/virtual/oplus_chg/battery/mmi_charging_enable`
-  - Hysteresis loop (60s interval):
-    - Battery `>= 55%` → write `0` (suspend charging, hold ~50%).
-    - Battery `<= 45%` and temp `< 40°C` → write `1` (resume charging).
-    - Battery temp `>= 42.0°C` → immediately write `0` and dispatch high-temperature APNs Time-Sensitive alert to iPhone.
-- **Baseband Self-Healing Watchdog**:
-  - Monitor `TelephonyCallback.ServiceStateListener` & IMS registration. If `STATE_OUT_OF_SERVICE` or VoLTE/IMS unregistered persists continuously for `>= 180s`, execute root recovery:
-    `cmd connectivity airplane-mode enable && sleep 5 && cmd connectivity airplane-mode disable`
-- **ColorOS OTP SMS Anti-Blocking**:
-  - Combine max-priority (`2147483647`) `SMS_RECEIVED` + `WAP_PUSH_RECEIVED` / Class-0 receivers with a `content://sms` `ContentObserver` deduplicated over `[normalized_sender, sha256(body), 5s_timestamp_window]`.
+### 1.2 Multi-OEM Anti-Freeze, Polarity-Aware Charge Bypass & Persistence
+- **Universal Magisk / KernelSU / APatch Priv-App Module (`android/magisk-module/`)**:
+  - Mount APK at `/system/priv-app/CellBridgeAgent/CellBridgeAgent.apk` with `/system/etc/permissions/privapp-permissions-com.cellbridge.agent.xml`.
+  - Keep base `sepolicy.rule` strictly limited to universal AOSP SELinux types (`sysfs`, `sysfs_batteryinfo`) and append vendor-specific types (such as `sysfs_oplus_chg`) dynamically in `customize.sh` only when detected on the device.
+  - Exempt from Doze (`dumpsys deviceidle whitelist`), App Standby (`am set-standby-bucket active`), and OEM background killers (ColorOS `OplusHansManager`, Xiaomi HyperOS/MIUI `Millet`/`PowerKeeper`/`AUTO_START`, Samsung `Freecess`, vivo `ABE`).
+- **Multi-OEM Polarity-Aware Battery Charge Bypass (`ChargeControlCatalog` in `HardwareGuardian`)**:
+  - Auto-probe vendor sysfs switches with exact polarity (`1`/`0` for `oplus_chg/.../mmi_charging_enable`, `charging_enabled`, `enable_charger`; inverted `0`/`1` for Xiaomi/QCOM `input_suspend`, Google Pixel `charge_disable`, Samsung `batt_slate_mode` / `store_mode`), plus optional user override `/sys/path/node:enableVal:disableVal`.
+  - Hysteresis loop (60s interval): `>= 55%` suspend charging, `<= 45%` and `< 40°C` resume charging, `>= 42.0°C` immediate cutoff + Time-Sensitive APNs thermal alert (falls back cleanly to `UNSUPPORTED` + thermal alert on kernels without a charge switch).
+- **Baseband Self-Healing Watchdog & Multi-OEM Dual-SIM / eSIM**:
+  - Monitor per-SIM `TelephonyCallback.ServiceStateListener` & `ImsMmTelManager`; after `>= 180s` continuous outage, cycle airplane mode via root shell (`cmd connectivity airplane-mode` with `settings` fallback).
+  - Match `PhoneAccountHandle` across `subId`, `handle.id`, and `ICCID` (for Samsung OneUI / Xiaomi / Pixel eSIM), and use `sendTextMessage` for 1-part SMS vs `sendMultipartTextMessage` for multi-part SMS.
+- **OTP SMS Anti-Blocking**:
+  - Combine max-priority (`2147483647`) `SMS_RECEIVED` + `WAP_PUSH_RECEIVED` / Class-0 receivers with a `content://sms` `ContentObserver` deduplicated over `[normalized_sender, sha256(body), +/-5s_sliding_window]`.
 
 ### 1.3 Pure Go + WebRTC Stack (Zero SIP / Asterisk / coturn)
-- **Control Plane**: Single TLS 1.3 WebSocket (`/ws`) supporting binary Protobuf (`proto/cellbridge/v1/bridge.proto`) and canonical typed JSON Envelope (`seq`, `ack`, `msg_id`, `type`) with mTLS/device-key auth for Android and Ed25519-signed JWT auth for iOS.
-- **Media Plane**: `pion/webrtc/v4` zero-transcode RTP Track relay (`TrackRemote` → `TrackLocalStaticRTP`, `audio/opus` `48000/2`, `minptime=10;useinbandfec=1;usedtx=1`, 20ms frames) + embedded `pion/turn/v4` on UDP `3478` issuing RFC-compliant short-lived HMAC-SHA1 TURN REST credentials.
+- **Control Plane**: Single TLS 1.3 WebSocket (`/ws`) supporting binary Protobuf (`proto/cellbridge/v1/bridge.proto`) and canonical typed JSON Envelope (`seq`, `ack`, `msg_id`, `type`) with ECDSA P-256 mTLS / device-key auth for Android and Ed25519-signed JWT auth for iOS.
+- **Media Plane**: `pion/webrtc/v4` zero-transcode RTP Track relay (`TrackRemote` → `TrackLocalStaticRTP`, `audio/opus` `48000/2`, `minptime=10;useinbandfec=1;usedtx=1`, 20ms frames) multiplexed over a single UDP port (`3479/udp` via `ICEUDPMux`) + embedded `pion/turn/v4` on UDP `3478` (`49152-49252/udp` relay range) issuing RFC-compliant short-lived HMAC-SHA1 TURN REST credentials.
 
 ### 1.4 iOS PushKit & WebRTC Audio Session Iron Laws
 1. **PushKit Single-Push & Synchronous Report Law**:
@@ -53,8 +50,8 @@ All coding agents (Claude Code, Codex, Cursor, Antigravity) modifying this repos
    - At app startup: `useManualAudio = true` and `isAudioEnabled = false` (`playAndRecord`, `[.allowBluetooth, .allowBluetoothA2DP]`, `.voiceChat`).
    - Activate **ONLY** inside `didActivate(audioSession:)` (`audioSessionDidActivate(audioSession)` + `isAudioEnabled = true`).
    - Deactivate **IMMEDIATELY** inside `didDeactivate(audioSession:)` (`isAudioEnabled = false` + `audioSessionDidDeactivate(audioSession)`).
-3. **End-to-End SMS Push Privacy**:
-   - Server encrypts APNs SMS payloads with pre-shared **AES-256-GCM** (`nonce[12] || ciphertext || tag[16]`). `NotificationServiceExt` decrypts locally on-device via App Group Keychain, persists to shared SQLite WAL store, extracts 4–8 digit OTP codes, and exposes one-tap lock-screen Copy & Quick Reply actions.
+3. **End-to-End Zero-Knowledge Push Privacy (Direct APNs & App Store Push Relay)**:
+   - Server encrypts VoIP (`encrypted_voip`), SMS (`encrypted_sms`), and system alert (`encrypted_alert`) payloads with pre-shared **AES-256-GCM** (`nonce[12] || ciphertext || tag[16]`), supporting both direct `.p8` APNs and the stateless App Store Blind Push Relay (`cellbridge-server push-relay`). `VoIPPushManager` decrypts `encrypted_voip` synchronously in memory (`<0.1ms`) before reporting to CallKit/LiveCommunicationKit; `NotificationServiceExt` decrypts SMS/alerts locally via App Group Keychain, persists to shared SQLite WAL store, and extracts 4–8 digit OTP codes.
 
 ---
 
@@ -69,6 +66,7 @@ All coding agents (Claude Code, Codex, Cursor, Antigravity) modifying this repos
 │   └── cellbridge/v1/bridge.proto  # Canonical Protobuf v3 schema across Go, Android & iOS
 ├── server/                         # Go 1.24+ single-binary signaling, WebRTC B2BUA, TURN & APNs gateway
 │   ├── cmd/cellbridge-server/
+│   ├── deploy/                     # Hardened systemd unit (cellbridge-server.service)
 │   ├── internal/
 │   │   ├── pb/                     # Generated Protobuf bindings + dual Proto/JSON wire codec
 │   │   ├── signaling/              # WebSocket hub, mTLS/Ed25519 JWT auth, call state machine
@@ -76,26 +74,27 @@ All coding agents (Claude Code, Codex, Cursor, Antigravity) modifying this repos
 │   │   ├── push/                   # HTTP/2 .p8 PushKit VoIP + APNs Time-Sensitive + AES-256-GCM
 │   │   └── store/                  # Pure-Go SQLite (WAL) durable SMS, call logs & catch-up sync
 │   └── Dockerfile
-├── android/                        # Kotlin, MinSDK 33 (Android 13+), OnePlus 11 (PHB110)
+├── android/                        # Kotlin, MinSDK 33 (Android 13+ Universal Multi-Brand Gateway)
 │   ├── app/src/main/java/com/cellbridge/agent/
-│   │   ├── telecom/                # Non-UI Companion InCallService + Dual-SIM placeCall/DTMF
-│   │   ├── audio/                  # SM8550 Strategy A (MODE_CALL_REDIRECT) & B (TYPE_TELEPHONY)
+│   │   ├── config/                 # Direct-Boot GatewayConfig & android-provision.json parser
+│   │   ├── telecom/                # Companion InCallService + Multi-OEM Dual-SIM/eSIM placeCall/hold/DTMF
+│   │   ├── audio/                  # 3-tier digital audio (MODE_CALL_REDIRECT / TYPE_TELEPHONY / COMPAT)
 │   │   ├── sms/                    # Priority-max SMS/WAP/Flash receiver + ContentObserver + Sender
 │   │   ├── rtc/                    # WebRTC PeerConnection + AEC/NS-off JavaAudioDeviceModule
-│   │   ├── hardware/               # Oplus mmi_charging_enable daemon + 180s baseband watchdog
+│   │   ├── hardware/               # DeviceProfile + Multi-OEM ChargeControlCatalog + 180s watchdog
 │   │   ├── signaling/              # TLS 1.3 WebSocket client with backoff & offline replay
-│   │   ├── debug/                  # Phase 0 ADB broadcast dialer & WAV capture/tone probe
+│   │   ├── debug/                  # Phase 0 ADB broadcast dialer, provisioner & WAV tone probe
 │   │   └── service/                # Persistent BridgeForegroundService
-│   └── magisk-module/              # Magisk / KernelSU / APatch priv-app packaging scripts
+│   └── magisk-module/              # Universal Magisk / KernelSU / APatch priv-app packaging scripts
 └── ios/                            # Swift 6 + SwiftUI, iOS 17.4+
     ├── CellBridge.xcodeproj
     ├── CellBridgeApp/
-    │   ├── CallEngine/             # CallUIAdapter: CallKit & LiveCommunicationKit (CH/A safe)
+    │   ├── CallEngine/             # CallUIAdapter: CallKit & LiveCommunicationKit (CH/A safe + Hold)
     │   ├── Push/                   # PushKit VoIP & APNs category/action handlers
     │   ├── RTC/                    # WebRTC.xcframework + RTCAudioSession manual audio lock + ICE restart
-    │   ├── Signaling/              # URLSessionWebSocketTask + NWPathMonitor + SyncPull
-    │   ├── Shared/                 # App Group Keychain, AES-256-GCM, OTP Regex, SQLite WAL store
-    │   └── UI/                     # Dual-SIM dialer, iMessage SMS chat, OnePlus 11 monitor
+    │   ├── Signaling/              # URLSessionWebSocketTask (Root CA SecTrust) + NWPathMonitor
+    │   ├── Shared/                 # Keychain, Pairing, AES-256-GCM, OTP, Contacts, SQLite WAL store
+    │   └── UI/                     # Dual-SIM dialer, iMessage SMS chat, universal Android monitor
     └── NotificationServiceExt/     # Decrypts APNs SMS, persists to SQLite & extracts lock-screen OTP
 ```
 
@@ -108,28 +107,35 @@ All coding agents (Claude Code, Codex, Cursor, Antigravity) modifying this repos
 make proto
 ```
 
-### Go Server (`server/`)
+### Go Server & App Store Push Relay (`server/`)
 ```bash
 cd server && go test -v -race ./...
 cd server && go build -o bin/cellbridge-server ./cmd/cellbridge-server
-# Generate mTLS certs, Ed25519 JWT keys & AES-256-GCM secret:
-./server/bin/cellbridge-server keygen --out ./certs
+# Zero-config self-hosted boot (auto-generates Root CA, TLS cert, Ed25519 & AES-256-GCM keys in ./data):
+./server/bin/cellbridge-server --data-dir ./data --public-ip 127.0.0.1
+# Issue a fresh 30-minute OTA pairing code (mints per-device Android P-256 mTLS cert & iOS Ed25519 JWT via /api/v1/enroll):
+./server/bin/cellbridge-server enroll --data-dir ./data --host 127.0.0.1
+# Audit or revoke individual paired Android / iOS devices without re-keying other devices:
+./server/bin/cellbridge-server devices list --data-dir ./data
+./server/bin/cellbridge-server devices revoke <device_id> --data-dir ./data
+# Run the stateless Zero-Knowledge App Store Push Relay (`POST /v1/push`):
+./server/bin/cellbridge-server push-relay --listen :8444 --apns-p8 AuthKey.p8 --apns-key-id KEYID --apns-team-id TEAMID
 ```
 
-### Android Gateway & Magisk Module (`android/`)
+### Android Gateway & GitHub Release Artifacts (`android/`)
 ```bash
 export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
-cd android && ./gradlew assembleDebug testDebugUnitTest
+cd android && ./gradlew assembleDebug assembleRelease testDebugUnitTest
 cd android && ./magisk-module/build-module.sh
 ```
 
-### Phase 0 ADB Verification on OnePlus 11 (`PHB110`)
+### Phase 0 ADB Verification on Any Rooted Android 13+ Gateway
 ```bash
 # 1. Dial carrier hotline (10086 / 10010) on SIM slot 0:
 adb shell am broadcast -p com.cellbridge.agent -a com.cellbridge.agent.ACTION_PHASE0_DIAL \
   --es number 10086 --ei slot 0
 
-# 2. Activate MODE_CALL_REDIRECT digital tap: record downlink to WAV & inject test tone uplink:
+# 2. Activate digital call tap: record downlink to WAV & inject test tone uplink:
 adb shell am broadcast -p com.cellbridge.agent -a com.cellbridge.agent.ACTION_PHASE0_AUDIO_PROBE \
   --es wav_out /data/local/tmp/downlink.wav \
   --es wav_in /data/local/tmp/test_tone.wav \

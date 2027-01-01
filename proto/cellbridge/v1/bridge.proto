@@ -20,10 +20,10 @@ enum CallState {
   CALL_STATE_IDLE = 1;
   CALL_STATE_PARKING_FOR_IOS = 2; // Server parked inbound call while PushKit wakes iPhone (<=35s)
   CALL_STATE_IOS_RINGING = 3;     // iPhone reported CallKit / LiveCommunicationKit incoming call
-  CALL_STATE_DIALING = 4;         // Outbound call initiated from iPhone to OnePlus 11
+  CALL_STATE_DIALING = 4;         // Outbound call initiated from iPhone to Android gateway
   CALL_STATE_ALERTING = 5;        // Remote carrier ringing on outbound call
   CALL_STATE_ANSWERING = 6;       // iPhone answered; bridging WebRTC & invoking Call.answer()
-  CALL_STATE_ACTIVE = 7;          // Full-duplex Opus <-> SM8550 digital audio active
+  CALL_STATE_ACTIVE = 7;          // Full-duplex Opus <-> Android digital call audio active
   CALL_STATE_HOLDING = 8;
   CALL_STATE_ENDED = 9;
 }
@@ -40,6 +40,7 @@ enum HangupReason {
   HANGUP_REASON_PARKING_TIMEOUT = 7; // 35s parking window expired without iOS answer
   HANGUP_REASON_MEDIA_FAILURE = 8;   // WebRTC / audio engine failure
   HANGUP_REASON_NO_CARRIER = 9;      // Android cellular radio / SIM unavailable
+  HANGUP_REASON_SPAM_INTERCEPTED = 10; // Blocked silently by Universal Call Shield before ringing iOS
 }
 
 // SdpType mirrors WebRTC RTCSdpType.
@@ -60,14 +61,14 @@ enum SmsDeliveryStatus {
   SMS_DELIVERY_STATUS_FAILED = 4;
 }
 
-// DeviceCommandType defines remote unattended maintenance operations for OnePlus 11 (PHB110).
+// DeviceCommandType defines remote unattended maintenance operations for the Android gateway.
 enum DeviceCommandType {
   DEVICE_COMMAND_TYPE_UNSPECIFIED = 0;
   DEVICE_COMMAND_TYPE_TOGGLE_AIRPLANE_RECOVER = 1; // Root airplane mode cycle to re-register IMS/5G
-  DEVICE_COMMAND_TYPE_SET_CHARGE_LIMIT = 2;        // Enable/disable Oplus mmi_charging_enable 45-55% lock
-  DEVICE_COMMAND_TYPE_RUN_AUDIO_LOOPBACK_TEST = 3; // Verify SM8550 CallAudioTap health & latency
+  DEVICE_COMMAND_TYPE_SET_CHARGE_LIMIT = 2;        // Enable/disable multi-OEM sysfs 45-55% battery lock
+  DEVICE_COMMAND_TYPE_RUN_AUDIO_LOOPBACK_TEST = 3; // Verify digital CallAudioTap health & latency
   DEVICE_COMMAND_TYPE_FORCE_SYNC_STATUS = 4;       // Immediate dual-SIM & battery telemetry push
-  DEVICE_COMMAND_TYPE_SWITCH_AUDIO_STRATEGY = 5;   // Switch between MODE_CALL_REDIRECT and TYPE_TELEPHONY
+  DEVICE_COMMAND_TYPE_SWITCH_AUDIO_STRATEGY = 5;   // Switch between AUTO, MODE_CALL_REDIRECT, TYPE_TELEPHONY, INCALL_REDIRECT_COMPAT
 }
 
 // Envelope wraps every bidirectional control frame over the TLS 1.3 WebSocket channel.
@@ -104,6 +105,12 @@ message Envelope {
     PushTokenRegister push_token_register = 29;
     SystemAlert system_alert = 30;
     Heartbeat heartbeat = 31;
+    CallHold call_hold = 32;
+    CallShieldPolicy call_shield_policy = 33;
+    CallLogEntry call_intercepted = 34;
+    ShieldLookupRequest shield_lookup_request = 35;
+    ShieldLookupResponse shield_lookup_response = 36;
+    ShieldIntelReport shield_intel_report = 37;
   }
 }
 
@@ -124,14 +131,14 @@ message BatteryTelemetry {
   int32 level_percent = 1;        // 0..100
   float temperature_c = 2;        // Degrees Celsius (e.g. 33.5)
   bool is_charging = 3;
-  bool charge_bypass_active = 4;  // True when mmi_charging_enable == 0 holding ~50%
+  bool charge_bypass_active = 4;  // True when OEM charging switch is holding ~50%
   bool charge_limit_enabled = 5;  // True when 45%-55% smart hysteresis policy is active
-  string chg_node_path = 6;       // Resolved Oplus sysfs control path
+  string chg_node_path = 6;       // Resolved OEM sysfs charge switch profile & path (or "UNSUPPORTED")
 }
 
 message AudioEngineTelemetry {
-  string active_strategy = 1; // "MODE_CALL_REDIRECT" or "TYPE_TELEPHONY"
-  int32 sample_rate_hz = 2;   // 48000 or 16000
+  string active_strategy = 1; // "MODE_CALL_REDIRECT", "TYPE_TELEPHONY", or "INCALL_REDIRECT_COMPAT"
+  int32 sample_rate_hz = 2;   // 48000, 32000, 16000, or 8000
   int32 frame_ms = 3;         // 20
   bool aec_disabled = 4;      // Must be true for pure digital tap
   bool call_audio_active = 5;
@@ -141,8 +148,8 @@ message SimStatusSync {
   repeated SimCardStatus sims = 1;
   BatteryTelemetry battery = 2;
   AudioEngineTelemetry audio = 3;
-  string device_model = 4;      // "PHB110"
-  string os_version = 5;        // ColorOS / Android build display
+  string device_model = 4;      // e.g. "OnePlus PHB110", "Pixel 8 Pro", "Xiaomi 14"
+  string os_version = 5;        // Android release + ROM family + SoC summary
   int64 uptime_seconds = 6;
   int32 baseband_heal_count = 7;
 }
@@ -178,6 +185,11 @@ message CallDtmf {
   string call_id = 1;
   string digit = 2;       // "0"-"9", "*", "#"
   int32 duration_ms = 3;  // Default 160ms
+}
+
+message CallHold {
+  string call_id = 1;
+  bool on_hold = 2;
 }
 
 message CallHangup {
@@ -274,6 +286,74 @@ message CallLogEntry {
   int64 started_at_ms = 9;
   int64 answered_at_ms = 10;
   int64 ended_at_ms = 11;
+  string intercept_rule = 12;   // Machine rule tag, e.g. "BLOCK_ALL", "BLACKLIST", "MARKETING_95_400"
+  string intercept_detail = 13; // Human-readable interception summary shown in iOS Intercept History
+}
+
+message SimShieldRule {
+  int32 slot_index = 1;             // Physical SIM slot: 0 (SIM1) or 1 (SIM2)
+  int32 sub_id = 2;                 // Optional Android subId hint
+  bool enabled = 3;                 // Per-SIM master shield toggle
+  bool block_all_incoming = 4;      // Roaming / OTP-only SIM protection: block all incoming voice calls
+  bool block_anonymous = 5;         // Block empty / Private / Unknown / Restricted caller ID
+  bool block_strangers = 6;         // Allow only Whitelist + synced iOS/Android Contacts
+  bool block_marketing = 7;         // Block 400*, 800*, 1010*, and 7+ digit 95* marketing lines (keeps 5-digit 955xx banks)
+  bool block_virtual_operators = 8; // Block 170*, 171*, 162*, 165*, 167* virtual carrier spam ranges
+  bool block_international = 9;     // Block non-+86 international prefix calls (00* / +* except +86/0086)
+  bool allow_repeated_calls = 10;   // Breakthrough if same caller dials >=2 times within 3 minutes
+  bool quiet_hours_enabled = 11;    // Scheduled quiet-hours auto-interception
+  int32 quiet_start_minute = 12;    // Minutes from midnight [0..1439], default 1380 (23:00)
+  int32 quiet_end_minute = 13;      // Minutes from midnight [0..1439], default 480 (08:00)
+}
+
+message CallShieldPolicy {
+  bool enabled = 1;                        // Global One-Tap Call Shield master switch
+  repeated SimShieldRule sim_rules = 2;    // Independent per-SIM rules (slot 0 & slot 1)
+  repeated string whitelist_numbers = 3;   // Always allowed (highest priority, overrides all block rules)
+  repeated string blacklist_numbers = 4;   // Always intercepted across enabled SIMs
+  repeated string blocked_prefixes = 5;    // Custom blocked prefixes (e.g. "952", "0216", "+852")
+  repeated string contact_hashes = 6;      // Privacy-preserving 16-hex SHA-256("cb-contact:"+normNum) from iPhone Contacts
+  int64 updated_at_ms = 7;
+
+  // Plan C: Self-Hosted Cloud Spam Intelligence Center (Federated OEM marks + Cron Feeds + Real-Time Lookup)
+  bool cloud_lookup_enabled = 8;           // Enable <250ms real-time cloud DB lookup from CallScreeningService across all ROMs
+  bool federated_learning_enabled = 9;     // Auto-ingest OEM_CLOUD_MARK & ROM spam hits into shared server intelligence DB
+  repeated string remote_feed_urls = 10;   // Remote TXT/JSON spam number & prefix subscription URLs auto-refreshed by server
+  int32 feed_refresh_interval_hours = 11;  // Cron auto-refresh interval in hours (default 12)
+  string custom_lookup_webhook_url = 12;   // Optional HTTP webhook for real-time stranger reputation lookup
+
+  // Server-populated read-only telemetry returned in shield.policy_sync & SyncSnapshot
+  int32 cloud_intel_total_count = 13;
+  int32 cloud_intel_federated_count = 14;
+  int64 last_feed_sync_at_ms = 15;
+  string last_feed_sync_status = 16;
+}
+
+message ShieldLookupRequest {
+  string request_id = 1;
+  string caller_number = 2;
+  int32 slot_index = 3;
+  int32 sub_id = 4;
+}
+
+message ShieldLookupResponse {
+  string request_id = 1;
+  bool blocked = 2;
+  string rule = 3;     // e.g. "CLOUD_INTEL_FEDERATED", "CLOUD_INTEL_FEED", "CLOUD_INTEL_WEBHOOK"
+  string detail = 4;   // Human-readable interception reason shown on iPhone
+  string category = 5; // "FRAUD", "MARKETING", "HARASSMENT", "ROM_BLACKLIST", etc.
+}
+
+message ShieldIntelEntry {
+  string pattern = 1;       // Normalized phone number or prefix ending with '*' (e.g. "9528*")
+  bool is_prefix = 2;
+  string category = 3;      // "FRAUD", "MARKETING", "HARASSMENT", "OEM_CLOUD_MARK"
+  string label = 4;         // Human-readable tag (e.g. "泰迪熊云端标记: 广告推销")
+  string source_device = 5; // e.g. "oneplus-phb110"
+}
+
+message ShieldIntelReport {
+  repeated ShieldIntelEntry entries = 1;
 }
 
 message ActiveCallSnapshot {
@@ -300,6 +380,7 @@ message SyncSnapshot {
   ActiveCallSnapshot active_call = 4;
   TurnCredentials turn_credentials = 5;
   bool android_online = 6;
+  CallShieldPolicy call_shield_policy = 7;
 }
 
 message PushTokenRegister {

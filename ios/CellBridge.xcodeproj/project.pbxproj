@@ -12,6 +12,7 @@
 		2A561E8A30CA869A6F2CFDA7 /* SmsCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54EBE3FD33527B604B9D11A2; };
 		F01FCE3EFE8D01283ADC014E /* OtpExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD182C9F2B0D98C9897C2A4C; };
 		5548A58041B57D52F6D0D8E4 /* LocalBridgeStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61BC4AD37F7F18F2B29A6FD4; };
+		C0A7AC101122334455667788 /* ContactResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A7AC1099AABBCCDDEEFF00; };
 		9A04D498982D0ED8EF2AF783 /* CallUIAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E1C17C13B5948757249553F; };
 		A769230EB8A55ABDF3F5A6B1 /* CallKitAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 577AF2867618B8A8C95EA2E8; };
 		63AEE906E9F7A7802F41A63E /* LiveCommunicationKitAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F01EA20399D79E64B5C4FF2; };
@@ -26,6 +27,7 @@
 		F231B65D82EC8C1DEAB759A1 /* DualSimDialerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D894C40F375D5DEF2C12092; };
 		9527C03327569929DA1D559A /* SmsConversationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C2A39BFBA89E7509E7FA1BB; };
 		66EB470AAC0CC6AE0D53FA98 /* OnePlusMonitorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6DA1CF5DF748CC971A67C00; };
+		D4C3B2A10011223344556677 /* CallShieldView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5D4C3B20011223344556688; };
 		7B420759E12D61B4C9813119 /* GatewaySettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D716D0DFC8E5919A6221B25; };
 		2234C35511DA7FABEB4E6A26 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C83EA7253233825D3B399595; };
 		2ED977957A4141ECD33AC71B /* BridgeModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7AD29519FF43B167A7F47B06; };
@@ -37,6 +39,9 @@
 		48244C1AFB8C66C53F7280F1 /* libsqlite3.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = 3000347B5C865CCDA14EDC38; };
 		D2001CDA51811586B71ED22C /* WebRTC in Frameworks */ = {isa = PBXBuildFile; productRef = 2CB89EB50A02B555626E0C33; };
 		67120D2634B30C16B1D95A25 /* NotificationServiceExt.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 3ACC656D391A1CB7FE685AB3; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AA11BB22CC33DD44EE550001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE550002; };
+		CB18FA91D43E8E5B71C2DA20 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8D68D730C11AC60919428AC0; };
+		AA11BB22CC33DD44EE550003 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE550004; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -71,12 +76,15 @@
 		4D3528D2D5544E523A30A94A /* CellBridgeApp.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "CellBridgeApp.entitlements"; path = "CellBridgeApp/CellBridgeApp.entitlements"; sourceTree = "<group>"; };
 		08E4C5BF05D4B73D60CADEBE /* CellBridgeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CellBridgeApp.swift"; path = "CellBridgeApp/CellBridgeApp.swift"; sourceTree = "<group>"; };
 		A34CAD734AD87A82FC301D94 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "Info.plist"; path = "CellBridgeApp/Info.plist"; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE550002 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "PrivacyInfo.xcprivacy"; path = "CellBridgeApp/PrivacyInfo.xcprivacy"; sourceTree = "<group>"; };
+		8D68D730C11AC60919428AC0 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = Assets.xcassets; path = CellBridgeApp/Assets.xcassets; sourceTree = "<group>"; };
 		92D670C72BC6BD459149CB97 /* APNsPushManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "APNsPushManager.swift"; path = "CellBridgeApp/Push/APNsPushManager.swift"; sourceTree = "<group>"; };
 		5F3CB0847E6D73E95C6F8FBA /* VoIPPushManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VoIPPushManager.swift"; path = "CellBridgeApp/Push/VoIPPushManager.swift"; sourceTree = "<group>"; };
 		3B6A27294D18CD36CA8D233D /* ManualAudioSessionController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ManualAudioSessionController.swift"; path = "CellBridgeApp/RTC/ManualAudioSessionController.swift"; sourceTree = "<group>"; };
 		0E52D7C4F9811DA3BCAA6D31 /* WebRTCClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WebRTCClient.swift"; path = "CellBridgeApp/RTC/WebRTCClient.swift"; sourceTree = "<group>"; };
 		7AD29519FF43B167A7F47B06 /* BridgeModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BridgeModels.swift"; path = "CellBridgeApp/Shared/BridgeModels.swift"; sourceTree = "<group>"; };
 		61BC4AD37F7F18F2B29A6FD4 /* LocalBridgeStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LocalBridgeStore.swift"; path = "CellBridgeApp/Shared/LocalBridgeStore.swift"; sourceTree = "<group>"; };
+		C0A7AC1099AABBCCDDEEFF00 /* ContactResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ContactResolver.swift"; path = "CellBridgeApp/Shared/ContactResolver.swift"; sourceTree = "<group>"; };
 		DD182C9F2B0D98C9897C2A4C /* OtpExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "OtpExtractor.swift"; path = "CellBridgeApp/Shared/OtpExtractor.swift"; sourceTree = "<group>"; };
 		E11841013C3B881189B1736D /* SharedKeychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SharedKeychain.swift"; path = "CellBridgeApp/Shared/SharedKeychain.swift"; sourceTree = "<group>"; };
 		54EBE3FD33527B604B9D11A2 /* SmsCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SmsCrypto.swift"; path = "CellBridgeApp/Shared/SmsCrypto.swift"; sourceTree = "<group>"; };
@@ -85,9 +93,11 @@
 		4D894C40F375D5DEF2C12092 /* DualSimDialerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DualSimDialerView.swift"; path = "CellBridgeApp/UI/DualSimDialerView.swift"; sourceTree = "<group>"; };
 		9D716D0DFC8E5919A6221B25 /* GatewaySettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GatewaySettingsView.swift"; path = "CellBridgeApp/UI/GatewaySettingsView.swift"; sourceTree = "<group>"; };
 		E6DA1CF5DF748CC971A67C00 /* OnePlusMonitorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "OnePlusMonitorView.swift"; path = "CellBridgeApp/UI/OnePlusMonitorView.swift"; sourceTree = "<group>"; };
+		E5D4C3B20011223344556688 /* CallShieldView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CallShieldView.swift"; path = "CellBridgeApp/UI/CallShieldView.swift"; sourceTree = "<group>"; };
 		E6EBB808CCBE2BBCCB29B5C3 /* RootTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RootTabView.swift"; path = "CellBridgeApp/UI/RootTabView.swift"; sourceTree = "<group>"; };
 		5C2A39BFBA89E7509E7FA1BB /* SmsConversationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SmsConversationsView.swift"; path = "CellBridgeApp/UI/SmsConversationsView.swift"; sourceTree = "<group>"; };
 		5AF28E5BDDB050E05EF4934B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "Info.plist"; path = "NotificationServiceExt/Info.plist"; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE550004 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "PrivacyInfo.xcprivacy"; path = "NotificationServiceExt/PrivacyInfo.xcprivacy"; sourceTree = "<group>"; };
 		C83EA7253233825D3B399595 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "NotificationService.swift"; path = "NotificationServiceExt/NotificationService.swift"; sourceTree = "<group>"; };
 		6257045BE5C4C7B5EED3014E /* NotificationServiceExt.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "NotificationServiceExt.entitlements"; path = "NotificationServiceExt/NotificationServiceExt.entitlements"; sourceTree = "<group>"; };
 		3000347B5C865CCDA14EDC38 /* libsqlite3.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = "libsqlite3.tbd"; path = "usr/lib/libsqlite3.tbd"; sourceTree = SDKROOT; };
@@ -126,12 +136,15 @@
 				4D3528D2D5544E523A30A94A,
 				08E4C5BF05D4B73D60CADEBE,
 				A34CAD734AD87A82FC301D94,
+				AA11BB22CC33DD44EE550002,
+				8D68D730C11AC60919428AC0,
 				92D670C72BC6BD459149CB97,
 				5F3CB0847E6D73E95C6F8FBA,
 				3B6A27294D18CD36CA8D233D,
 				0E52D7C4F9811DA3BCAA6D31,
 				7AD29519FF43B167A7F47B06,
 				61BC4AD37F7F18F2B29A6FD4,
+				C0A7AC1099AABBCCDDEEFF00,
 				DD182C9F2B0D98C9897C2A4C,
 				E11841013C3B881189B1736D,
 				54EBE3FD33527B604B9D11A2,
@@ -140,9 +153,11 @@
 				4D894C40F375D5DEF2C12092,
 				9D716D0DFC8E5919A6221B25,
 				E6DA1CF5DF748CC971A67C00,
+				E5D4C3B20011223344556688,
 				E6EBB808CCBE2BBCCB29B5C3,
 				5C2A39BFBA89E7509E7FA1BB,
 				5AF28E5BDDB050E05EF4934B,
+				AA11BB22CC33DD44EE550004,
 				C83EA7253233825D3B399595,
 				6257045BE5C4C7B5EED3014E,
 				3000347B5C865CCDA14EDC38,
@@ -207,6 +222,35 @@
 				BuildIndependentTargetsInParallel = 1;
 				LastSwiftUpdateCheck = 1600;
 				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					7413A1ABC12BE2BBA1A73064 = {
+						DevelopmentTeam = BTU9K28V7U;
+						ProvisioningStyle = Automatic;
+						SystemCapabilities = {
+							com.apple.ApplicationGroups.iOS = {
+								enabled = 1;
+							};
+							com.apple.Keychain = {
+								enabled = 1;
+							};
+						};
+					};
+					8F7E5606DC2E6337B829D9B1 = {
+						DevelopmentTeam = BTU9K28V7U;
+						ProvisioningStyle = Automatic;
+						SystemCapabilities = {
+							com.apple.ApplicationGroups.iOS = {
+								enabled = 1;
+							};
+							com.apple.Keychain = {
+								enabled = 1;
+							};
+							com.apple.Push = {
+								enabled = 1;
+							};
+						};
+					};
+				};
 			};
 			buildConfigurationList = B0D3B7D22269663DD77FCD84;
 			compatibilityVersion = "Xcode 15.0";
@@ -232,8 +276,8 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		48788FDBAB4F70C431AC7EDB = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
-		C9971DA2411EAF50F11E2237 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		48788FDBAB4F70C431AC7EDB = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (AA11BB22CC33DD44EE550001, CB18FA91D43E8E5B71C2DA20, ); runOnlyForDeploymentPostprocessing = 0; };
+		C9971DA2411EAF50F11E2237 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (AA11BB22CC33DD44EE550003, ); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -247,6 +291,7 @@
 				2A561E8A30CA869A6F2CFDA7,
 				F01FCE3EFE8D01283ADC014E,
 				5548A58041B57D52F6D0D8E4,
+				C0A7AC101122334455667788,
 				9A04D498982D0ED8EF2AF783,
 				A769230EB8A55ABDF3F5A6B1,
 				63AEE906E9F7A7802F41A63E,
@@ -261,6 +306,7 @@
 				F231B65D82EC8C1DEAB759A1,
 				9527C03327569929DA1D559A,
 				66EB470AAC0CC6AE0D53FA98,
+				D4C3B2A10011223344556677,
 				7B420759E12D61B4C9813119,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -310,9 +356,11 @@
 				SWIFT_COMPILATION_MODE = wholemodule;
 			}; name = Release; };
 		967DE5DAE8F9C3546488D3FD /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = CellBridgeApp/CellBridgeApp.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = BTU9K28V7U;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = CellBridgeApp/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -324,9 +372,11 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 			}; name = Debug; };
 		70A5F3AAC43D0790B57ED51A /* Release */ = {isa = XCBuildConfiguration; buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = CellBridgeApp/CellBridgeApp.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = BTU9K28V7U;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = CellBridgeApp/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -341,6 +391,7 @@
 				CODE_SIGN_ENTITLEMENTS = NotificationServiceExt/NotificationServiceExt.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = BTU9K28V7U;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = NotificationServiceExt/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -357,6 +408,7 @@
 				CODE_SIGN_ENTITLEMENTS = NotificationServiceExt/NotificationServiceExt.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = BTU9K28V7U;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = NotificationServiceExt/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (

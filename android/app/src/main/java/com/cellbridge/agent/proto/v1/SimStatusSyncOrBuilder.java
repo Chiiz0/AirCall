@@ -48,7 +48,7 @@ public interface SimStatusSyncOrBuilder extends
 
   /**
    * <pre>
-   * "PHB110"
+   * e.g. "OnePlus PHB110", "Pixel 8 Pro", "Xiaomi 14"
    * </pre>
    *
    * <code>string device_model = 4;</code>
@@ -57,7 +57,7 @@ public interface SimStatusSyncOrBuilder extends
   java.lang.String getDeviceModel();
   /**
    * <pre>
-   * "PHB110"
+   * e.g. "OnePlus PHB110", "Pixel 8 Pro", "Xiaomi 14"
    * </pre>
    *
    * <code>string device_model = 4;</code>
@@ -68,7 +68,7 @@ public interface SimStatusSyncOrBuilder extends
 
   /**
    * <pre>
-   * ColorOS / Android build display
+   * Android release + ROM family + SoC summary
    * </pre>
    *
    * <code>string os_version = 5;</code>
@@ -77,7 +77,7 @@ public interface SimStatusSyncOrBuilder extends
   java.lang.String getOsVersion();
   /**
    * <pre>
-   * ColorOS / Android build display
+   * Android release + ROM family + SoC summary
    * </pre>
    *
    * <code>string os_version = 5;</code>

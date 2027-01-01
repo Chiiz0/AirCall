@@ -6,13 +6,16 @@ public struct ActiveCallSession: Equatable, Sendable {
     public let uuid: UUID
     public let callID: String
     public let remoteNumber: String
+    public let remoteDisplayName: String?
     public let simLabel: String
     public let subID: Int32
     public let isOutgoing: Bool
     public var pendingSDPOffer: String?
     public var state: CallStateWire
     public var isMuted: Bool
+    public var isOnHold: Bool
     public var isSpeakerOn: Bool
+    public let startedAt: Date
     public var connectedAt: Date?
 }
 
@@ -21,6 +24,7 @@ public protocol CallUIManagerDelegate: AnyObject {
     func callUIManagerDidRejectOrHangupCall(_ session: ActiveCallSession, wasAnswered: Bool)
     func callUIManagerDidStartOutgoingCall(_ session: ActiveCallSession)
     func callUIManagerDidToggleMute(_ muted: Bool, for session: ActiveCallSession)
+    func callUIManagerDidToggleHold(_ onHold: Bool, for session: ActiveCallSession)
     func callUIManagerDidSendDTMF(_ digits: String, for session: ActiveCallSession)
 }
 
@@ -29,19 +33,35 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
     public weak var delegate: (any CallUIManagerDelegate)?
 
     private let lock = NSLock()
+    private var preference: CallUIModePreference
     private var adapter: any CallUIAdapter
     private var sessionsByUUID: [UUID: ActiveCallSession] = [:]
     private var uuidByCallID: [String: UUID] = [:]
+    private var dispatchedOutgoingCallIDs: Set<String> = []
+    private var recentlyEndedCallIDs: [String: Date] = [:]
 
     public var onSessionUpdated: (@Sendable (ActiveCallSession?) -> Void)?
+    public var onCallEndedLog: (@Sendable (CallLogEntryWire) -> Void)?
+    public var defaultOutgoingSimProvider: (@Sendable () -> (subID: Int32, simLabel: String))?
 
     public init(preference: CallUIModePreference = CallUIModePreference(rawValue: SharedKeychain.callUIModeRaw) ?? .auto) {
+        self.preference = preference
         if preference.resolvedBackendIsLiveCommunicationKit() {
             self.adapter = LiveCommunicationKitAdapter()
         } else {
             self.adapter = CallKitAdapter()
         }
         self.adapter.eventsDelegate = self
+        ManualAudioSessionController.shared.onSpeakerStateChanged = { [weak self] speakerActive in
+            guard let self else { return }
+            self.lock.lock()
+            if var first = self.sessionsByUUID.values.first, first.isSpeakerOn != speakerActive {
+                first.isSpeakerOn = speakerActive
+                self.sessionsByUUID[first.uuid] = first
+                self.notifySessionLocked()
+            }
+            self.lock.unlock()
+        }
     }
 
     public var activeBackendName: String {
@@ -50,19 +70,28 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         return adapter.backendName
     }
 
+    public var wireModeIdentifier: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return adapter.wireModeIdentifier
+    }
+
     public func updateModePreference(_ preference: CallUIModePreference) {
         SharedKeychain.callUIModeRaw = preference.rawValue
         lock.lock()
+        self.preference = preference
+        let oldAdapter = self.adapter
         let nextAdapter: any CallUIAdapter = preference.resolvedBackendIsLiveCommunicationKit()
             ? LiveCommunicationKitAdapter()
             : CallKitAdapter()
         nextAdapter.eventsDelegate = self
         self.adapter = nextAdapter
         lock.unlock()
+        oldAdapter.invalidate()
     }
 
     /// Synchronously initiates system incoming call reporting on the immediate PushKit runloop turn.
-    /// Deduplicates if WebSocket and PushKit deliver the same `callID`.
+    /// Safely handles PushKit + WebSocket arrival races and already-cancelled PushKit wakeups without triggering `0xbaadca11`.
     public func reportIncomingCallSynchronously(
         callID: String,
         callerNumber: String,
@@ -70,44 +99,80 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         simLabel: String,
         subID: Int32,
         sdpOffer: String?,
+        isFromVoIPPush: Bool = false,
         completion: @escaping @Sendable () -> Void
     ) {
+        let uuid = Self.deterministicUUID(for: callID)
+        let resolvedName = (callerName?.isEmpty == false)
+            ? callerName
+            : ContactResolver.shared.displayName(for: callerNumber)
+        let displayTitle: String
+        if let resolvedName, !resolvedName.isEmpty {
+            displayTitle = "[\(simLabel)] \(resolvedName) (\(callerNumber))"
+        } else {
+            displayTitle = "[\(simLabel)] \(callerNumber)"
+        }
+
         lock.lock()
+        pruneEndedLocked()
+
+        // Case A: Call was already terminated before this signal arrived.
+        if recentlyEndedCallIDs[callID] != nil {
+            let currentAdapter = adapter
+            lock.unlock()
+            if isFromVoIPPush {
+                // Iron Law: A VoIP push MUST report to CallKit/LCK on this turn, then immediately report ended!
+                currentAdapter.reportIncomingCall(uuid: uuid, callerNumber: callerNumber, displayName: displayTitle) { _ in
+                    currentAdapter.reportRemoteCallEnded(uuid: uuid, isCancelledBeforeAnswer: true)
+                    completion()
+                }
+            } else {
+                completion()
+            }
+            return
+        }
+
+        // Case B: Session already registered (e.g. WebSocket arrived milliseconds before PushKit while backgrounded).
         if let existingUUID = uuidByCallID[callID], var existing = sessionsByUUID[existingUUID] {
             if let sdpOffer, !sdpOffer.isEmpty {
                 existing.pendingSDPOffer = sdpOffer
                 sessionsByUUID[existingUUID] = existing
                 notifySessionLocked()
             }
+            let currentAdapter = adapter
             lock.unlock()
-            completion()
+            if isFromVoIPPush {
+                // Invoke reportIncomingCall on the same UUID so iOS PushKit sees the call report on this runloop turn
+                // (CallKit returns callUUIDAlreadyExists harmlessly if already active).
+                currentAdapter.reportIncomingCall(uuid: existingUUID, callerNumber: callerNumber, displayName: displayTitle) { _ in
+                    completion()
+                }
+            } else {
+                completion()
+            }
             return
-        }
-
-        let uuid = Self.deterministicUUID(for: callID)
-        let displayTitle: String
-        if let callerName, !callerName.isEmpty {
-            displayTitle = "[\(simLabel)] \(callerName) (\(callerNumber))"
-        } else {
-            displayTitle = "[\(simLabel)] \(callerNumber)"
         }
 
         let session = ActiveCallSession(
             uuid: uuid,
             callID: callID,
             remoteNumber: callerNumber,
+            remoteDisplayName: resolvedName,
             simLabel: simLabel,
             subID: subID,
             isOutgoing: false,
             pendingSDPOffer: sdpOffer,
             state: .iosRinging,
             isMuted: false,
+            isOnHold: false,
             isSpeakerOn: false,
+            startedAt: Date(),
             connectedAt: nil
         )
         sessionsByUUID[uuid] = session
         uuidByCallID[callID] = uuid
         let currentAdapter = adapter
+        let currentPref = preference
         notifySessionLocked()
         lock.unlock()
 
@@ -115,7 +180,21 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
             uuid: uuid,
             callerNumber: callerNumber,
             displayName: displayTitle
-        ) { _ in
+        ) { [weak self] error in
+            // Automatic China CH/A hardware fallback if CallKit is restricted despite non-CN locale
+            if error != nil, let self, currentPref == .auto, currentAdapter is CallKitAdapter {
+                self.lock.lock()
+                let old = self.adapter
+                let lck = LiveCommunicationKitAdapter()
+                lck.eventsDelegate = self
+                self.adapter = lck
+                self.lock.unlock()
+                old.invalidate()
+                lck.reportIncomingCall(uuid: uuid, callerNumber: callerNumber, displayName: displayTitle) { _ in
+                    completion()
+                }
+                return
+            }
             completion()
         }
     }
@@ -123,17 +202,21 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
     public func startOutgoingCall(calleeNumber: String, subID: Int32, simLabel: String) -> ActiveCallSession {
         let callID = UUID().uuidString.lowercased()
         let uuid = Self.deterministicUUID(for: callID)
+        let resolvedName = ContactResolver.shared.displayName(for: calleeNumber)
         let session = ActiveCallSession(
             uuid: uuid,
             callID: callID,
             remoteNumber: calleeNumber,
+            remoteDisplayName: resolvedName,
             simLabel: simLabel,
             subID: subID,
             isOutgoing: true,
             pendingSDPOffer: nil,
             state: .dialing,
             isMuted: false,
+            isOnHold: false,
             isSpeakerOn: false,
+            startedAt: Date(),
             connectedAt: nil
         )
 
@@ -141,15 +224,65 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         sessionsByUUID[uuid] = session
         uuidByCallID[callID] = uuid
         let currentAdapter = adapter
+        let currentPref = preference
         notifySessionLocked()
         lock.unlock()
 
+        let displayTitle: String
+        if let resolvedName, !resolvedName.isEmpty {
+            displayTitle = "[\(simLabel)] \(resolvedName) (\(calleeNumber))"
+        } else {
+            displayTitle = "[\(simLabel)] \(calleeNumber)"
+        }
         currentAdapter.startOutgoingCall(
             uuid: uuid,
             calleeNumber: calleeNumber,
-            displayName: "[\(simLabel)] \(calleeNumber)"
-        )
+            displayName: displayTitle
+        ) { [weak self] error in
+            guard let self else { return }
+            if error != nil, currentPref == .auto, currentAdapter is CallKitAdapter {
+                // Automatic China CH/A hardware fallback on outgoing calls when CallKit rejects CXStartCallAction!
+                self.lock.lock()
+                let stillActive = self.sessionsByUUID[uuid] != nil
+                var nextLCK: LiveCommunicationKitAdapter?
+                if stillActive {
+                    let old = self.adapter
+                    let lck = LiveCommunicationKitAdapter()
+                    lck.eventsDelegate = self
+                    self.adapter = lck
+                    nextLCK = lck
+                    self.lock.unlock()
+                    old.invalidate()
+                } else {
+                    self.lock.unlock()
+                }
+                if let nextLCK {
+                    nextLCK.startOutgoingCall(uuid: uuid, calleeNumber: calleeNumber, displayName: displayTitle) { [weak self] lckErr in
+                        if lckErr != nil {
+                            self?.dispatchOutgoingSignalingOnceIfStillActive(uuid: uuid)
+                        }
+                    }
+                    return
+                }
+            }
+            if error != nil {
+                // Even if system call controller rejects the action, still dispatch signaling so in-app call & hangup work cleanly!
+                self.dispatchOutgoingSignalingOnceIfStillActive(uuid: uuid)
+            }
+        }
         return session
+    }
+
+    private func dispatchOutgoingSignalingOnceIfStillActive(uuid: UUID) {
+        lock.lock()
+        guard let session = sessionsByUUID[uuid],
+              !dispatchedOutgoingCallIDs.contains(session.callID) else {
+            lock.unlock()
+            return
+        }
+        dispatchedOutgoingCallIDs.insert(session.callID)
+        lock.unlock()
+        delegate?.callUIManagerDidStartOutgoingCall(session)
     }
 
     public func handleRemoteCallStateChanged(callID: String, state: CallStateWire) {
@@ -159,7 +292,8 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
             return
         }
         session.state = state
-        let becameActive = (state == .active && session.connectedAt == nil)
+        session.isOnHold = (state == .holding)
+        let becameActive = ((state == .active || state == .holding) && session.connectedAt == nil)
         if becameActive {
             session.connectedAt = Date()
         }
@@ -169,39 +303,97 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         notifySessionLocked()
         lock.unlock()
 
-        if becameActive && isOut {
-            currentAdapter.reportOutgoingCallConnected(uuid: uuid)
+        if isOut {
+            if state == .alerting {
+                currentAdapter.reportOutgoingCallConnecting(uuid: uuid)
+            } else if becameActive {
+                currentAdapter.reportOutgoingCallConnected(uuid: uuid)
+            }
         }
     }
 
     /// Terminates ringing or active call when remote caller cancels (`REMOTE_CANCEL`) or hangs up.
     public func handleRemoteHangup(callID: String, reason: HangupReasonWire) {
         lock.lock()
+        pruneEndedLocked()
+        recentlyEndedCallIDs[callID] = Date()
         let targetUUID = uuidByCallID[callID] ?? Self.deterministicUUID(for: callID)
         let removed = sessionsByUUID.removeValue(forKey: targetUUID)
         uuidByCallID.removeValue(forKey: callID)
+        dispatchedOutgoingCallIDs.remove(callID)
         let currentAdapter = adapter
         notifySessionLocked()
         lock.unlock()
 
         let cancelledEarly = (reason == .remoteCancel || reason == .parkingTimeout || removed?.connectedAt == nil)
         currentAdapter.reportRemoteCallEnded(uuid: targetUUID, isCancelledBeforeAnswer: cancelledEarly)
+        if let removed {
+            emitCallEndedLog(session: removed, reason: reason)
+        }
     }
 
-    public func hangupActiveCallLocally() {
+    /// Synchronizes hold state changed on the remote gateway/server without echoing `call.hold` back.
+    public func handleRemoteCallHold(callID: String, onHold: Bool) {
         lock.lock()
-        guard let first = sessionsByUUID.values.first else {
+        guard let uuid = uuidByCallID[callID], var session = sessionsByUUID[uuid] else {
+            lock.unlock()
+            return
+        }
+        guard session.isOnHold != onHold else {
+            lock.unlock()
+            return
+        }
+        session.isOnHold = onHold
+        session.state = onHold ? .holding : .active
+        sessionsByUUID[uuid] = session
+        let currentAdapter = adapter
+        notifySessionLocked()
+        lock.unlock()
+
+        currentAdapter.requestSetHeld(uuid: uuid, onHold: onHold)
+    }
+
+    public func answerActiveCallLocally() {
+        lock.lock()
+        guard let first = sessionsByUUID.values.first, !first.isOutgoing, first.connectedAt == nil else {
             lock.unlock()
             return
         }
         let currentAdapter = adapter
         lock.unlock()
-        currentAdapter.requestLocalEndCall(uuid: first.uuid)
+        currentAdapter.requestLocalAnswerCall(uuid: first.uuid)
+    }
+
+    public func hangupActiveCallLocally() {
+        lock.lock()
+        guard let session = sessionsByUUID.values.first else {
+            lock.unlock()
+            return
+        }
+        // Remove session and dismiss in-app overlay immediately (0ms) so hangup NEVER deadlocks
+        // even if CallKit / LiveCommunicationKit rejected StartAction or EndAction!
+        sessionsByUUID.removeValue(forKey: session.uuid)
+        uuidByCallID.removeValue(forKey: session.callID)
+        dispatchedOutgoingCallIDs.remove(session.callID)
+        recentlyEndedCallIDs[session.callID] = Date()
+        let wasAnswered = (session.connectedAt != nil)
+        let currentAdapter = adapter
+        notifySessionLocked()
+        lock.unlock()
+
+        currentAdapter.requestLocalEndCall(uuid: session.uuid)
+        let localReason: HangupReasonWire = (wasAnswered || session.isOutgoing) ? .iosHangup : .iosRejected
+        emitCallEndedLog(session: session, reason: localReason)
+        delegate?.callUIManagerDidRejectOrHangupCall(session, wasAnswered: wasAnswered)
     }
 
     public func setMutedLocally(_ muted: Bool) {
         lock.lock()
         guard var first = sessionsByUUID.values.first else {
+            lock.unlock()
+            return
+        }
+        guard first.isMuted != muted else {
             lock.unlock()
             return
         }
@@ -211,6 +403,27 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         notifySessionLocked()
         lock.unlock()
         currentAdapter.requestSetMuted(uuid: first.uuid, muted: muted)
+        delegate?.callUIManagerDidToggleMute(muted, for: first)
+    }
+
+    public func setOnHoldLocally(_ onHold: Bool) {
+        lock.lock()
+        guard var first = sessionsByUUID.values.first, first.connectedAt != nil else {
+            lock.unlock()
+            return
+        }
+        guard first.isOnHold != onHold else {
+            lock.unlock()
+            return
+        }
+        first.isOnHold = onHold
+        first.state = onHold ? .holding : .active
+        sessionsByUUID[first.uuid] = first
+        let currentAdapter = adapter
+        notifySessionLocked()
+        lock.unlock()
+        currentAdapter.requestSetHeld(uuid: first.uuid, onHold: onHold)
+        delegate?.callUIManagerDidToggleHold(onHold, for: first)
     }
 
     public func setSpeakerLocally(_ speakerOn: Bool) {
@@ -247,24 +460,60 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
             return
         }
         uuidByCallID.removeValue(forKey: session.callID)
+        dispatchedOutgoingCallIDs.remove(session.callID)
+        recentlyEndedCallIDs[session.callID] = Date()
         let wasAnswered = (session.connectedAt != nil)
         notifySessionLocked()
         lock.unlock()
+        let localReason: HangupReasonWire = (wasAnswered || session.isOutgoing) ? .iosHangup : .iosRejected
+        emitCallEndedLog(session: session, reason: localReason)
         delegate?.callUIManagerDidRejectOrHangupCall(session, wasAnswered: wasAnswered)
     }
 
     public func callUIAdapter(_ adapter: any CallUIAdapter, userDidStartOutgoingCall uuid: UUID, handle: String) {
+        let cleaned = handle.trimmingCharacters(in: .whitespacesAndNewlines)
         lock.lock()
-        let session = sessionsByUUID[uuid]
+        var session = sessionsByUUID[uuid]
+        if session == nil && !cleaned.isEmpty {
+            // Externally initiated redial from iOS System Phone Recents, Siri, or CarPlay!
+            let simFallback = defaultOutgoingSimProvider?() ?? (subID: 1, simLabel: "SIM1")
+            let callID = uuid.uuidString.lowercased()
+            let resolvedName = ContactResolver.shared.displayName(for: cleaned)
+            let synthesized = ActiveCallSession(
+                uuid: uuid,
+                callID: callID,
+                remoteNumber: cleaned,
+                remoteDisplayName: resolvedName,
+                simLabel: simFallback.simLabel,
+                subID: simFallback.subID,
+                isOutgoing: true,
+                pendingSDPOffer: nil,
+                state: .dialing,
+                isMuted: false,
+                isOnHold: false,
+                isSpeakerOn: false,
+                startedAt: Date(),
+                connectedAt: nil
+            )
+            sessionsByUUID[uuid] = synthesized
+            uuidByCallID[callID] = uuid
+            session = synthesized
+            notifySessionLocked()
+        }
+        var shouldDispatch = false
+        if let s = session, !dispatchedOutgoingCallIDs.contains(s.callID) {
+            dispatchedOutgoingCallIDs.insert(s.callID)
+            shouldDispatch = true
+        }
         lock.unlock()
-        if let session {
+        if let session, shouldDispatch {
             delegate?.callUIManagerDidStartOutgoingCall(session)
         }
     }
 
     public func callUIAdapter(_ adapter: any CallUIAdapter, userDidSetMuted muted: Bool, for uuid: UUID) {
         lock.lock()
-        guard var session = sessionsByUUID[uuid] else {
+        guard var session = sessionsByUUID[uuid], session.isMuted != muted else {
             lock.unlock()
             return
         }
@@ -273,6 +522,20 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         notifySessionLocked()
         lock.unlock()
         delegate?.callUIManagerDidToggleMute(muted, for: session)
+    }
+
+    public func callUIAdapter(_ adapter: any CallUIAdapter, userDidSetHeld onHold: Bool, for uuid: UUID) {
+        lock.lock()
+        guard var session = sessionsByUUID[uuid], session.isOnHold != onHold else {
+            lock.unlock()
+            return
+        }
+        session.isOnHold = onHold
+        session.state = onHold ? .holding : .active
+        sessionsByUUID[uuid] = session
+        notifySessionLocked()
+        lock.unlock()
+        delegate?.callUIManagerDidToggleHold(onHold, for: session)
     }
 
     public func callUIAdapter(_ adapter: any CallUIAdapter, userDidPlayDTMF digits: String, for uuid: UUID) {
@@ -287,11 +550,55 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
     public func callUIAdapter(_ adapter: any CallUIAdapter, didActivateAudioSession audioSession: AVAudioSession) {}
     public func callUIAdapter(_ adapter: any CallUIAdapter, didDeactivateAudioSession audioSession: AVAudioSession) {}
 
+    public func callUIAdapterDidReset(_ adapter: any CallUIAdapter) {
+        lock.lock()
+        let orphaned = Array(sessionsByUUID.values)
+        for s in orphaned {
+            recentlyEndedCallIDs[s.callID] = Date()
+        }
+        sessionsByUUID.removeAll()
+        uuidByCallID.removeAll()
+        dispatchedOutgoingCallIDs.removeAll()
+        notifySessionLocked()
+        lock.unlock()
+
+        for s in orphaned {
+            let wasAnswered = (s.connectedAt != nil)
+            emitCallEndedLog(session: s, reason: .mediaFailure)
+            delegate?.callUIManagerDidRejectOrHangupCall(s, wasAnswered: wasAnswered)
+        }
+    }
+
+    private func pruneEndedLocked() {
+        let cutoff = Date().addingTimeInterval(-90)
+        recentlyEndedCallIDs = recentlyEndedCallIDs.filter { $0.value > cutoff }
+    }
+
     private func notifySessionLocked() {
         let current = sessionsByUUID.values.first
         let cb = onSessionUpdated
         DispatchQueue.main.async {
             cb?(current)
+        }
+    }
+
+    private func emitCallEndedLog(session: ActiveCallSession, reason: HangupReasonWire) {
+        let entry = CallLogEntryWire(
+            call_id: session.callID,
+            direction: session.isOutgoing ? "outbound" : "inbound",
+            sub_id: session.subID,
+            slot_index: 0,
+            sim_label: session.simLabel,
+            remote_number: session.remoteNumber,
+            final_state: .ended,
+            hangup_reason: reason,
+            started_at_ms: ProtoInt64(Int64(session.startedAt.timeIntervalSince1970 * 1000)),
+            answered_at_ms: ProtoInt64(session.connectedAt.map { Int64($0.timeIntervalSince1970 * 1000) } ?? 0),
+            ended_at_ms: ProtoInt64(Int64(Date().timeIntervalSince1970 * 1000))
+        )
+        let cb = onCallEndedLog
+        DispatchQueue.main.async {
+            cb?(entry)
         }
     }
 

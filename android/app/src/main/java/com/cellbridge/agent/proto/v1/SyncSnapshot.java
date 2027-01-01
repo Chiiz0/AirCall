@@ -383,6 +383,54 @@ public  final class SyncSnapshot extends
     androidOnline_ = false;
   }
 
+  public static final int CALL_SHIELD_POLICY_FIELD_NUMBER = 7;
+  private com.cellbridge.agent.proto.v1.CallShieldPolicy callShieldPolicy_;
+  /**
+   * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 7;</code>
+   */
+  @java.lang.Override
+  public boolean hasCallShieldPolicy() {
+    return ((bitField0_ & 0x00000008) != 0);
+  }
+  /**
+   * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 7;</code>
+   */
+  @java.lang.Override
+  public com.cellbridge.agent.proto.v1.CallShieldPolicy getCallShieldPolicy() {
+    return callShieldPolicy_ == null ? com.cellbridge.agent.proto.v1.CallShieldPolicy.getDefaultInstance() : callShieldPolicy_;
+  }
+  /**
+   * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 7;</code>
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void setCallShieldPolicy(com.cellbridge.agent.proto.v1.CallShieldPolicy value) {
+    value.getClass();  // minimal bytecode null check
+    callShieldPolicy_ = value;
+    bitField0_ |= 0x00000008;
+  }
+  /**
+   * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 7;</code>
+   */
+  @java.lang.SuppressWarnings({"ReferenceEquality", "ReturnValueIgnored"})
+  private void mergeCallShieldPolicy(com.cellbridge.agent.proto.v1.CallShieldPolicy value) {
+    value.getClass();  // minimal bytecode null check
+    if (callShieldPolicy_ != null &&
+        callShieldPolicy_ != com.cellbridge.agent.proto.v1.CallShieldPolicy.getDefaultInstance()) {
+      callShieldPolicy_ =
+        com.cellbridge.agent.proto.v1.CallShieldPolicy.newBuilder(callShieldPolicy_).mergeFrom(value).buildPartial();
+    } else {
+      callShieldPolicy_ = value;
+    }
+    bitField0_ |= 0x00000008;
+  }
+  /**
+   * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 7;</code>
+   */
+  private void clearCallShieldPolicy() {
+    callShieldPolicy_ = null;
+    bitField0_ = (bitField0_ & ~0x00000008);
+  }
+
   public static com.cellbridge.agent.proto.v1.SyncSnapshot parseFrom(
       java.nio.ByteBuffer data)
       throws com.google.protobuf.InvalidProtocolBufferException {
@@ -853,6 +901,53 @@ public  final class SyncSnapshot extends
       return this;
     }
 
+    /**
+     * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 7;</code>
+     */
+    @java.lang.Override
+    public boolean hasCallShieldPolicy() {
+      return instance.hasCallShieldPolicy();
+    }
+    /**
+     * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 7;</code>
+     */
+    @java.lang.Override
+    public com.cellbridge.agent.proto.v1.CallShieldPolicy getCallShieldPolicy() {
+      return instance.getCallShieldPolicy();
+    }
+    /**
+     * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 7;</code>
+     */
+    public Builder setCallShieldPolicy(com.cellbridge.agent.proto.v1.CallShieldPolicy value) {
+      copyOnWrite();
+      instance.setCallShieldPolicy(value);
+      return this;
+      }
+    /**
+     * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 7;</code>
+     */
+    public Builder setCallShieldPolicy(
+        com.cellbridge.agent.proto.v1.CallShieldPolicy.Builder builderForValue) {
+      copyOnWrite();
+      instance.setCallShieldPolicy(builderForValue.build());
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 7;</code>
+     */
+    public Builder mergeCallShieldPolicy(com.cellbridge.agent.proto.v1.CallShieldPolicy value) {
+      copyOnWrite();
+      instance.mergeCallShieldPolicy(value);
+      return this;
+    }
+    /**
+     * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 7;</code>
+     */
+    public Builder clearCallShieldPolicy() {  copyOnWrite();
+      instance.clearCallShieldPolicy();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:cellbridge.v1.SyncSnapshot)
   }
   @java.lang.Override
@@ -878,10 +973,12 @@ public  final class SyncSnapshot extends
             "activeCall_",
             "turnCredentials_",
             "androidOnline_",
+            "callShieldPolicy_",
           };
           java.lang.String info =
-              "\u0000\u0006\u0000\u0001\u0001\u0006\u0006\u0000\u0002\u0000\u0001\u1009\u0000\u0002" +
-              "\u001b\u0003\u001b\u0004\u1009\u0001\u0005\u1009\u0002\u0006\u0007";
+              "\u0000\u0007\u0000\u0001\u0001\u0007\u0007\u0000\u0002\u0000\u0001\u1009\u0000\u0002" +
+              "\u001b\u0003\u001b\u0004\u1009\u0001\u0005\u1009\u0002\u0006\u0007\u0007\u1009\u0003" +
+              "";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

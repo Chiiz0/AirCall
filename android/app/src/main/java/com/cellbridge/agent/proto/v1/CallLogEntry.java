@@ -19,6 +19,8 @@ public  final class CallLogEntry extends
     direction_ = "";
     simLabel_ = "";
     remoteNumber_ = "";
+    interceptRule_ = "";
+    interceptDetail_ = "";
   }
   public static final int CALL_ID_FIELD_NUMBER = 1;
   private java.lang.String callId_;
@@ -446,6 +448,142 @@ public  final class CallLogEntry extends
   private void clearEndedAtMs() {
 
     endedAtMs_ = 0L;
+  }
+
+  public static final int INTERCEPT_RULE_FIELD_NUMBER = 12;
+  private java.lang.String interceptRule_;
+  /**
+   * <pre>
+   * Machine rule tag, e.g. "BLOCK_ALL", "BLACKLIST", "MARKETING_95_400"
+   * </pre>
+   *
+   * <code>string intercept_rule = 12;</code>
+   * @return The interceptRule.
+   */
+  @java.lang.Override
+  public java.lang.String getInterceptRule() {
+    return interceptRule_;
+  }
+  /**
+   * <pre>
+   * Machine rule tag, e.g. "BLOCK_ALL", "BLACKLIST", "MARKETING_95_400"
+   * </pre>
+   *
+   * <code>string intercept_rule = 12;</code>
+   * @return The bytes for interceptRule.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString
+      getInterceptRuleBytes() {
+    return com.google.protobuf.ByteString.copyFromUtf8(interceptRule_);
+  }
+  /**
+   * <pre>
+   * Machine rule tag, e.g. "BLOCK_ALL", "BLACKLIST", "MARKETING_95_400"
+   * </pre>
+   *
+   * <code>string intercept_rule = 12;</code>
+   * @param value The interceptRule to set.
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void setInterceptRule(
+      java.lang.String value) {
+    value.getClass();  // minimal bytecode null check
+
+    interceptRule_ = value;
+  }
+  /**
+   * <pre>
+   * Machine rule tag, e.g. "BLOCK_ALL", "BLACKLIST", "MARKETING_95_400"
+   * </pre>
+   *
+   * <code>string intercept_rule = 12;</code>
+   */
+  private void clearInterceptRule() {
+
+    interceptRule_ = getDefaultInstance().getInterceptRule();
+  }
+  /**
+   * <pre>
+   * Machine rule tag, e.g. "BLOCK_ALL", "BLACKLIST", "MARKETING_95_400"
+   * </pre>
+   *
+   * <code>string intercept_rule = 12;</code>
+   * @param value The bytes for interceptRule to set.
+   */
+  private void setInterceptRuleBytes(
+      com.google.protobuf.ByteString value) {
+    checkByteStringIsUtf8(value);
+    interceptRule_ = value.toStringUtf8();
+
+  }
+
+  public static final int INTERCEPT_DETAIL_FIELD_NUMBER = 13;
+  private java.lang.String interceptDetail_;
+  /**
+   * <pre>
+   * Human-readable interception summary shown in iOS Intercept History
+   * </pre>
+   *
+   * <code>string intercept_detail = 13;</code>
+   * @return The interceptDetail.
+   */
+  @java.lang.Override
+  public java.lang.String getInterceptDetail() {
+    return interceptDetail_;
+  }
+  /**
+   * <pre>
+   * Human-readable interception summary shown in iOS Intercept History
+   * </pre>
+   *
+   * <code>string intercept_detail = 13;</code>
+   * @return The bytes for interceptDetail.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString
+      getInterceptDetailBytes() {
+    return com.google.protobuf.ByteString.copyFromUtf8(interceptDetail_);
+  }
+  /**
+   * <pre>
+   * Human-readable interception summary shown in iOS Intercept History
+   * </pre>
+   *
+   * <code>string intercept_detail = 13;</code>
+   * @param value The interceptDetail to set.
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void setInterceptDetail(
+      java.lang.String value) {
+    value.getClass();  // minimal bytecode null check
+
+    interceptDetail_ = value;
+  }
+  /**
+   * <pre>
+   * Human-readable interception summary shown in iOS Intercept History
+   * </pre>
+   *
+   * <code>string intercept_detail = 13;</code>
+   */
+  private void clearInterceptDetail() {
+
+    interceptDetail_ = getDefaultInstance().getInterceptDetail();
+  }
+  /**
+   * <pre>
+   * Human-readable interception summary shown in iOS Intercept History
+   * </pre>
+   *
+   * <code>string intercept_detail = 13;</code>
+   * @param value The bytes for interceptDetail to set.
+   */
+  private void setInterceptDetailBytes(
+      com.google.protobuf.ByteString value) {
+    checkByteStringIsUtf8(value);
+    interceptDetail_ = value.toStringUtf8();
+
   }
 
   public static com.cellbridge.agent.proto.v1.CallLogEntry parseFrom(
@@ -995,6 +1133,144 @@ public  final class CallLogEntry extends
       return this;
     }
 
+    /**
+     * <pre>
+     * Machine rule tag, e.g. "BLOCK_ALL", "BLACKLIST", "MARKETING_95_400"
+     * </pre>
+     *
+     * <code>string intercept_rule = 12;</code>
+     * @return The interceptRule.
+     */
+    @java.lang.Override
+    public java.lang.String getInterceptRule() {
+      return instance.getInterceptRule();
+    }
+    /**
+     * <pre>
+     * Machine rule tag, e.g. "BLOCK_ALL", "BLACKLIST", "MARKETING_95_400"
+     * </pre>
+     *
+     * <code>string intercept_rule = 12;</code>
+     * @return The bytes for interceptRule.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getInterceptRuleBytes() {
+      return instance.getInterceptRuleBytes();
+    }
+    /**
+     * <pre>
+     * Machine rule tag, e.g. "BLOCK_ALL", "BLACKLIST", "MARKETING_95_400"
+     * </pre>
+     *
+     * <code>string intercept_rule = 12;</code>
+     * @param value The interceptRule to set.
+     * @return This builder for chaining.
+     */
+    public Builder setInterceptRule(
+        java.lang.String value) {
+      copyOnWrite();
+      instance.setInterceptRule(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Machine rule tag, e.g. "BLOCK_ALL", "BLACKLIST", "MARKETING_95_400"
+     * </pre>
+     *
+     * <code>string intercept_rule = 12;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearInterceptRule() {
+      copyOnWrite();
+      instance.clearInterceptRule();
+      return this;
+    }
+    /**
+     * <pre>
+     * Machine rule tag, e.g. "BLOCK_ALL", "BLACKLIST", "MARKETING_95_400"
+     * </pre>
+     *
+     * <code>string intercept_rule = 12;</code>
+     * @param value The bytes for interceptRule to set.
+     * @return This builder for chaining.
+     */
+    public Builder setInterceptRuleBytes(
+        com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setInterceptRuleBytes(value);
+      return this;
+    }
+
+    /**
+     * <pre>
+     * Human-readable interception summary shown in iOS Intercept History
+     * </pre>
+     *
+     * <code>string intercept_detail = 13;</code>
+     * @return The interceptDetail.
+     */
+    @java.lang.Override
+    public java.lang.String getInterceptDetail() {
+      return instance.getInterceptDetail();
+    }
+    /**
+     * <pre>
+     * Human-readable interception summary shown in iOS Intercept History
+     * </pre>
+     *
+     * <code>string intercept_detail = 13;</code>
+     * @return The bytes for interceptDetail.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getInterceptDetailBytes() {
+      return instance.getInterceptDetailBytes();
+    }
+    /**
+     * <pre>
+     * Human-readable interception summary shown in iOS Intercept History
+     * </pre>
+     *
+     * <code>string intercept_detail = 13;</code>
+     * @param value The interceptDetail to set.
+     * @return This builder for chaining.
+     */
+    public Builder setInterceptDetail(
+        java.lang.String value) {
+      copyOnWrite();
+      instance.setInterceptDetail(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Human-readable interception summary shown in iOS Intercept History
+     * </pre>
+     *
+     * <code>string intercept_detail = 13;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearInterceptDetail() {
+      copyOnWrite();
+      instance.clearInterceptDetail();
+      return this;
+    }
+    /**
+     * <pre>
+     * Human-readable interception summary shown in iOS Intercept History
+     * </pre>
+     *
+     * <code>string intercept_detail = 13;</code>
+     * @param value The bytes for interceptDetail to set.
+     * @return This builder for chaining.
+     */
+    public Builder setInterceptDetailBytes(
+        com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setInterceptDetailBytes(value);
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:cellbridge.v1.CallLogEntry)
   }
   @java.lang.Override
@@ -1022,11 +1298,13 @@ public  final class CallLogEntry extends
             "startedAtMs_",
             "answeredAtMs_",
             "endedAtMs_",
+            "interceptRule_",
+            "interceptDetail_",
           };
           java.lang.String info =
-              "\u0000\u000b\u0000\u0000\u0001\u000b\u000b\u0000\u0000\u0000\u0001\u0208\u0002\u0208" +
-              "\u0003\u0004\u0004\u0004\u0005\u0208\u0006\u0208\u0007\f\b\f\t\u0002\n\u0002\u000b" +
-              "\u0002";
+              "\u0000\r\u0000\u0000\u0001\r\r\u0000\u0000\u0000\u0001\u0208\u0002\u0208\u0003\u0004" +
+              "\u0004\u0004\u0005\u0208\u0006\u0208\u0007\f\b\f\t\u0002\n\u0002\u000b\u0002\f\u0208" +
+              "\r\u0208";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

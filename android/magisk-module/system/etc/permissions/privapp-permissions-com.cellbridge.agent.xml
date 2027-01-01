@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <permissions>
-    <privapp-permission name="com.cellbridge.agent">
+    <privapp-permissions package="com.cellbridge.agent">
         <permission name="android.permission.CALL_AUDIO_INTERCEPTION"/>
         <permission name="android.permission.MODIFY_AUDIO_ROUTING"/>
         <permission name="android.permission.CAPTURE_AUDIO_OUTPUT"/>
@@ -8,12 +8,7 @@
         <permission name="android.permission.MODIFY_PHONE_STATE"/>
         <permission name="android.permission.READ_PRIVILEGED_PHONE_STATE"/>
         <permission name="android.permission.CONTROL_INCALL_EXPERIENCE"/>
-        <permission name="android.permission.ANSWER_PHONE_CALLS"/>
-        <permission name="android.permission.CALL_PHONE"/>
-        <permission name="android.permission.READ_CALL_LOG"/>
-        <permission name="android.permission.RECEIVE_SMS"/>
-        <permission name="android.permission.SEND_SMS"/>
-        <permission name="android.permission.READ_SMS"/>
         <permission name="android.permission.START_ACTIVITIES_FROM_BACKGROUND"/>
-    </privapp-permission>
+        <permission name="android.permission.WRITE_SECURE_SETTINGS"/>
+    </privapp-permissions>
 </permissions>

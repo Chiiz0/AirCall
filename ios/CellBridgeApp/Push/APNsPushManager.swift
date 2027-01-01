@@ -13,7 +13,9 @@ public final class APNsPushManager: NSObject, UNUserNotificationCenterDelegate {
     public static let actionQuickReply = "QUICK_REPLY_ACTION"
 
     public var onAlertTokenUpdated: ((String) -> Void)?
-    public var onQuickReplySubmitted: ((_ recipient: String, _ subID: Int32, _ body: String) -> Void)?
+    public var onForegroundNotificationArrived: (() -> Void)?
+    public var onNotificationTappedForThread: ((_ peerNumber: String) -> Void)?
+    public var onQuickReplySubmitted: ((_ recipient: String, _ subID: Int32, _ body: String) async -> Void)?
 
     private override init() {
         super.init()
@@ -70,6 +72,9 @@ public final class APNsPushManager: NSObject, UNUserNotificationCenterDelegate {
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
+        Task { @MainActor in
+            APNsPushManager.shared.onForegroundNotificationArrived?()
+        }
         completionHandler([.banner, .list, .sound])
     }
 
@@ -81,12 +86,31 @@ public final class APNsPushManager: NSObject, UNUserNotificationCenterDelegate {
         let userInfo = response.notification.request.content.userInfo
         let otp = userInfo["extracted_otp"] as? String
         let sender = (userInfo["sender"] as? String) ?? ""
-        let subID = Int32((userInfo["sub_id"] as? Int) ?? 1)
+        let subID: Int32 = if let num = userInfo["sub_id"] as? NSNumber {
+            num.int32Value
+        } else if let str = userInfo["sub_id"] as? String, let parsed = Int32(str) {
+            parsed
+        } else {
+            1
+        }
         let actionID = response.actionIdentifier
         let replyText = (response as? UNTextInputNotificationResponse)?.userText
 
         nonisolated(unsafe) let done = completionHandler
         Task { @MainActor in
+            var bgTask: UIBackgroundTaskIdentifier = .invalid
+            bgTask = UIApplication.shared.beginBackgroundTask(withName: "CellBridgeQuickReply") {
+                if bgTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTask)
+                    bgTask = .invalid
+                }
+            }
+            defer {
+                if bgTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTask)
+                }
+            }
+
             switch actionID {
             case Self.actionCopyOTP:
                 if let otp, !otp.isEmpty {
@@ -94,7 +118,11 @@ public final class APNsPushManager: NSObject, UNUserNotificationCenterDelegate {
                 }
             case Self.actionQuickReply:
                 if let replyText, !replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !sender.isEmpty {
-                    APNsPushManager.shared.onQuickReplySubmitted?(sender, subID, replyText)
+                    await APNsPushManager.shared.onQuickReplySubmitted?(sender, subID, replyText)
+                }
+            case UNNotificationDefaultActionIdentifier:
+                if !sender.isEmpty {
+                    APNsPushManager.shared.onNotificationTappedForThread?(sender)
                 }
             default:
                 break

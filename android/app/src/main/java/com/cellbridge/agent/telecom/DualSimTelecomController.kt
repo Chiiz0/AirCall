@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.telecom.PhoneAccount
 import android.telecom.PhoneAccountHandle
 import android.telecom.TelecomManager
 import android.telephony.SubscriptionInfo
@@ -17,6 +18,7 @@ data class SimAccountMeta(
     val carrierName: String,
     val phoneNumber: String,
     val simLabel: String,
+    val iccidSuffix: String,
     val accountHandle: PhoneAccountHandle?
 )
 
@@ -32,32 +34,51 @@ class DualSimTelecomController(private val context: Context) {
             subscriptionManager?.activeSubscriptionInfoList.orEmpty()
         }.getOrDefault(emptyList())
 
-        val handles: List<PhoneAccountHandle> = runCatching {
+        val rawHandles: List<PhoneAccountHandle> = runCatching {
             telecomManager?.callCapablePhoneAccounts.orEmpty()
         }.getOrDefault(emptyList())
+        val handles: List<PhoneAccountHandle> = rawHandles.filter { h ->
+            val acct = runCatching { telecomManager?.getPhoneAccount(h) }.getOrNull()
+            acct == null || !acct.hasCapabilities(PhoneAccount.CAPABILITY_SELF_MANAGED)
+        }.ifEmpty { rawHandles }
 
-        return subs.sortedBy { it.simSlotIndex }.map { sub ->
-            val subId = sub.subscriptionId
-            val slot = sub.simSlotIndex
-            val matchedHandle = handles.firstOrNull { handle ->
-                resolveSubIdForHandle(handle) == subId || handle.id.contains(subId.toString())
+        return subs.sortedBy { if (it.simSlotIndex >= 0) it.simSlotIndex else Int.MAX_VALUE }
+            .mapIndexed { idx, sub ->
+                val subId = sub.subscriptionId
+                val rawSlot = sub.simSlotIndex
+                val effectiveSlot = if (rawSlot >= 0) rawSlot else idx
+                val iccidFull = runCatching { sub.iccId.orEmpty() }.getOrDefault("")
+                val matchedIdx = selectBestHandleIndex(
+                    targetSubId = subId,
+                    targetIccid = iccidFull,
+                    fallbackOrderIndex = idx,
+                    totalSubs = subs.size,
+                    handleCandidates = handles.map { h -> h.id to resolveSubIdForHandle(h) }
+                )
+                val matchedHandle = matchedIdx?.let { handles.getOrNull(it) }
+
+                val isEsim = runCatching { sub.isEmbedded }.getOrDefault(false)
+                val slotTag = if (isEsim && rawSlot < 0) "eSIM" else "SIM${effectiveSlot + 1}"
+                val netCarrier = sub.carrierName?.toString()?.trim().orEmpty()
+                val dispName = sub.displayName?.toString()?.trim().orEmpty()
+                val carrier = formatSimCarrierLabel(dispName, netCarrier, slotTag)
+                val number = runCatching {
+                    subscriptionManager.getPhoneNumber(subId)
+                }.getOrDefault("").ifBlank {
+                    @Suppress("DEPRECATION")
+                    sub.number.orEmpty()
+                }
+                val iccidSuffix = iccidFull.takeLast(4)
+                SimAccountMeta(
+                    subId = subId,
+                    slotIndex = effectiveSlot,
+                    carrierName = carrier,
+                    phoneNumber = number,
+                    simLabel = if (isEsim && !slotTag.contains("eSIM")) "$slotTag(eSIM) $carrier" else "$slotTag $carrier",
+                    iccidSuffix = iccidSuffix,
+                    accountHandle = matchedHandle
+                )
             }
-            val carrier = sub.carrierName?.toString().orEmpty().ifBlank { "SIM ${slot + 1}" }
-            val number = runCatching {
-                subscriptionManager.getPhoneNumber(subId)
-            }.getOrDefault("").ifBlank {
-                @Suppress("DEPRECATION")
-                sub.number.orEmpty()
-            }
-            SimAccountMeta(
-                subId = subId,
-                slotIndex = slot,
-                carrierName = carrier,
-                phoneNumber = number,
-                simLabel = "SIM${slot + 1} $carrier",
-                accountHandle = matchedHandle
-            )
-        }
     }
 
     @SuppressLint("MissingPermission")
@@ -76,11 +97,15 @@ class DualSimTelecomController(private val context: Context) {
         if (cleaned.isEmpty()) return false
 
         val accounts = listActiveSimAccounts()
+        if (accounts.isEmpty()) {
+            Log.w(TAG, "No active SIM accounts available for placeOutgoingCall")
+            return false
+        }
         val target = when {
-            subId > 0 -> accounts.firstOrNull { it.subId == subId }
+            subId >= 0 -> accounts.firstOrNull { it.subId == subId }
             slotIndex >= 0 -> accounts.firstOrNull { it.slotIndex == slotIndex }
             else -> accounts.firstOrNull()
-        } ?: accounts.firstOrNull()
+        } ?: accounts.firstOrNull() ?: return false
 
         val extras = Bundle()
         target?.accountHandle?.let { handle ->
@@ -109,5 +134,64 @@ class DualSimTelecomController(private val context: Context) {
 
     companion object {
         private const val TAG = "DualSimTelecom"
+        private val GENERIC_SIM_DISPLAY_REGEX = Regex("""^(sim|card|slot|卡)\s*[0-9]*$""", RegexOption.IGNORE_CASE)
+
+        internal fun formatSimCarrierLabel(displayName: String, networkCarrier: String, fallbackSlotTag: String): String {
+            val disp = displayName.trim()
+            val net = networkCarrier.trim()
+            val hasCustomDisp = disp.isNotEmpty() && !GENERIC_SIM_DISPLAY_REGEX.matches(disp)
+            return when {
+                hasCustomDisp && net.isNotEmpty() &&
+                    !disp.contains(net, ignoreCase = true) &&
+                    !net.contains(disp, ignoreCase = true) -> "$disp ($net)"
+                net.isNotEmpty() -> net
+                hasCustomDisp -> disp
+                else -> fallbackSlotTag
+            }
+        }
+
+        /**
+         * Strictly matches a SIM subscription against Telecom PhoneAccountHandles without false-matching
+         * single-digit `subId`s (e.g. `1`) inside 20-digit ICCIDs (`898601...`) or multi-digit `subId`s (`12`).
+         */
+        internal fun selectBestHandleIndex(
+            targetSubId: Int,
+            targetIccid: String,
+            fallbackOrderIndex: Int,
+            totalSubs: Int,
+            handleCandidates: List<Pair<String, Int>>
+        ): Int? {
+            if (handleCandidates.isEmpty()) return null
+            // 1. Authoritative TelephonyManager.getSubscriptionId(handle) match
+            val byResolvedSub = handleCandidates.indexOfFirst { (_, resolvedSub) ->
+                targetSubId >= 0 && resolvedSub == targetSubId
+            }
+            if (byResolvedSub >= 0) return byResolvedSub
+
+            // 2. Full ICCID match (Samsung OneUI / Xiaomi / Pixel eSIM handles using ICCID strings)
+            if (targetIccid.length >= 10) {
+                val byIccid = handleCandidates.indexOfFirst { (id, _) ->
+                    id.contains(targetIccid, ignoreCase = true)
+                }
+                if (byIccid >= 0) return byIccid
+            }
+
+            // 3. Exact ID or bounded token match on short non-ICCID handle IDs (e.g. "1" or "sub_1", never "12" or 20-digit ICCID!)
+            if (targetSubId >= 0) {
+                val subStr = targetSubId.toString()
+                val tokenRegex = Regex("""(^|[^0-9])${Regex.escape(subStr)}([^0-9]|$)""")
+                val byToken = handleCandidates.indexOfFirst { (id, _) ->
+                    id.equals(subStr, ignoreCase = true) || (id.length < 15 && tokenRegex.containsMatchIn(id))
+                }
+                if (byToken >= 0) return byToken
+            }
+
+            // 4. Slot-index alignment fallback
+            return if (handleCandidates.size == totalSubs && fallbackOrderIndex in handleCandidates.indices) {
+                fallbackOrderIndex
+            } else {
+                0
+            }
+        }
     }
 }

@@ -123,7 +123,7 @@ public  final class BatteryTelemetry extends
   private boolean chargeBypassActive_;
   /**
    * <pre>
-   * True when mmi_charging_enable == 0 holding ~50%
+   * True when OEM charging switch is holding ~50%
    * </pre>
    *
    * <code>bool charge_bypass_active = 4;</code>
@@ -135,7 +135,7 @@ public  final class BatteryTelemetry extends
   }
   /**
    * <pre>
-   * True when mmi_charging_enable == 0 holding ~50%
+   * True when OEM charging switch is holding ~50%
    * </pre>
    *
    * <code>bool charge_bypass_active = 4;</code>
@@ -147,7 +147,7 @@ public  final class BatteryTelemetry extends
   }
   /**
    * <pre>
-   * True when mmi_charging_enable == 0 holding ~50%
+   * True when OEM charging switch is holding ~50%
    * </pre>
    *
    * <code>bool charge_bypass_active = 4;</code>
@@ -199,7 +199,7 @@ public  final class BatteryTelemetry extends
   private java.lang.String chgNodePath_;
   /**
    * <pre>
-   * Resolved Oplus sysfs control path
+   * Resolved OEM sysfs charge switch profile &amp; path (or "UNSUPPORTED")
    * </pre>
    *
    * <code>string chg_node_path = 6;</code>
@@ -211,7 +211,7 @@ public  final class BatteryTelemetry extends
   }
   /**
    * <pre>
-   * Resolved Oplus sysfs control path
+   * Resolved OEM sysfs charge switch profile &amp; path (or "UNSUPPORTED")
    * </pre>
    *
    * <code>string chg_node_path = 6;</code>
@@ -224,7 +224,7 @@ public  final class BatteryTelemetry extends
   }
   /**
    * <pre>
-   * Resolved Oplus sysfs control path
+   * Resolved OEM sysfs charge switch profile &amp; path (or "UNSUPPORTED")
    * </pre>
    *
    * <code>string chg_node_path = 6;</code>
@@ -239,7 +239,7 @@ public  final class BatteryTelemetry extends
   }
   /**
    * <pre>
-   * Resolved Oplus sysfs control path
+   * Resolved OEM sysfs charge switch profile &amp; path (or "UNSUPPORTED")
    * </pre>
    *
    * <code>string chg_node_path = 6;</code>
@@ -250,7 +250,7 @@ public  final class BatteryTelemetry extends
   }
   /**
    * <pre>
-   * Resolved Oplus sysfs control path
+   * Resolved OEM sysfs charge switch profile &amp; path (or "UNSUPPORTED")
    * </pre>
    *
    * <code>string chg_node_path = 6;</code>
@@ -470,7 +470,7 @@ public  final class BatteryTelemetry extends
 
     /**
      * <pre>
-     * True when mmi_charging_enable == 0 holding ~50%
+     * True when OEM charging switch is holding ~50%
      * </pre>
      *
      * <code>bool charge_bypass_active = 4;</code>
@@ -482,7 +482,7 @@ public  final class BatteryTelemetry extends
     }
     /**
      * <pre>
-     * True when mmi_charging_enable == 0 holding ~50%
+     * True when OEM charging switch is holding ~50%
      * </pre>
      *
      * <code>bool charge_bypass_active = 4;</code>
@@ -496,7 +496,7 @@ public  final class BatteryTelemetry extends
     }
     /**
      * <pre>
-     * True when mmi_charging_enable == 0 holding ~50%
+     * True when OEM charging switch is holding ~50%
      * </pre>
      *
      * <code>bool charge_bypass_active = 4;</code>
@@ -550,7 +550,7 @@ public  final class BatteryTelemetry extends
 
     /**
      * <pre>
-     * Resolved Oplus sysfs control path
+     * Resolved OEM sysfs charge switch profile &amp; path (or "UNSUPPORTED")
      * </pre>
      *
      * <code>string chg_node_path = 6;</code>
@@ -562,7 +562,7 @@ public  final class BatteryTelemetry extends
     }
     /**
      * <pre>
-     * Resolved Oplus sysfs control path
+     * Resolved OEM sysfs charge switch profile &amp; path (or "UNSUPPORTED")
      * </pre>
      *
      * <code>string chg_node_path = 6;</code>
@@ -575,7 +575,7 @@ public  final class BatteryTelemetry extends
     }
     /**
      * <pre>
-     * Resolved Oplus sysfs control path
+     * Resolved OEM sysfs charge switch profile &amp; path (or "UNSUPPORTED")
      * </pre>
      *
      * <code>string chg_node_path = 6;</code>
@@ -590,7 +590,7 @@ public  final class BatteryTelemetry extends
     }
     /**
      * <pre>
-     * Resolved Oplus sysfs control path
+     * Resolved OEM sysfs charge switch profile &amp; path (or "UNSUPPORTED")
      * </pre>
      *
      * <code>string chg_node_path = 6;</code>
@@ -603,7 +603,7 @@ public  final class BatteryTelemetry extends
     }
     /**
      * <pre>
-     * Resolved Oplus sysfs control path
+     * Resolved OEM sysfs charge switch profile &amp; path (or "UNSUPPORTED")
      * </pre>
      *
      * <code>string chg_node_path = 6;</code>

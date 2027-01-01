@@ -7,7 +7,7 @@ package com.cellbridge.agent.proto.v1;
 
 /**
  * <pre>
- * DeviceCommandType defines remote unattended maintenance operations for OnePlus 11 (PHB110).
+ * DeviceCommandType defines remote unattended maintenance operations for the Android gateway.
  * </pre>
  *
  * Protobuf enum {@code cellbridge.v1.DeviceCommandType}
@@ -29,7 +29,7 @@ public enum DeviceCommandType
   DEVICE_COMMAND_TYPE_TOGGLE_AIRPLANE_RECOVER(1),
   /**
    * <pre>
-   * Enable/disable Oplus mmi_charging_enable 45-55% lock
+   * Enable/disable multi-OEM sysfs 45-55% battery lock
    * </pre>
    *
    * <code>DEVICE_COMMAND_TYPE_SET_CHARGE_LIMIT = 2;</code>
@@ -37,7 +37,7 @@ public enum DeviceCommandType
   DEVICE_COMMAND_TYPE_SET_CHARGE_LIMIT(2),
   /**
    * <pre>
-   * Verify SM8550 CallAudioTap health &amp; latency
+   * Verify digital CallAudioTap health &amp; latency
    * </pre>
    *
    * <code>DEVICE_COMMAND_TYPE_RUN_AUDIO_LOOPBACK_TEST = 3;</code>
@@ -53,7 +53,7 @@ public enum DeviceCommandType
   DEVICE_COMMAND_TYPE_FORCE_SYNC_STATUS(4),
   /**
    * <pre>
-   * Switch between MODE_CALL_REDIRECT and TYPE_TELEPHONY
+   * Switch between AUTO, MODE_CALL_REDIRECT, TYPE_TELEPHONY, INCALL_REDIRECT_COMPAT
    * </pre>
    *
    * <code>DEVICE_COMMAND_TYPE_SWITCH_AUDIO_STRATEGY = 5;</code>
@@ -76,7 +76,7 @@ public enum DeviceCommandType
   public static final int DEVICE_COMMAND_TYPE_TOGGLE_AIRPLANE_RECOVER_VALUE = 1;
   /**
    * <pre>
-   * Enable/disable Oplus mmi_charging_enable 45-55% lock
+   * Enable/disable multi-OEM sysfs 45-55% battery lock
    * </pre>
    *
    * <code>DEVICE_COMMAND_TYPE_SET_CHARGE_LIMIT = 2;</code>
@@ -84,7 +84,7 @@ public enum DeviceCommandType
   public static final int DEVICE_COMMAND_TYPE_SET_CHARGE_LIMIT_VALUE = 2;
   /**
    * <pre>
-   * Verify SM8550 CallAudioTap health &amp; latency
+   * Verify digital CallAudioTap health &amp; latency
    * </pre>
    *
    * <code>DEVICE_COMMAND_TYPE_RUN_AUDIO_LOOPBACK_TEST = 3;</code>
@@ -100,7 +100,7 @@ public enum DeviceCommandType
   public static final int DEVICE_COMMAND_TYPE_FORCE_SYNC_STATUS_VALUE = 4;
   /**
    * <pre>
-   * Switch between MODE_CALL_REDIRECT and TYPE_TELEPHONY
+   * Switch between AUTO, MODE_CALL_REDIRECT, TYPE_TELEPHONY, INCALL_REDIRECT_COMPAT
    * </pre>
    *
    * <code>DEVICE_COMMAND_TYPE_SWITCH_AUDIO_STRATEGY = 5;</code>

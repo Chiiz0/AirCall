@@ -81,6 +81,8 @@ public final class LocalBridgeStore: @unchecked Sendable {
         execSQL("PRAGMA journal_mode = WAL;")
         execSQL("PRAGMA synchronous = NORMAL;")
         execSQL("PRAGMA busy_timeout = 5000;")
+        execSQL("PRAGMA wal_autocheckpoint = 500;")
+        execSQL("PRAGMA journal_size_limit = 4194304;")
 
         execSQL("""
         CREATE TABLE IF NOT EXISTS local_sms (
@@ -98,7 +100,31 @@ public final class LocalBridgeStore: @unchecked Sendable {
         );
         CREATE INDEX IF NOT EXISTS idx_local_sms_ts ON local_sms(timestamp_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_local_sms_peer ON local_sms(peer_number, timestamp_ms ASC);
+
+        CREATE TABLE IF NOT EXISTS local_calls (
+            call_id TEXT PRIMARY KEY,
+            direction TEXT NOT NULL,
+            sub_id INTEGER NOT NULL,
+            slot_index INTEGER NOT NULL,
+            sim_label TEXT NOT NULL,
+            remote_number TEXT NOT NULL,
+            final_state TEXT NOT NULL,
+            hangup_reason TEXT NOT NULL,
+            started_at_ms INTEGER NOT NULL,
+            answered_at_ms INTEGER NOT NULL,
+            ended_at_ms INTEGER NOT NULL,
+            intercept_rule TEXT NOT NULL DEFAULT '',
+            intercept_detail TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_local_calls_ts ON local_calls(started_at_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS local_settings_kv (
+            key TEXT PRIMARY KEY,
+            json_value TEXT NOT NULL
+        );
         """)
+        execSQL("ALTER TABLE local_calls ADD COLUMN intercept_rule TEXT NOT NULL DEFAULT '';")
+        execSQL("ALTER TABLE local_calls ADD COLUMN intercept_detail TEXT NOT NULL DEFAULT '';")
     }
 
     private func execSQL(_ sql: String) {
@@ -113,12 +139,14 @@ public final class LocalBridgeStore: @unchecked Sendable {
         simLabel: String,
         sender: String,
         body: String,
-        timestampMs: Int64
+        timestampMs: Int64,
+        maxRows: Int = 5000
     ) {
         lock.lock()
         defer { lock.unlock() }
         guard let db else { return }
 
+        let normalizedPeer = PhoneNumberNormalizer.normalize(sender)
         let otp = OtpExtractor.extract(from: body)
         let sql = """
         INSERT OR IGNORE INTO local_sms (
@@ -128,13 +156,12 @@ public final class LocalBridgeStore: @unchecked Sendable {
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-        defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_text(stmt, 1, msgId, -1, SQLITE_TRANSIENT_CB)
         sqlite3_bind_int(stmt, 2, subId)
         sqlite3_bind_int(stmt, 3, slotIndex)
         sqlite3_bind_text(stmt, 4, simLabel, -1, SQLITE_TRANSIENT_CB)
-        sqlite3_bind_text(stmt, 5, sender, -1, SQLITE_TRANSIENT_CB)
+        sqlite3_bind_text(stmt, 5, normalizedPeer, -1, SQLITE_TRANSIENT_CB)
         sqlite3_bind_text(stmt, 6, body, -1, SQLITE_TRANSIENT_CB)
         sqlite3_bind_text(stmt, 7, SmsDeliveryStatusWire.delivered.rawValue, -1, SQLITE_TRANSIENT_CB)
         if let otp {
@@ -144,6 +171,9 @@ public final class LocalBridgeStore: @unchecked Sendable {
         }
         sqlite3_bind_int64(stmt, 9, timestampMs)
         sqlite3_step(stmt)
+        sqlite3_finalize(stmt)
+
+        pruneMessagesLocked(maxRows: maxRows)
     }
 
     public func insertOutboundSMS(
@@ -153,12 +183,14 @@ public final class LocalBridgeStore: @unchecked Sendable {
         simLabel: String,
         recipient: String,
         body: String,
-        timestampMs: Int64
+        timestampMs: Int64,
+        maxRows: Int = 5000
     ) {
         lock.lock()
         defer { lock.unlock() }
         guard let db else { return }
 
+        let normalizedPeer = PhoneNumberNormalizer.normalize(recipient)
         let sql = """
         INSERT OR REPLACE INTO local_sms (
             msg_id, direction, sub_id, slot_index, sim_label, peer_number,
@@ -167,17 +199,42 @@ public final class LocalBridgeStore: @unchecked Sendable {
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-        defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_text(stmt, 1, msgId, -1, SQLITE_TRANSIENT_CB)
         sqlite3_bind_int(stmt, 2, subId)
         sqlite3_bind_int(stmt, 3, slotIndex)
         sqlite3_bind_text(stmt, 4, simLabel, -1, SQLITE_TRANSIENT_CB)
-        sqlite3_bind_text(stmt, 5, recipient, -1, SQLITE_TRANSIENT_CB)
+        sqlite3_bind_text(stmt, 5, normalizedPeer, -1, SQLITE_TRANSIENT_CB)
         sqlite3_bind_text(stmt, 6, body, -1, SQLITE_TRANSIENT_CB)
         sqlite3_bind_text(stmt, 7, SmsDeliveryStatusWire.queued.rawValue, -1, SQLITE_TRANSIENT_CB)
         sqlite3_bind_int64(stmt, 8, timestampMs)
         sqlite3_step(stmt)
+        sqlite3_finalize(stmt)
+
+        pruneMessagesLocked(maxRows: maxRows)
+    }
+
+    /// Bounds `local_sms` growth so `NotificationServiceExt` stays well inside Apple's 24MB Jetsam limit,
+    /// while never evicting unread inbound messages or unsent queued outbound messages.
+    private func pruneMessagesLocked(maxRows: Int) {
+        guard let db, maxRows > 0 else { return }
+        var checkStmt: OpaquePointer?
+        let checkSQL = "SELECT 1 FROM local_sms LIMIT 1 OFFSET ?;"
+        guard sqlite3_prepare_v2(db, checkSQL, -1, &checkStmt, nil) == SQLITE_OK else { return }
+        sqlite3_bind_int(checkStmt, 1, Int32(maxRows))
+        let exceedsLimit = sqlite3_step(checkStmt) == SQLITE_ROW
+        sqlite3_finalize(checkStmt)
+        guard exceedsLimit else { return }
+
+        let pruneSQL = """
+        DELETE FROM local_sms
+        WHERE is_read != 0
+          AND delivery_status != '\(SmsDeliveryStatusWire.queued.rawValue)'
+          AND msg_id NOT IN (
+              SELECT msg_id FROM local_sms ORDER BY timestamp_ms DESC, rowid DESC LIMIT \(maxRows)
+          );
+        """
+        execSQL(pruneSQL)
     }
 
     public func updateDeliveryStatus(msgId: String, status: SmsDeliveryStatusWire) {
@@ -200,26 +257,205 @@ public final class LocalBridgeStore: @unchecked Sendable {
         defer { lock.unlock() }
         guard let db else { return }
 
-        let sql = "UPDATE local_sms SET is_read = 1 WHERE peer_number = ?;"
+        let norm = PhoneNumberNormalizer.normalize(peerNumber)
+        let sql = "UPDATE local_sms SET is_read = 1 WHERE peer_number = ? OR peer_number = ?;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_text(stmt, 1, peerNumber, -1, SQLITE_TRANSIENT_CB)
+        sqlite3_bind_text(stmt, 2, norm, -1, SQLITE_TRANSIENT_CB)
         sqlite3_step(stmt)
     }
 
-    public func loadAllMessages(limit: Int = 500) -> [StoredSMSItem] {
+    public func markAllInboundRead() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard db != nil else { return }
+        execSQL("UPDATE local_sms SET is_read = 1 WHERE is_read = 0;")
+    }
+
+    public func unreadInboundCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db else { return 0 }
+
+        var stmt: OpaquePointer?
+        let sql = "SELECT COUNT(*) FROM local_sms WHERE direction = 'inbound' AND is_read = 0;"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return 0 }
+        defer { sqlite3_finalize(stmt) }
+        return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int(stmt, 0)) : 0
+    }
+
+    public func deleteConversation(peerNumber: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db else { return }
+
+        let norm = PhoneNumberNormalizer.normalize(peerNumber)
+        let sql = "DELETE FROM local_sms WHERE peer_number = ? OR peer_number = ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, peerNumber, -1, SQLITE_TRANSIENT_CB)
+        sqlite3_bind_text(stmt, 2, norm, -1, SQLITE_TRANSIENT_CB)
+        sqlite3_step(stmt)
+    }
+
+    public func deleteMessage(msgId: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db else { return }
+
+        let sql = "DELETE FROM local_sms WHERE msg_id = ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, msgId, -1, SQLITE_TRANSIENT_CB)
+        sqlite3_step(stmt)
+    }
+
+    public func upsertCallLogs(_ entries: [CallLogEntryWire], maxRows: Int = 500) {
+        guard !entries.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db else { return }
+
+        let sql = """
+        INSERT OR REPLACE INTO local_calls (
+            call_id, direction, sub_id, slot_index, sim_label, remote_number,
+            final_state, hangup_reason, started_at_ms, answered_at_ms, ended_at_ms,
+            intercept_rule, intercept_detail
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(stmt) }
+
+        for entry in entries where !entry.call_id.isEmpty {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            sqlite3_bind_text(stmt, 1, entry.call_id, -1, SQLITE_TRANSIENT_CB)
+            sqlite3_bind_text(stmt, 2, entry.direction ?? "inbound", -1, SQLITE_TRANSIENT_CB)
+            sqlite3_bind_int(stmt, 3, entry.sub_id ?? 1)
+            sqlite3_bind_int(stmt, 4, entry.slot_index ?? 0)
+            sqlite3_bind_text(stmt, 5, entry.sim_label ?? "SIM1", -1, SQLITE_TRANSIENT_CB)
+            sqlite3_bind_text(stmt, 6, entry.remote_number ?? "未知号码", -1, SQLITE_TRANSIENT_CB)
+            sqlite3_bind_text(stmt, 7, (entry.final_state ?? .ended).rawValue, -1, SQLITE_TRANSIENT_CB)
+            sqlite3_bind_text(stmt, 8, (entry.hangup_reason ?? .unspecified).rawValue, -1, SQLITE_TRANSIENT_CB)
+            sqlite3_bind_int64(stmt, 9, entry.started_at_ms?.value ?? 0)
+            sqlite3_bind_int64(stmt, 10, entry.answered_at_ms?.value ?? 0)
+            sqlite3_bind_int64(stmt, 11, entry.ended_at_ms?.value ?? 0)
+            sqlite3_bind_text(stmt, 12, entry.intercept_rule ?? "", -1, SQLITE_TRANSIENT_CB)
+            sqlite3_bind_text(stmt, 13, entry.intercept_detail ?? "", -1, SQLITE_TRANSIENT_CB)
+            sqlite3_step(stmt)
+        }
+
+        if maxRows > 0 {
+            let pruneSQL = """
+            DELETE FROM local_calls WHERE call_id NOT IN (
+                SELECT call_id FROM local_calls ORDER BY started_at_ms DESC LIMIT \(maxRows)
+            );
+            """
+            execSQL(pruneSQL)
+        }
+    }
+
+    public func loadRecentCalls(limit: Int = 150) -> [CallLogEntryWire] {
         lock.lock()
         defer { lock.unlock() }
         guard let db else { return [] }
 
         let sql = """
+        SELECT call_id, direction, sub_id, slot_index, sim_label, remote_number,
+               final_state, hangup_reason, started_at_ms, answered_at_ms, ended_at_ms,
+               intercept_rule, intercept_detail
+        FROM local_calls
+        ORDER BY started_at_ms DESC
+        LIMIT ?;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_int(stmt, 1, Int32(limit))
+
+        var out: [CallLogEntryWire] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let ruleStr = colString(stmt, 11)
+            let detailStr = colString(stmt, 12)
+            out.append(
+                CallLogEntryWire(
+                    call_id: colString(stmt, 0),
+                    direction: colString(stmt, 1),
+                    sub_id: sqlite3_column_int(stmt, 2),
+                    slot_index: sqlite3_column_int(stmt, 3),
+                    sim_label: colString(stmt, 4),
+                    remote_number: colString(stmt, 5),
+                    final_state: CallStateWire(rawValue: colString(stmt, 6)) ?? .ended,
+                    hangup_reason: HangupReasonWire(rawValue: colString(stmt, 7)) ?? .unspecified,
+                    started_at_ms: ProtoInt64(sqlite3_column_int64(stmt, 8)),
+                    answered_at_ms: ProtoInt64(sqlite3_column_int64(stmt, 9)),
+                    ended_at_ms: ProtoInt64(sqlite3_column_int64(stmt, 10)),
+                    intercept_rule: ruleStr.isEmpty ? nil : ruleStr,
+                    intercept_detail: detailStr.isEmpty ? nil : detailStr
+                )
+            )
+        }
+        return out
+    }
+
+    public func saveCallShieldPolicy(_ policy: CallShieldPolicyWire) {
+        guard let data = try? JSONEncoder().encode(policy),
+              let json = String(data: data, encoding: .utf8) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db else { return }
+
+        let sql = "INSERT OR REPLACE INTO local_settings_kv (key, json_value) VALUES ('call_shield_policy', ?);"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, json, -1, SQLITE_TRANSIENT_CB)
+        sqlite3_step(stmt)
+    }
+
+    public func loadCallShieldPolicy() -> CallShieldPolicyWire {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db else { return .defaultPolicy() }
+
+        let sql = "SELECT json_value FROM local_settings_kv WHERE key = 'call_shield_policy' LIMIT 1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return .defaultPolicy() }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return .defaultPolicy() }
+        let raw = colString(stmt, 0)
+        if let decoded = try? JSONDecoder().decode(CallShieldPolicyWire.self, from: Data(raw.utf8)) {
+            return decoded
+        }
+        return .defaultPolicy()
+    }
+
+    public func loadAllMessages(limit: Int = 1000) -> [StoredSMSItem] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db else { return [] }
+
+        // Fetch the newest `limit` messages via DESC subquery, then present in chronological ASC order!
+        let sql = """
         SELECT msg_id, direction, sub_id, slot_index, sim_label, peer_number,
                body, delivery_status, extracted_otp, timestamp_ms, is_read
-        FROM local_sms
-        ORDER BY timestamp_ms ASC
-        LIMIT ?;
+        FROM (
+            SELECT msg_id, direction, sub_id, slot_index, sim_label, peer_number,
+                   body, delivery_status, extracted_otp, timestamp_ms, is_read
+            FROM local_sms
+            ORDER BY timestamp_ms DESC
+            LIMIT ?
+        )
+        ORDER BY timestamp_ms ASC;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
@@ -260,6 +496,48 @@ public final class LocalBridgeStore: @unchecked Sendable {
         return items
     }
 
+    /// Returns outbound SMS messages still in `SMS_DELIVERY_STATUS_QUEUED` so they can be re-flushed on reconnect.
+    public func loadQueuedOutboundSMS(limit: Int = 50) -> [StoredSMSItem] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db else { return [] }
+
+        let sql = """
+        SELECT msg_id, direction, sub_id, slot_index, sim_label, peer_number,
+               body, delivery_status, extracted_otp, timestamp_ms, is_read
+        FROM local_sms
+        WHERE direction = 'outbound' AND delivery_status = ?
+        ORDER BY timestamp_ms ASC
+        LIMIT ?;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, SmsDeliveryStatusWire.queued.rawValue, -1, SQLITE_TRANSIENT_CB)
+        sqlite3_bind_int(stmt, 2, Int32(limit))
+
+        var items: [StoredSMSItem] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            items.append(
+                StoredSMSItem(
+                    msgId: colString(stmt, 0),
+                    direction: colString(stmt, 1),
+                    subId: sqlite3_column_int(stmt, 2),
+                    slotIndex: sqlite3_column_int(stmt, 3),
+                    simLabel: colString(stmt, 4),
+                    peerNumber: colString(stmt, 5),
+                    body: colString(stmt, 6),
+                    deliveryStatus: SmsDeliveryStatusWire(rawValue: colString(stmt, 7)) ?? .queued,
+                    extractedOtp: nil,
+                    timestampMs: sqlite3_column_int64(stmt, 9),
+                    isRead: true
+                )
+            )
+        }
+        return items
+    }
+
     public func latestMessageTimestampMs() -> Int64 {
         lock.lock()
         defer { lock.unlock() }
@@ -271,6 +549,17 @@ public final class LocalBridgeStore: @unchecked Sendable {
         }
         defer { sqlite3_finalize(stmt) }
         return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : 0
+    }
+
+    /// Wipes all locally cached SMS threads and call history and scrubs residual WAL / freelist pages on disk.
+    public func clearAllLocalData() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard db != nil else { return }
+        execSQL("DELETE FROM local_sms; DELETE FROM local_calls; DELETE FROM local_settings_kv;")
+        execSQL("PRAGMA wal_checkpoint(TRUNCATE);")
+        execSQL("VACUUM;")
+        execSQL("PRAGMA wal_checkpoint(TRUNCATE);")
     }
 
     private func colString(_ stmt: OpaquePointer?, _ index: Int32) -> String {

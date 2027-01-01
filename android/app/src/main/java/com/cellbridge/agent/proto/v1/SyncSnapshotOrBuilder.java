@@ -76,4 +76,15 @@ public interface SyncSnapshotOrBuilder extends
    * @return The androidOnline.
    */
   boolean getAndroidOnline();
+
+  /**
+   * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 7;</code>
+   * @return Whether the callShieldPolicy field is set.
+   */
+  boolean hasCallShieldPolicy();
+  /**
+   * <code>.cellbridge.v1.CallShieldPolicy call_shield_policy = 7;</code>
+   * @return The callShieldPolicy.
+   */
+  com.cellbridge.agent.proto.v1.CallShieldPolicy getCallShieldPolicy();
 }

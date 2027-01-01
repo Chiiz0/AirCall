@@ -1,9 +1,19 @@
 import Foundation
 import Observation
+import UserNotifications
+
+public enum BridgeTab: Hashable, Sendable {
+    case dialer
+    case sms
+    case shield
+    case monitor
+    case settings
+}
 
 public struct SMSThreadSummary: Identifiable, Hashable, Sendable {
     public var id: String { peerNumber }
     public let peerNumber: String
+    public let peerDisplayName: String?
     public let latestBody: String
     public let latestSimLabel: String
     public let latestSubId: Int32
@@ -19,23 +29,49 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
     // Connection & Gateway telemetry
     public var serverConnected: Bool = false
+    public var signalingRttMs: Int?
+    public var activeServerNodeLabel: String = ""
     public var androidOnline: Bool = false
     public var sims: [SimCardStatusWire] = []
     public var battery: BatteryTelemetryWire?
     public var audioTelemetry: AudioEngineTelemetryWire?
-    public var gatewayModel: String = "PHB110"
-    public var gatewayOS: String = "ColorOS / Android 13+"
+    public var gatewayModel: String = "Android 网关"
+    public var gatewayOS: String = "Android 13+"
     public var gatewayUptimeSec: Int64 = 0
     public var basebandHealCount: Int32 = 0
     public var rtcConnectionState: String = "idle"
     public var lastDiagnosticSummary: String = ""
+    public var pairingBannerMessage: String?
+    public var isDemoMode: Bool = false
     public var latestAlerts: [SystemAlertWire] = []
+    private var contactsVersion: Int = 0
 
-    // Calls & SMS
-    public var selectedDialSubID: Int32 = 1
+    // Calls, SMS, Shield & Navigation
+    public var selectedTab: BridgeTab = .dialer {
+        didSet {
+            if selectedTab == .shield {
+                unreadInterceptCount = 0
+            }
+        }
+    }
+    public var callShieldPolicy: CallShieldPolicyWire = .defaultPolicy()
+    public var unreadInterceptCount: Int = 0
+    public var pendingNavigationSmsPeer: String?
+    public var selectedDialSubID: Int32 = 1 {
+        didSet {
+            let chosen = sims.first(where: { $0.sub_id == selectedDialSubID }) ?? sims.first
+            updateOutgoingSimHint(
+                subID: chosen?.sub_id ?? selectedDialSubID,
+                simLabel: chosen?.displayLabel ?? "SIM\(selectedDialSubID)"
+            )
+        }
+    }
+    @ObservationIgnored private let simHintLock = NSLock()
+    @ObservationIgnored nonisolated(unsafe) private var cachedOutgoingSimHint: (subID: Int32, simLabel: String) = (1, "SIM1")
     public var activeCall: ActiveCallSession?
     public var recentCalls: [CallLogEntryWire] = []
     public var allMessages: [StoredSMSItem] = []
+    public var smsSearchQuery: String = ""
 
     // Push tokens
     private var voipTokenHex: String = ""
@@ -66,6 +102,20 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             }
         }
 
+        callMgr.onCallEndedLog = { [weak self] entry in
+            Task { @MainActor in
+                LocalBridgeStore.shared.upsertCallLogs([entry])
+                self?.reloadCallsFromSQLite()
+            }
+        }
+
+        callMgr.defaultOutgoingSimProvider = { [weak self] in
+            guard let self else { return (1, "SIM1") }
+            self.simHintLock.lock()
+            defer { self.simHintLock.unlock() }
+            return self.cachedOutgoingSimHint
+        }
+
         voipMgr.onVoIPTokenUpdated = { [weak self] hex in
             Task { @MainActor in
                 self?.voipTokenHex = hex
@@ -84,16 +134,43 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             self?.sendPushTokenRegistration()
         }
 
+        APNsPushManager.shared.onForegroundNotificationArrived = { [weak self] in
+            self?.reloadMessagesFromSQLite()
+        }
+
+        APNsPushManager.shared.onNotificationTappedForThread = { [weak self] sender in
+            guard let self else { return }
+            self.reloadMessagesFromSQLite()
+            self.selectedTab = .sms
+            self.pendingNavigationSmsPeer = PhoneNumberNormalizer.normalize(sender)
+        }
+
         APNsPushManager.shared.onQuickReplySubmitted = { [weak self] recipient, subID, body in
-            self?.sendSMS(to: recipient, body: body, subID: subID)
+            guard let self else { return }
+            await self.sendSMSAndAwaitFlush(to: recipient, body: body, subID: subID)
         }
 
         ws.onConnectionStateChanged = { [weak self] connected in
             Task { @MainActor in
                 self?.serverConnected = connected
-                if connected {
+                if !connected {
+                    self?.signalingRttMs = nil
+                } else {
                     self?.sendPushTokenRegistration()
+                    self?.flushDurableQueuedOutboundSMS()
                 }
+            }
+        }
+
+        ws.onPingRTTUpdated = { [weak self] rtt in
+            Task { @MainActor in
+                self?.signalingRttMs = rtt
+            }
+        }
+
+        ws.onActiveNodeUpdated = { [weak self] label in
+            Task { @MainActor in
+                self?.activeServerNodeLabel = label
             }
         }
 
@@ -103,27 +180,246 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             }
         }
 
+        ContactResolver.shared.onContactsUpdated = { [weak self] in
+            Task { @MainActor in
+                self?.notifyContactsReloaded()
+                self?.refreshSyncedContactHashesIfNeeded()
+            }
+        }
+
+        self.callShieldPolicy = LocalBridgeStore.shared.loadCallShieldPolicy()
         reloadMessagesFromSQLite()
+        reloadCallsFromSQLite()
     }
 
     public func bootstrap() {
+        ingestStagedProvisionFileIfPresent()
         APNsPushManager.shared.configureCategoriesAndRequestPermission()
+        ContactResolver.shared.requestAccessAndReload { [weak self] in
+            Task { @MainActor in
+                self?.contactsVersion &+= 1
+            }
+        }
         reloadMessagesFromSQLite()
+        reloadCallsFromSQLite()
         wsClient.start()
+    }
+
+    private func ingestStagedProvisionFileIfPresent() {
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return
+        }
+        let provURL = docs.appendingPathComponent("ios-provision.json")
+        guard FileManager.default.fileExists(atPath: provURL.path),
+              let raw = try? String(contentsOf: provURL, encoding: .utf8) else {
+            return
+        }
+        let parsed = SharedKeychain.parseProvisioningPayload(raw)
+        if parsed.hasAnyField {
+            SharedKeychain.applyProvisioningBundle(parsed)
+            isDemoMode = false
+        }
+        try? FileManager.default.removeItem(at: provURL)
     }
 
     public func reloadMessagesFromSQLite() {
         self.allMessages = LocalBridgeStore.shared.loadAllMessages()
+        let unread = LocalBridgeStore.shared.unreadInboundCount()
+        UNUserNotificationCenter.current().setBadgeCount(unread) { _ in }
+    }
+
+    public func reloadCallsFromSQLite() {
+        self.recentCalls = LocalBridgeStore.shared.loadRecentCalls()
+    }
+
+    public var interceptedCalls: [CallLogEntryWire] {
+        recentCalls.filter(\.isIntercepted)
+    }
+
+    public var todayInterceptedCount: Int {
+        let cal = Calendar.current
+        let now = Date()
+        return interceptedCalls.filter { item in
+            guard let ms = item.started_at_ms?.value, ms > 0 else { return false }
+            return cal.isDate(Date(timeIntervalSince1970: Double(ms) / 1000.0), inSameDayAs: now)
+        }.count
+    }
+
+    // MARK: - Cross-ROM Call Shield Controls
+
+    public func updateCallShieldPolicy(_ mutate: (inout CallShieldPolicyWire) -> Void) {
+        var next = callShieldPolicy
+        mutate(&next)
+        if next.enabled == true {
+            next.contact_hashes = ContactResolver.shared.allIndexedContactHashes()
+        }
+        next.updated_at_ms = ProtoInt64(Int64(Date().timeIntervalSince1970 * 1000))
+        callShieldPolicy = next
+        LocalBridgeStore.shared.saveCallShieldPolicy(next)
+
+        if !isDemoMode {
+            var env = BridgeEnvelope(type: "shield.policy_update")
+            env.call_shield_policy = next
+            wsClient.send(env, queueIfOffline: true)
+        }
+    }
+
+    /// One-tap activation of cross-ROM smart anti-spam rules across active SIM cards.
+    public func setOneTapSmartShield(enabled: Bool) {
+        updateCallShieldPolicy { pol in
+            pol.enabled = enabled
+            if enabled {
+                if pol.cloud_lookup_enabled == nil { pol.cloud_lookup_enabled = true }
+                if pol.federated_learning_enabled == nil { pol.federated_learning_enabled = true }
+                if (pol.feed_refresh_interval_hours ?? 0) <= 0 { pol.feed_refresh_interval_hours = 12 }
+                for slot in [Int32(0), Int32(1)] {
+                    pol.updateRule(forSlot: slot) { r in
+                        if r.enabled == nil { r.enabled = true }
+                        if r.block_anonymous == nil { r.block_anonymous = true }
+                        if r.block_marketing == nil { r.block_marketing = true }
+                        if r.block_virtual_operators == nil { r.block_virtual_operators = true }
+                        if r.allow_repeated_calls == nil { r.allow_repeated_calls = true }
+                    }
+                }
+            }
+        }
+        pairingBannerMessage = enabled ? "已一键开启系统级智能防骚扰与云端情报联防" : "已暂停全局骚扰拦截"
+    }
+
+    public func addRemoteShieldFeedURL(_ rawURL: String) {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("https://") || lower.hasPrefix("http://") else {
+            pairingBannerMessage = "请输入以 https:// 或 http:// 开头的规则订阅地址"
+            return
+        }
+        updateCallShieldPolicy { pol in
+            pol.enabled = true
+            pol.cloud_lookup_enabled = true
+            var urls = pol.remote_feed_urls ?? []
+            if !urls.contains(trimmed) {
+                urls.append(trimmed)
+            }
+            pol.remote_feed_urls = urls
+        }
+        pairingBannerMessage = "已添加云端规则订阅源，服务端正在同步..."
+    }
+
+    public func removeRemoteShieldFeedURL(_ url: String) {
+        updateCallShieldPolicy { pol in
+            pol.remote_feed_urls = (pol.remote_feed_urls ?? []).filter { $0 != url }
+        }
+    }
+
+    public func triggerRemoteShieldFeedRefresh() {
+        var next = callShieldPolicy
+        next.updated_at_ms = ProtoInt64(Int64(Date().timeIntervalSince1970 * 1000))
+        callShieldPolicy = next
+        LocalBridgeStore.shared.saveCallShieldPolicy(next)
+
+        if !isDemoMode {
+            var env = BridgeEnvelope(type: "shield.feed_refresh")
+            env.call_shield_policy = next
+            wsClient.send(env, queueIfOffline: false)
+        }
+        pairingBannerMessage = "已请求服务端立即拉取并更新云端规则订阅库..."
+    }
+
+    public func addToWhitelist(_ rawNumber: String) {
+        let cleaned = rawNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        let normKeys = Set(PhoneNumberNormalizer.matchKeys(for: cleaned))
+        updateCallShieldPolicy { pol in
+            var wl = pol.whitelist_numbers ?? []
+            if !wl.contains(where: { !normKeys.isDisjoint(with: PhoneNumberNormalizer.matchKeys(for: $0)) }) {
+                wl.insert(cleaned, at: 0)
+            }
+            pol.whitelist_numbers = wl
+            pol.blacklist_numbers = (pol.blacklist_numbers ?? []).filter {
+                normKeys.isDisjoint(with: PhoneNumberNormalizer.matchKeys(for: $0))
+            }
+        }
+        pairingBannerMessage = "已将 \(cleaned) 加入白名单 (永不拦截)"
+    }
+
+    public func removeFromWhitelist(_ number: String) {
+        updateCallShieldPolicy { pol in
+            pol.whitelist_numbers = (pol.whitelist_numbers ?? []).filter { $0 != number }
+        }
+    }
+
+    public func addToBlacklist(_ rawNumber: String) {
+        let cleaned = rawNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        let normKeys = Set(PhoneNumberNormalizer.matchKeys(for: cleaned))
+        updateCallShieldPolicy { pol in
+            pol.enabled = true
+            var bl = pol.blacklist_numbers ?? []
+            if !bl.contains(where: { !normKeys.isDisjoint(with: PhoneNumberNormalizer.matchKeys(for: $0)) }) {
+                bl.insert(cleaned, at: 0)
+            }
+            pol.blacklist_numbers = bl
+            pol.whitelist_numbers = (pol.whitelist_numbers ?? []).filter {
+                normKeys.isDisjoint(with: PhoneNumberNormalizer.matchKeys(for: $0))
+            }
+        }
+        pairingBannerMessage = "已将 \(cleaned) 加入黑名单拦截"
+    }
+
+    public func removeFromBlacklist(_ number: String) {
+        updateCallShieldPolicy { pol in
+            pol.blacklist_numbers = (pol.blacklist_numbers ?? []).filter { $0 != number }
+        }
+    }
+
+    public func addBlockedPrefix(_ rawPrefix: String) {
+        let cleaned = rawPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "*", with: "")
+            .filter { $0.isNumber || $0 == "+" }
+        guard !cleaned.isEmpty else { return }
+        updateCallShieldPolicy { pol in
+            pol.enabled = true
+            var prefs = pol.blocked_prefixes ?? []
+            if !prefs.contains(cleaned) {
+                prefs.insert(cleaned, at: 0)
+            }
+            pol.blocked_prefixes = prefs
+        }
+        pairingBannerMessage = "已添加自定义拦截号段 \(cleaned)*"
+    }
+
+    public func removeBlockedPrefix(_ prefix: String) {
+        updateCallShieldPolicy { pol in
+            pol.blocked_prefixes = (pol.blocked_prefixes ?? []).filter { $0 != prefix }
+        }
+    }
+
+    private func refreshSyncedContactHashesIfNeeded() {
+        guard !isDemoMode, callShieldPolicy.enabled == true else { return }
+        let freshHashes = ContactResolver.shared.allIndexedContactHashes()
+        guard !freshHashes.isEmpty, freshHashes != (callShieldPolicy.contact_hashes ?? []) else { return }
+        updateCallShieldPolicy { _ in }
+    }
+
+    public func displayName(for rawNumber: String) -> String? {
+        _ = contactsVersion
+        return ContactResolver.shared.displayName(for: rawNumber)
+    }
+
+    public func notifyContactsReloaded() {
+        contactsVersion &+= 1
     }
 
     public var threads: [SMSThreadSummary] {
-        let grouped = Dictionary(grouping: allMessages, by: \.peerNumber)
-        return grouped.compactMap { peer, items -> SMSThreadSummary? in
+        _ = contactsVersion
+        let grouped = Dictionary(grouping: allMessages) { PhoneNumberNormalizer.normalize($0.peerNumber) }
+        return grouped.compactMap { normPeer, items -> SMSThreadSummary? in
             guard let last = items.last else { return nil }
             let unread = items.filter { !$0.isRead && $0.direction == "inbound" }.count
             let recentOtp = items.reversed().compactMap(\.extractedOtp).first
             return SMSThreadSummary(
-                peerNumber: peer,
+                peerNumber: normPeer,
+                peerDisplayName: ContactResolver.shared.displayName(for: normPeer),
                 latestBody: last.body,
                 latestSimLabel: last.simLabel,
                 latestSubId: last.subId,
@@ -135,13 +431,267 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         .sorted { $0.latestTimestampMs > $1.latestTimestampMs }
     }
 
+    public var filteredThreads: [SMSThreadSummary] {
+        let q = smsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return threads }
+        let normQ = PhoneNumberNormalizer.normalize(q)
+        return threads.filter { thread in
+            thread.peerNumber.localizedCaseInsensitiveContains(q) ||
+                (thread.peerDisplayName?.localizedCaseInsensitiveContains(q) == true) ||
+                (!normQ.isEmpty && thread.peerNumber.contains(normQ)) ||
+                thread.latestBody.localizedCaseInsensitiveContains(q) ||
+                (thread.latestOtp?.contains(q) == true) ||
+                messages(for: thread.peerNumber).contains { $0.body.localizedCaseInsensitiveContains(q) }
+        }
+    }
+
     public func messages(for peerNumber: String) -> [StoredSMSItem] {
-        allMessages.filter { $0.peerNumber == peerNumber }
+        let norm = PhoneNumberNormalizer.normalize(peerNumber)
+        return allMessages.filter { PhoneNumberNormalizer.normalize($0.peerNumber) == norm }
     }
 
     public func markThreadRead(_ peerNumber: String) {
         LocalBridgeStore.shared.markConversationRead(peerNumber: peerNumber)
         reloadMessagesFromSQLite()
+    }
+
+    public func markAllThreadsRead() {
+        LocalBridgeStore.shared.markAllInboundRead()
+        reloadMessagesFromSQLite()
+    }
+
+    public func deleteThread(_ peerNumber: String) {
+        LocalBridgeStore.shared.deleteConversation(peerNumber: peerNumber)
+        reloadMessagesFromSQLite()
+    }
+
+    public func deleteSingleMessage(msgId: String) {
+        LocalBridgeStore.shared.deleteMessage(msgId: msgId)
+        reloadMessagesFromSQLite()
+    }
+
+    public func retryFailedOutboundSMS(_ item: StoredSMSItem) {
+        guard item.direction == "outbound" else { return }
+        LocalBridgeStore.shared.deleteMessage(msgId: item.msgId)
+        sendSMS(to: item.peerNumber, body: item.body, subID: item.subId)
+    }
+
+    public func handlePairingDeepLink(_ url: URL) {
+        let raw = url.absoluteString
+        if raw.lowercased().hasPrefix("cellbridge://enroll"),
+           let desc = SharedKeychain.parseEnrollmentDescriptor(serverOrLink: raw) {
+            Task { @MainActor in
+                do {
+                    _ = try await SharedKeychain.enrollWithServer(desc)
+                    self.isDemoMode = false
+                    self.wsClient.reconnectWithUpdatedCredentials()
+                    self.pairingBannerMessage = "已完成一键配对并签发专属 JWT 与 Root CA，正在连接..."
+                } catch {
+                    self.pairingBannerMessage = "配对失败：\(error.localizedDescription)"
+                }
+            }
+            return
+        }
+
+        let parsed = SharedKeychain.parseProvisioningPayload(raw)
+        guard parsed.hasAnyField else { return }
+        isDemoMode = false
+        SharedKeychain.applyProvisioningBundle(parsed)
+        wsClient.reconnectWithUpdatedCredentials()
+        pairingBannerMessage = "已完成一键配对并导入网关密钥/Root CA，正在重连..."
+    }
+
+    public func enrollWithPairingCode(serverOrLink: String, code: String) async throws {
+        guard let desc = SharedKeychain.parseEnrollmentDescriptor(serverOrLink: serverOrLink, code: code) else {
+            throw NSError(
+                domain: "CellBridgeEnroll",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "请输入有效的服务器地址与配对码 (如 CB-XXXX-XXXX-XXXX-XXXX)"]
+            )
+        }
+        _ = try await SharedKeychain.enrollWithServer(desc)
+        isDemoMode = false
+        wsClient.reconnectWithUpdatedCredentials()
+        pairingBannerMessage = "配对成功！已自动锚定 Root CA 并连接自建中继"
+    }
+
+    /// Populates realistic offline preview data so new users and App Store Review can explore Dual-SIM & OTP features without live hardware.
+    public func setDemoPreviewMode(_ enabled: Bool) {
+        isDemoMode = enabled
+        if !enabled {
+            serverConnected = false
+            androidOnline = false
+            sims = []
+            battery = nil
+            audioTelemetry = nil
+            reloadMessagesFromSQLite()
+            reloadCallsFromSQLite()
+            wsClient.ensureConnectedNow()
+            return
+        }
+
+        wsClient.stop()
+        let demoSnapJSON = """
+        {
+          "android_online": true,
+          "latest_status": {
+            "device_model": "Pixel 8 Pro (Demo)",
+            "os_version": "Android 15 · Pixel UI · Tensor G3",
+            "uptime_seconds": "345600",
+            "baseband_heal_count": 0,
+            "sims": [
+              {
+                "slot_index": 0,
+                "sub_id": 1,
+                "carrier_name": "中国移动",
+                "phone_number": "138****8000",
+                "network_type": "5G NR",
+                "volte_registered": true,
+                "signal_dbm": -82,
+                "signal_level": 4,
+                "in_service": true
+              },
+              {
+                "slot_index": 1,
+                "sub_id": 2,
+                "carrier_name": "中国联通",
+                "phone_number": "186****6600",
+                "network_type": "5G NR",
+                "volte_registered": true,
+                "signal_dbm": -88,
+                "signal_level": 4,
+                "in_service": true
+              }
+            ],
+            "battery": {
+              "level_percent": 50,
+              "temperature_c": 31.5,
+              "is_charging": false,
+              "charge_bypass_active": true,
+              "charge_limit_enabled": true,
+              "chg_node_path": "Google Pixel Charger: /sys/devices/platform/soc/soc:google,charger/charge_disable"
+            },
+            "audio": {
+              "active_strategy": "MODE_CALL_REDIRECT",
+              "sample_rate_hz": 48000,
+              "frame_ms": 20,
+              "aec_disabled": true,
+              "call_audio_active": false
+            }
+          }
+        }
+        """
+        if let snap = try? JSONDecoder().decode(SyncSnapshotWire.self, from: Data(demoSnapJSON.utf8)),
+           let st = snap.latest_status {
+            serverConnected = true
+            signalingRttMs = 16
+            androidOnline = true
+            applySimStatus(st)
+        }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        allMessages = [
+            StoredSMSItem(
+                msgId: "demo-sms-1",
+                direction: "inbound",
+                subId: 1,
+                slotIndex: 0,
+                simLabel: "SIM1 中国移动",
+                peerNumber: "95555",
+                body: "【招商银行】您的登录验证码是 839204，5分钟内有效，请勿泄露。",
+                deliveryStatus: .delivered,
+                extractedOtp: "839204",
+                timestampMs: nowMs - 120_000,
+                isRead: false
+            ),
+            StoredSMSItem(
+                msgId: "demo-sms-2",
+                direction: "inbound",
+                subId: 2,
+                slotIndex: 1,
+                simLabel: "SIM2 中国联通",
+                peerNumber: "10010",
+                body: "尊敬的客户，您本月5G套餐剩余流量 48.5GB。",
+                deliveryStatus: .delivered,
+                extractedOtp: nil,
+                timestampMs: nowMs - 60_000,
+                isRead: true
+            )
+        ]
+        recentCalls = [
+            CallLogEntryWire(
+                call_id: "demo-call-1",
+                direction: "inbound",
+                sub_id: 1,
+                slot_index: 0,
+                sim_label: "SIM1 中国移动",
+                remote_number: "10086",
+                final_state: .ended,
+                hangup_reason: .normalClearing,
+                started_at_ms: ProtoInt64(nowMs - 600_000),
+                answered_at_ms: ProtoInt64(nowMs - 596_000),
+                ended_at_ms: ProtoInt64(nowMs - 540_000)
+            ),
+            CallLogEntryWire(
+                call_id: "demo-intercept-1",
+                direction: "inbound",
+                sub_id: 2,
+                slot_index: 1,
+                sim_label: "SIM2 中国联通",
+                remote_number: "95213488",
+                final_state: .ended,
+                hangup_reason: .spamIntercepted,
+                started_at_ms: ProtoInt64(nowMs - 180_000),
+                answered_at_ms: ProtoInt64(0),
+                ended_at_ms: ProtoInt64(nowMs - 180_000),
+                intercept_rule: "MARKETING_95_400",
+                intercept_detail: "营销/客服推销号段拦截 (95/400/1010)"
+            ),
+            CallLogEntryWire(
+                call_id: "demo-intercept-2",
+                direction: "inbound",
+                sub_id: 1,
+                slot_index: 0,
+                sim_label: "SIM1 中国移动",
+                remote_number: "17090123456",
+                final_state: .ended,
+                hangup_reason: .spamIntercepted,
+                started_at_ms: ProtoInt64(nowMs - 45_000),
+                answered_at_ms: ProtoInt64(0),
+                ended_at_ms: ProtoInt64(nowMs - 45_000),
+                intercept_rule: "VIRTUAL_CARRIER",
+                intercept_detail: "虚拟运营商高频骚扰号段拦截"
+            )
+        ]
+        callShieldPolicy = CallShieldPolicyWire(
+            enabled: true,
+            sim_rules: [
+                .defaultRule(slotIndex: 0, subID: 1),
+                .defaultRule(slotIndex: 1, subID: 2)
+            ],
+            whitelist_numbers: ["95555"],
+            blacklist_numbers: ["4008009999"],
+            blocked_prefixes: ["952"]
+        )
+    }
+
+    public func resetAllCredentialsAndLocalHistory() {
+        isDemoMode = false
+        wsClient.stop()
+        SharedKeychain.clearAllCredentials()
+        LocalBridgeStore.shared.clearAllLocalData()
+        sims = []
+        battery = nil
+        audioTelemetry = nil
+        latestAlerts = []
+        callShieldPolicy = .defaultPolicy()
+        unreadInterceptCount = 0
+        serverConnected = false
+        androidOnline = false
+        signalingRttMs = nil
+        activeServerNodeLabel = ""
+        reloadMessagesFromSQLite()
+        reloadCallsFromSQLite()
+        pairingBannerMessage = "已清除本机全部网关凭据、短信缓存与通话记录"
     }
 
     // MARK: - User Actions
@@ -153,6 +703,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         let simMeta = sims.first(where: { $0.sub_id == chosenSub }) ?? sims.first
         let resolvedSub = simMeta?.sub_id ?? chosenSub
         let label = simMeta?.displayLabel ?? "SIM1"
+        updateOutgoingSimHint(subID: resolvedSub, simLabel: label)
         _ = callUIManager.startOutgoingCall(calleeNumber: cleaned, subID: resolvedSub, simLabel: label)
     }
 
@@ -164,9 +715,19 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     }
 
     public func sendSMS(to recipient: String, body: String, subID: Int32? = nil) {
+        guard let env = prepareOutboundSMS(to: recipient, body: body, subID: subID) else { return }
+        wsClient.send(env, queueIfOffline: true)
+    }
+
+    public func sendSMSAndAwaitFlush(to recipient: String, body: String, subID: Int32? = nil) async {
+        guard let env = prepareOutboundSMS(to: recipient, body: body, subID: subID) else { return }
+        _ = await wsClient.sendAndWait(env, timeoutSeconds: 12.0)
+    }
+
+    private func prepareOutboundSMS(to recipient: String, body: String, subID: Int32?) -> BridgeEnvelope? {
         let peer = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
         let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !peer.isEmpty, !text.isEmpty else { return }
+        guard !peer.isEmpty, !text.isEmpty else { return nil }
 
         let chosenSub = subID ?? selectedDialSubID
         let simMeta = sims.first(where: { $0.sub_id == chosenSub }) ?? sims.first
@@ -189,7 +750,21 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
         var env = BridgeEnvelope(type: "sms.outbound")
         env.sms_outbound = SmsOutboundWire(msg_id: msgID, sub_id: resolvedSub, recipient: peer, body: text)
-        wsClient.send(env, queueIfOffline: true)
+        return env
+    }
+
+    private func flushDurableQueuedOutboundSMS() {
+        let pending = LocalBridgeStore.shared.loadQueuedOutboundSMS(limit: 50)
+        for item in pending {
+            var env = BridgeEnvelope(type: "sms.outbound")
+            env.sms_outbound = SmsOutboundWire(
+                msg_id: item.msgId,
+                sub_id: item.subId,
+                recipient: item.peerNumber,
+                body: item.body
+            )
+            wsClient.send(env)
+        }
     }
 
     public func triggerRemoteCommand(_ type: DeviceCommandTypeWire, boolArg: Bool? = nil, strArg: String? = nil) {
@@ -198,10 +773,19 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         wsClient.send(env, queueIfOffline: true)
     }
 
-    public func saveSettingsAndReconnect(wssURL: String, jwt: String, aesKeyB64: String, uiMode: CallUIModePreference) {
+    public func saveSettingsAndReconnect(
+        wssURL: String,
+        secondaryWSSURL: String = SharedKeychain.secondaryServerWSSURL,
+        jwt: String,
+        aesKeyB64: String,
+        rootCAPEM: String = SharedKeychain.serverRootCAPEM,
+        uiMode: CallUIModePreference
+    ) {
         SharedKeychain.serverWSSURL = wssURL
+        SharedKeychain.secondaryServerWSSURL = secondaryWSSURL
         SharedKeychain.iosSignedJWT = jwt
         SharedKeychain.smsAESKeyBase64 = aesKeyB64
+        SharedKeychain.serverRootCAPEM = rootCAPEM
         callUIManager.updateModePreference(uiMode)
         wsClient.reconnectWithUpdatedCredentials()
     }
@@ -209,9 +793,10 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     // MARK: - CallUIManagerDelegate
 
     nonisolated public func callUIManagerDidAcceptIncomingCall(_ session: ActiveCallSession) {
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             if let offer = session.pendingSDPOffer, !offer.isEmpty {
-                webRTCClient.acceptRemoteOfferAndCreateAnswer(callID: session.callID, offerSDP: offer) { [weak self] answerSDP in
+                self.webRTCClient.acceptRemoteOfferAndCreateAnswer(callID: session.callID, offerSDP: offer) { [weak self] answerSDP in
                     guard let self else { return }
                     var env = BridgeEnvelope(type: "call.answer")
                     env.call_answer = CallAnswerWire(call_id: session.callID, sdp_answer: answerSDP)
@@ -222,7 +807,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             } else {
                 var env = BridgeEnvelope(type: "call.answer")
                 env.call_answer = CallAnswerWire(call_id: session.callID, sdp_answer: nil)
-                wsClient.send(env, queueIfOffline: true)
+                self.wsClient.send(env, queueIfOffline: true)
             }
         }
     }
@@ -243,8 +828,10 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     }
 
     nonisolated public func callUIManagerDidStartOutgoingCall(_ session: ActiveCallSession) {
-        Task { @MainActor in
-            webRTCClient.createOffer(callID: session.callID, iceRestart: false) { [weak self] offerSDP in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.wsClient.ensureConnectedNow()
+            self.webRTCClient.createOffer(callID: session.callID, iceRestart: false) { [weak self] offerSDP in
                 guard let self else { return }
                 var env = BridgeEnvelope(type: "call.dial")
                 env.call_dial = CallDialWire(
@@ -262,7 +849,16 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
     nonisolated public func callUIManagerDidToggleMute(_ muted: Bool, for session: ActiveCallSession) {
         Task { @MainActor in
-            webRTCClient.setMuted(muted)
+            webRTCClient.setMuted(muted || session.isOnHold)
+        }
+    }
+
+    nonisolated public func callUIManagerDidToggleHold(_ onHold: Bool, for session: ActiveCallSession) {
+        Task { @MainActor in
+            webRTCClient.setMuted(onHold || session.isMuted)
+            var env = BridgeEnvelope(type: "call.hold")
+            env.call_hold = CallHoldWire(call_id: session.callID, on_hold: onHold)
+            wsClient.send(env, queueIfOffline: true)
         }
     }
 
@@ -288,7 +884,8 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         Task { @MainActor in
             var env = BridgeEnvelope(type: "rtc.sdp")
             env.rtc_sdp = sdp
-            wsClient.send(env)
+            // Queue ICE-Restart offers if WebSocket is concurrently transitioning Wi-Fi <-> 5G!
+            wsClient.send(env, queueIfOffline: sdp.ice_restart == true)
         }
     }
 
@@ -312,7 +909,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             voip_push_token: voipTokenHex,
             alert_push_token: alertTokenHex,
             bundle_id: Bundle.main.bundleIdentifier ?? "com.cellbridge.ios",
-            call_ui_mode: callUIManager.activeBackendName.lowercased(),
+            call_ui_mode: callUIManager.wireModeIdentifier,
             sandbox: isSandbox
         )
         wsClient.send(env)
@@ -328,24 +925,64 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
                 applySimStatus(st)
             }
             if let calls = snap.recent_calls {
-                recentCalls = calls
+                LocalBridgeStore.shared.upsertCallLogs(calls)
+                reloadCallsFromSQLite()
+            }
+            if let shieldPol = snap.call_shield_policy {
+                callShieldPolicy = shieldPol
+                LocalBridgeStore.shared.saveCallShieldPolicy(shieldPol)
             }
             if let unreadList = snap.unread_sms {
                 for sms in unreadList {
                     ingestInboundSMS(sms)
                 }
             }
-            if let parked = snap.active_call,
-               parked.state == .parkingForIOS || parked.state == .iosRinging {
-                callUIManager.reportIncomingCallSynchronously(
-                    callID: parked.call_id,
-                    callerNumber: parked.remote_number ?? "未知号码",
-                    callerName: nil,
-                    simLabel: parked.sim_label ?? "SIM1",
-                    subID: parked.sub_id ?? 1,
-                    sdpOffer: parked.pending_sdp_offer,
-                    completion: {}
-                )
+            if let serverCall = snap.active_call {
+                if serverCall.state == .parkingForIOS || serverCall.state == .iosRinging {
+                    if let localCall = activeCall, localCall.callID != serverCall.call_id {
+                        webRTCClient.close()
+                        callUIManager.handleRemoteHangup(
+                            callID: localCall.callID,
+                            reason: localCall.connectedAt != nil ? .remoteHangup : .remoteCancel
+                        )
+                    }
+                    callUIManager.reportIncomingCallSynchronously(
+                        callID: serverCall.call_id,
+                        callerNumber: serverCall.remote_number ?? "未知号码",
+                        callerName: nil,
+                        simLabel: serverCall.sim_label ?? "SIM1",
+                        subID: serverCall.sub_id ?? 1,
+                        sdpOffer: serverCall.pending_sdp_offer,
+                        completion: {}
+                    )
+                } else if let localCall = activeCall {
+                    if localCall.callID == serverCall.call_id, let st = serverCall.state {
+                        callUIManager.handleRemoteCallStateChanged(callID: serverCall.call_id, state: st)
+                        if st == .holding || st == .active {
+                            webRTCClient.setMuted((st == .holding) || localCall.isMuted)
+                        }
+                    } else if localCall.callID != serverCall.call_id {
+                        webRTCClient.close()
+                        callUIManager.handleRemoteHangup(
+                            callID: localCall.callID,
+                            reason: localCall.connectedAt != nil ? .remoteHangup : .remoteCancel
+                        )
+                    }
+                }
+            } else if let localCall = activeCall {
+                // Authoritative snapshot says there is NO active call on the server!
+                // Preserve brand-new outgoing calls (<10s old) whose queued `call.dial` is flushing right now;
+                // otherwise reconcile both ghost ringing calls and orphaned disconnect-dropped active calls.
+                let isBrandNewQueuedDial = localCall.isOutgoing
+                    && localCall.connectedAt == nil
+                    && Date().timeIntervalSince(localCall.startedAt) < 10.0
+                if !isBrandNewQueuedDial {
+                    webRTCClient.close()
+                    callUIManager.handleRemoteHangup(
+                        callID: localCall.callID,
+                        reason: localCall.connectedAt != nil ? .remoteHangup : .remoteCancel
+                    )
+                }
             }
         }
 
@@ -372,14 +1009,23 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
         if let changed = env.call_state_changed, let st = changed.state {
             callUIManager.handleRemoteCallStateChanged(callID: changed.call_id, state: st)
+            if st == .holding || st == .active {
+                webRTCClient.setMuted((st == .holding) || (activeCall?.isMuted ?? false))
+            }
+        }
+
+        if let hold = env.call_hold {
+            let held = hold.on_hold ?? false
+            callUIManager.handleRemoteCallHold(callID: hold.call_id, onHold: held)
+            webRTCClient.setMuted(held || (activeCall?.isMuted ?? false))
         }
 
         if let hangup = env.call_hangup {
-            webRTCClient.close()
             callUIManager.handleRemoteHangup(
                 callID: hangup.call_id,
                 reason: hangup.reason ?? .remoteHangup
             )
+            webRTCClient.close()
         }
 
         if let sdp = env.rtc_sdp {
@@ -408,6 +1054,21 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             ingestInboundSMS(inboundSMS)
         }
 
+        if let mirroredOut = env.sms_outbound, !mirroredOut.msg_id.isEmpty, !allMessages.contains(where: { $0.msgId == mirroredOut.msg_id }) {
+            let chosenSub = mirroredOut.sub_id > 0 ? mirroredOut.sub_id : selectedDialSubID
+            let simMeta = sims.first(where: { $0.sub_id == chosenSub })
+            LocalBridgeStore.shared.insertOutboundSMS(
+                msgId: mirroredOut.msg_id,
+                subId: chosenSub,
+                slotIndex: simMeta?.slot_index ?? 0,
+                simLabel: simMeta?.displayLabel ?? "SIM\(chosenSub)",
+                recipient: mirroredOut.recipient,
+                body: mirroredOut.body,
+                timestampMs: env.timestamp_ms?.value ?? Int64(Date().timeIntervalSince1970 * 1000)
+            )
+            reloadMessagesFromSQLite()
+        }
+
         if let sendRes = env.sms_send_result, let status = sendRes.status {
             LocalBridgeStore.shared.updateDeliveryStatus(msgId: sendRes.msg_id, status: status)
             reloadMessagesFromSQLite()
@@ -427,19 +1088,52 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
                 latestAlerts.removeLast()
             }
         }
+
+        if let shieldPol = env.call_shield_policy {
+            callShieldPolicy = shieldPol
+            LocalBridgeStore.shared.saveCallShieldPolicy(shieldPol)
+        }
+
+        if let intercepted = env.call_intercepted {
+            LocalBridgeStore.shared.upsertCallLogs([intercepted])
+            reloadCallsFromSQLite()
+            if selectedTab != .shield {
+                unreadInterceptCount += 1
+            }
+        }
     }
 
     private func applySimStatus(_ st: SimStatusSyncWire) {
         sims = st.sims ?? []
-        if let firstSub = sims.first?.sub_id, !sims.contains(where: { $0.sub_id == selectedDialSubID }) {
-            selectedDialSubID = firstSub
+        if !sims.contains(where: { $0.sub_id == selectedDialSubID }) {
+            let blockedAllSubs = Set(
+                (callShieldPolicy.sim_rules ?? [])
+                    .filter { $0.enabled == true && $0.block_all_incoming == true }
+                    .compactMap(\.sub_id)
+            )
+            if let preferred = sims.first(where: { !blockedAllSubs.contains($0.sub_id) }) {
+                selectedDialSubID = preferred.sub_id
+            } else if let firstSub = sims.first?.sub_id {
+                selectedDialSubID = firstSub
+            }
         }
+        let chosenMeta = sims.first(where: { $0.sub_id == selectedDialSubID }) ?? sims.first
+        updateOutgoingSimHint(
+            subID: chosenMeta?.sub_id ?? selectedDialSubID,
+            simLabel: chosenMeta?.displayLabel ?? "SIM1"
+        )
         battery = st.battery
         audioTelemetry = st.audio
-        gatewayModel = st.device_model ?? "PHB110"
-        gatewayOS = st.os_version ?? "ColorOS"
+        gatewayModel = st.device_model ?? "Android 网关"
+        gatewayOS = st.os_version ?? "Android 13+"
         gatewayUptimeSec = st.uptime_seconds?.value ?? 0
         basebandHealCount = st.baseband_heal_count ?? 0
+    }
+
+    private func updateOutgoingSimHint(subID: Int32, simLabel: String) {
+        simHintLock.lock()
+        cachedOutgoingSimHint = (subID, simLabel)
+        simHintLock.unlock()
     }
 
     private func ingestInboundSMS(_ sms: SmsInboundWire) {

@@ -11,11 +11,13 @@
     <uses-permission android:name="android.permission.READ_PRIVILEGED_PHONE_STATE" tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.CONTROL_INCALL_EXPERIENCE" tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.START_ACTIVITIES_FROM_BACKGROUND" tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" tools:ignore="ProtectedPermissions" />
 
     <!-- Telecom, Dual-SIM & Audio runtime permissions -->
     <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
     <uses-permission android:name="android.permission.CALL_PHONE" />
     <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.READ_PHONE_NUMBERS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -30,19 +32,32 @@
     <!-- Persistence, Network & Foreground Service permissions -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+
+    <!-- Package visibility for continuous rule & blacklist/whitelist sync with ColorOS & AOSP blockers -->
+    <queries>
+        <package android:name="com.oplus.blacklistapp" />
+        <package android:name="com.ted.number" />
+        <provider android:authorities="com.oplus.provider.BlackListProvider" />
+        <provider android:authorities="com.coloros.provider.BlackListProvider" />
+        <provider android:authorities="com.oplus.blacklist.call_intercept_provider" />
+        <provider android:authorities="com.android.blockednumber" />
+    </queries>
 
     <application
         android:name=".CellBridgeApplication"
         android:allowBackup="false"
         android:directBootAware="true"
+        android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true"
         android:theme="@style/Theme.CellBridge">
 
@@ -54,6 +69,28 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="cellbridge" android:host="enroll" />
+            </intent-filter>
+            <!-- Required by Android RoleManager (ROLE_DIALER) for pure-background headless dialer mode -->
+            <intent-filter>
+                <action android:name="android.intent.action.DIAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.DIAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="tel" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="tel" />
+            </intent-filter>
         </activity>
 
         <!-- Persistent gateway foreground service (started by Magisk service.sh & BOOT_COMPLETED) -->
@@ -61,11 +98,44 @@
             android:name=".service.BridgeForegroundService"
             android:directBootAware="true"
             android:enabled="true"
-            android:exported="true"
-            android:foregroundServiceType="phoneCall|connectedDevice|microphone"
-            tools:ignore="ExportedService" />
+            android:exported="false"
+            android:foregroundServiceType="specialUse|phoneCall|microphone">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Unattended dual-SIM cellular voice, SMS, and battery hardware relay daemon" />
+        </service>
 
-        <!-- Non-intrusive Companion InCallService: keeps ColorOS native dialer UI untouched -->
+        <!-- Universal AOSP System-Level CallScreeningService (ROLE_CALL_SCREENING): cross-ROM anti-spam & roaming guard -->
+        <service
+            android:name=".shield.BridgeCallScreeningService"
+            android:directBootAware="true"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.BIND_SCREENING_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.CallScreeningService" />
+            </intent-filter>
+        </service>
+
+        <!-- Headless Default-Dialer InCallService: when ROLE_DIALER is assigned to CellBridge, replaces OEM foreground InCallUI for 100% silent background calling -->
+        <service
+            android:name=".telecom.HeadlessInCallService"
+            android:directBootAware="true"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.BIND_INCALL_SERVICE">
+            <meta-data
+                android:name="android.telecom.IN_CALL_SERVICE_UI"
+                android:value="true" />
+            <meta-data
+                android:name="android.telecom.IN_CALL_SERVICE_RINGING"
+                android:value="true" />
+            <intent-filter>
+                <action android:name="android.telecom.InCallService" />
+            </intent-filter>
+        </service>
+
+        <!-- Non-intrusive Companion InCallService: fallback when user keeps OEM native dialer as ROLE_DIALER -->
         <service
             android:name=".telecom.BridgeInCallService"
             android:directBootAware="true"
@@ -110,6 +180,7 @@
         <!-- Outbound SMS Sent & Carrier Delivery receipt listener -->
         <receiver
             android:name=".sms.SmsDeliveryStatusReceiver"
+            android:directBootAware="true"
             android:exported="false">
             <intent-filter>
                 <action android:name="com.cellbridge.agent.SMS_SENT_STATUS" />
@@ -130,16 +201,18 @@
             </intent-filter>
         </receiver>
 
-        <!-- Phase 0 ADB verification triggers (10086/10010 dial + SM8550 WAV capture & tone injection) -->
+        <!-- Phase 0 ADB verification triggers (10086/10010 dial + SM8550 WAV capture & tone injection; restricted to ADB shell/system DUMP) -->
         <receiver
             android:name=".debug.Phase0DebugReceiver"
+            android:directBootAware="true"
             android:enabled="true"
             android:exported="true"
-            tools:ignore="ExportedReceiver">
+            android:permission="android.permission.DUMP">
             <intent-filter>
                 <action android:name="com.cellbridge.agent.ACTION_PHASE0_DIAL" />
                 <action android:name="com.cellbridge.agent.ACTION_PHASE0_AUDIO_PROBE" />
                 <action android:name="com.cellbridge.agent.ACTION_PHASE0_STOP_PROBE" />
+                <action android:name="com.cellbridge.agent.ACTION_PHASE0_PROVISION" />
             </intent-filter>
         </receiver>
 

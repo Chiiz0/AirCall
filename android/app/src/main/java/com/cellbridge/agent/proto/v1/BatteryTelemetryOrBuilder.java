@@ -38,7 +38,7 @@ public interface BatteryTelemetryOrBuilder extends
 
   /**
    * <pre>
-   * True when mmi_charging_enable == 0 holding ~50%
+   * True when OEM charging switch is holding ~50%
    * </pre>
    *
    * <code>bool charge_bypass_active = 4;</code>
@@ -58,7 +58,7 @@ public interface BatteryTelemetryOrBuilder extends
 
   /**
    * <pre>
-   * Resolved Oplus sysfs control path
+   * Resolved OEM sysfs charge switch profile &amp; path (or "UNSUPPORTED")
    * </pre>
    *
    * <code>string chg_node_path = 6;</code>
@@ -67,7 +67,7 @@ public interface BatteryTelemetryOrBuilder extends
   java.lang.String getChgNodePath();
   /**
    * <pre>
-   * Resolved Oplus sysfs control path
+   * Resolved OEM sysfs charge switch profile &amp; path (or "UNSUPPORTED")
    * </pre>
    *
    * <code>string chg_node_path = 6;</code>

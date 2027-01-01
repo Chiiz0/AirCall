@@ -4,13 +4,18 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Build
 import android.os.SystemClock
+import android.telephony.NetworkRegistrationInfo
 import android.telephony.ServiceState
 import android.telephony.SignalStrength
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
 import android.telephony.ims.ImsManager
+import android.telephony.ims.ImsMmTelManager
+import android.telephony.ims.ImsReasonInfo
+import android.telephony.ims.RegistrationManager
 import android.util.Log
+import com.cellbridge.agent.CellBridgeApplication
 import com.cellbridge.agent.proto.v1.AudioEngineTelemetry
 import com.cellbridge.agent.proto.v1.BatteryTelemetry
 import com.cellbridge.agent.proto.v1.SimCardStatus
@@ -35,9 +40,14 @@ class SimStateMonitor(
     private val callbackExecutor = Executors.newSingleThreadExecutor()
 
     private val registeredCallbacks = ConcurrentHashMap<Int, TelephonyCallback>()
+    private val registeredImsCallbacks = ConcurrentHashMap<Int, RegistrationManager.RegistrationCallback>()
+    private val imsRegisteredCache = ConcurrentHashMap<Int, Boolean>()
+    private val everImsRegisteredSubIds = ConcurrentHashMap.newKeySet<Int>()
     private val signalCacheDbm = ConcurrentHashMap<Int, Int>()
     private val signalCacheLevel = ConcurrentHashMap<Int, Int>()
     private val serviceStateCache = ConcurrentHashMap<Int, ServiceState>()
+    @Volatile
+    private var lastSignalOnlyEmitMs: Long = 0L
 
     private val subChangedListener = object : SubscriptionManager.OnSubscriptionsChangedListener() {
         override fun onSubscriptionsChanged() {
@@ -48,6 +58,7 @@ class SimStateMonitor(
 
     @SuppressLint("MissingPermission")
     fun start() {
+        CellBridgeApplication.unlockHiddenApis()
         runCatching {
             subscriptionManager?.addOnSubscriptionsChangedListener(callbackExecutor, subChangedListener)
         }
@@ -65,12 +76,22 @@ class SimStateMonitor(
             }
         }
         registeredCallbacks.clear()
+
+        val imsMgr = context.getSystemService(ImsManager::class.java)
+        for ((subId, imsCb) in registeredImsCallbacks) {
+            runCatching {
+                imsMgr?.getImsMmTelManager(subId)?.unregisterImsRegistrationCallback(imsCb)
+            }
+        }
+        registeredImsCallbacks.clear()
+        runCatching { callbackExecutor.shutdownNow() }
     }
 
     @SuppressLint("MissingPermission")
     private fun refreshCallbackRegistrations() {
         val activeAccounts = simController.listActiveSimAccounts()
         val activeSubIds = activeAccounts.map { it.subId }.toSet()
+        val imsMgr = context.getSystemService(ImsManager::class.java)
 
         // Remove stale listeners
         for ((subId, cb) in registeredCallbacks) {
@@ -81,17 +102,52 @@ class SimStateMonitor(
                 registeredCallbacks.remove(subId)
             }
         }
+        for ((subId, imsCb) in registeredImsCallbacks) {
+            if (subId !in activeSubIds) {
+                runCatching {
+                    imsMgr?.getImsMmTelManager(subId)?.unregisterImsRegistrationCallback(imsCb)
+                }
+                registeredImsCallbacks.remove(subId)
+                imsRegisteredCache.remove(subId)
+                everImsRegisteredSubIds.remove(subId)
+            }
+        }
 
-        // Register per-SIM TelephonyCallback (Android 12+ / MinSDK 33)
+        // Register per-SIM TelephonyCallback + IMS VoLTE RegistrationCallback (Android 13+ / MinSDK 33)
         for (sub in activeAccounts) {
-            if (registeredCallbacks.containsKey(sub.subId)) continue
-            runCatching {
-                val subTm = telephonyManager.createForSubscriptionId(sub.subId)
-                val cb = PerSimTelephonyCallback(sub.subId)
-                subTm.registerTelephonyCallback(callbackExecutor, cb)
-                registeredCallbacks[sub.subId] = cb
-            }.onFailure { err ->
-                Log.w(TAG, "registerTelephonyCallback(subId=${sub.subId}) failed: ${err.message}")
+            if (!registeredCallbacks.containsKey(sub.subId)) {
+                runCatching {
+                    val subTm = telephonyManager.createForSubscriptionId(sub.subId)
+                    val cb = PerSimTelephonyCallback(sub.subId)
+                    subTm.registerTelephonyCallback(callbackExecutor, cb)
+                    registeredCallbacks[sub.subId] = cb
+                }.onFailure { err ->
+                    Log.w(TAG, "registerTelephonyCallback(subId=${sub.subId}) failed: ${err.message}")
+                }
+            }
+
+            if (!registeredImsCallbacks.containsKey(sub.subId)) {
+                runCatching {
+                    val mmTel = imsMgr?.getImsMmTelManager(sub.subId)
+                    if (mmTel != null) {
+                        val imsCb = object : RegistrationManager.RegistrationCallback() {
+                            override fun onRegistered(imsTransportType: Int) {
+                                imsRegisteredCache[sub.subId] = true
+                                everImsRegisteredSubIds.add(sub.subId)
+                                emitCurrentSnapshot()
+                            }
+
+                            override fun onUnregistered(info: ImsReasonInfo) {
+                                imsRegisteredCache[sub.subId] = false
+                                emitCurrentSnapshot()
+                            }
+                        }
+                        mmTel.registerImsRegistrationCallback(callbackExecutor, imsCb)
+                        registeredImsCallbacks[sub.subId] = imsCb
+                    }
+                }.onFailure { err ->
+                    Log.w(TAG, "registerImsRegistrationCallback(subId=${sub.subId}) warning: ${err.message}")
+                }
             }
         }
     }
@@ -110,10 +166,28 @@ class SimStateMonitor(
             val sigStrength = runCatching { subTm.signalStrength }.getOrNull()
             val dbm = signalCacheDbm[meta.subId] ?: extractDbm(sigStrength)
             val level = signalCacheLevel[meta.subId] ?: (sigStrength?.level ?: 0)
-            val netType = runCatching { networkTypeLabel(subTm.dataNetworkType) }.getOrDefault("UNKNOWN")
+            val netType = runCatching {
+                val dataNet = runCatching { subTm.dataNetworkType }.getOrDefault(TelephonyManager.NETWORK_TYPE_UNKNOWN)
+                val voiceNet = runCatching { subTm.voiceNetworkType }.getOrDefault(TelephonyManager.NETWORK_TYPE_UNKNOWN)
+                val regTechs = svcState?.networkRegistrationInfoList
+                    ?.map { it.accessNetworkTechnology }
+                    .orEmpty()
+                networkTypeLabel(resolveBestNetworkType(dataNet, voiceNet, regTechs))
+            }.getOrDefault("CELLULAR")
             val volteReg = checkImsRegistered(meta.subId, inService)
+            val hasCsVoiceReg = svcState?.networkRegistrationInfoList?.any { reg ->
+                reg.domain == NetworkRegistrationInfo.DOMAIN_CS && reg.isNetworkRegistered
+            } == true
+            val isRoaming = svcState?.roaming == true
 
-            if (!inService) {
+            // Trigger 180s baseband watchdog when out-of-service, or when a VoLTE-provisioned SIM drops IMS without CS voice fallback
+            if (!isSimRadioHealthy(
+                    inService = inService,
+                    volteRegistered = volteReg,
+                    everHadVolte = meta.subId in everImsRegisteredSubIds,
+                    hasCsVoiceOrRoamingReg = hasCsVoiceReg || (inService && isRoaming)
+                )
+            ) {
                 allHealthy = false
             }
 
@@ -128,6 +202,7 @@ class SimStateMonitor(
                     .setSignalDbm(dbm)
                     .setSignalLevel(level)
                     .setInService(inService)
+                    .setIccidSuffix(meta.iccidSuffix)
                     .build()
             )
         }
@@ -142,8 +217,8 @@ class SimStateMonitor(
             .addAllSims(simProtos)
             .setBattery(battery)
             .setAudio(audioTelemetryProvider())
-            .setDeviceModel(Build.MODEL.ifBlank { "PHB110" })
-            .setOsVersion("${Build.VERSION.RELEASE} (${Build.DISPLAY})")
+            .setDeviceModel(DeviceProfile.displayModelLabel())
+            .setOsVersion(DeviceProfile.displayOsAndSocSummary())
             .setUptimeSeconds(SystemClock.elapsedRealtime() / 1000L)
             .setBasebandHealCount(guardian.basebandHealCount.get())
             .build()
@@ -165,9 +240,17 @@ class SimStateMonitor(
         }
 
         override fun onSignalStrengthsChanged(signalStrength: SignalStrength) {
-            signalCacheDbm[subId] = extractDbm(signalStrength)
-            signalCacheLevel[subId] = signalStrength.level
-            emitCurrentSnapshot()
+            val newDbm = extractDbm(signalStrength)
+            val newLevel = signalStrength.level
+            val prevLevel = signalCacheLevel.put(subId, newLevel)
+            signalCacheDbm[subId] = newDbm
+
+            val now = SystemClock.elapsedRealtime()
+            // Emit immediately if visible signal bar level (0..4) changed; otherwise debounce 1-2 dBm RF jitter to 15s
+            if (prevLevel == null || prevLevel != newLevel || now - lastSignalOnlyEmitMs >= SIGNAL_DEBOUNCE_INTERVAL_MS) {
+                lastSignalOnlyEmitMs = now
+                emitCurrentSnapshot()
+            }
         }
     }
 
@@ -182,14 +265,27 @@ class SimStateMonitor(
     @SuppressLint("MissingPermission")
     private fun checkImsRegistered(subId: Int, inService: Boolean): Boolean {
         if (!inService) return false
+        imsRegisteredCache[subId]?.let { cached ->
+            if (cached) everImsRegisteredSubIds.add(subId)
+            return cached
+        }
+
         return runCatching {
             val imsMgr = context.getSystemService(ImsManager::class.java)
-            val mmTel = imsMgr?.getImsMmTelManager(subId) ?: return inService
-            // Use reflection via HiddenApiBypass to query synchronous isAvailable / registration state if accessible
-            val m = mmTel.javaClass.getDeclaredMethod("isCapable", Int::class.javaPrimitiveType)
-            m.isAccessible = true
-            (m.invoke(mmTel, 1 /* CAPABILITY_TYPE_VOICE */) as? Boolean) ?: inService
-        }.getOrDefault(inService)
+            val mmTel: ImsMmTelManager = imsMgr?.getImsMmTelManager(subId) ?: return false
+            // Query AOSP 2-arg ImsMmTelManager.isAvailable(int capability, int imsRegTech) across LTE(0), IWLAN(1), NR(3)
+            val isAvail = mmTel.javaClass.getDeclaredMethod(
+                "isAvailable",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            ).apply { isAccessible = true }
+
+            val voiceCap = 1 // MmTelFeature.MmTelCapabilities.CAPABILITY_TYPE_VOICE
+            val techs = intArrayOf(0 /* REGISTRATION_TECH_LTE */, 3 /* REGISTRATION_TECH_NR */, 1 /* REGISTRATION_TECH_IWLAN */)
+            val ok = techs.any { tech -> (isAvail.invoke(mmTel, voiceCap, tech) as? Boolean) == true }
+            if (ok) everImsRegisteredSubIds.add(subId)
+            ok
+        }.getOrDefault(false)
     }
 
     private fun networkTypeLabel(type: Int): String = when (type) {
@@ -205,5 +301,40 @@ class SimStateMonitor(
 
     companion object {
         private const val TAG = "SimStateMonitor"
+        private const val SIGNAL_DEBOUNCE_INTERVAL_MS = 15_000L
+
+        internal fun isSimRadioHealthy(
+            inService: Boolean,
+            volteRegistered: Boolean,
+            everHadVolte: Boolean,
+            hasCsVoiceOrRoamingReg: Boolean
+        ): Boolean {
+            if (!inService) return false
+            if (volteRegistered) return true
+            if (everHadVolte && !hasCsVoiceOrRoamingReg) return false
+            return true
+        }
+
+        /**
+         * Resolves the true registered radio technology for both SIM1 and SIM2 even when the gateway is
+         * connected to Wi-Fi (where `dataNetworkType` becomes `NETWORK_TYPE_UNKNOWN`) or on the secondary non-data SIM.
+         */
+        internal fun resolveBestNetworkType(
+            dataNetType: Int,
+            voiceNetType: Int,
+            regTechs: List<Int>
+        ): Int {
+            if (dataNetType != TelephonyManager.NETWORK_TYPE_UNKNOWN) {
+                return dataNetType
+            }
+            if (TelephonyManager.NETWORK_TYPE_NR in regTechs) return TelephonyManager.NETWORK_TYPE_NR
+            if (TelephonyManager.NETWORK_TYPE_LTE in regTechs) return TelephonyManager.NETWORK_TYPE_LTE
+            if (TelephonyManager.NETWORK_TYPE_IWLAN in regTechs) return TelephonyManager.NETWORK_TYPE_IWLAN
+            if (voiceNetType != TelephonyManager.NETWORK_TYPE_UNKNOWN) {
+                return voiceNetType
+            }
+            return regTechs.firstOrNull { it != TelephonyManager.NETWORK_TYPE_UNKNOWN }
+                ?: TelephonyManager.NETWORK_TYPE_UNKNOWN
+        }
     }
 }

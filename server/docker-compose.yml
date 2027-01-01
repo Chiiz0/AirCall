@@ -1,27 +1,31 @@
 services:
   cellbridge-server:
+    image: ${CELLBRIDGE_IMAGE:-ghcr.io/cellbridge/cellbridge-server:latest}
     build:
       context: .
       dockerfile: Dockerfile
     container_name: cellbridge-server
     restart: unless-stopped
-    env_file:
-      - ../certs/credentials.env
     environment:
+      CELLBRIDGE_DATA_DIR: "/data"
+      CELLBRIDGE_AUTO_INIT: "true"
       CELLBRIDGE_LISTEN: ":8443"
-      CELLBRIDGE_DB_PATH: "/data/cellbridge.sqlite"
-      CELLBRIDGE_TLS_CERT: "/certs/server.crt"
-      CELLBRIDGE_TLS_KEY: "/certs/server.key"
-      CELLBRIDGE_TLS_CLIENT_CA: "/certs/ca.crt"
       CELLBRIDGE_TURN_LISTEN: "0.0.0.0:3478"
+      CELLBRIDGE_RTC_UDP_LISTEN: "0.0.0.0:3479"
       CELLBRIDGE_TURN_MIN_PORT: "49152"
       CELLBRIDGE_TURN_MAX_PORT: "49252"
-      # Replace with your server's public IPv4 address:
+      # REQUIRED for remote cellular/Wi-Fi WebRTC & TURN: set your server's public IPv4 address
       CELLBRIDGE_PUBLIC_IP: "${CELLBRIDGE_PUBLIC_IP:-127.0.0.1}"
+      CELLBRIDGE_PUBLIC_HOST: "${CELLBRIDGE_PUBLIC_HOST:-}"
+      # Optional: Zero-Knowledge App Store Push Relay URL (no Apple Developer .p8 account needed!)
+      CELLBRIDGE_PUSH_RELAY_URL: "${CELLBRIDGE_PUSH_RELAY_URL:-}"
     ports:
       - "8443:8443/tcp"
       - "3478:3478/udp"
+      - "3479:3479/udp"
       - "49152-49252:49152-49252/udp"
     volumes:
-      - ./data:/data
-      - ../certs:/certs:ro
+      - cellbridge_data:/data
+
+volumes:
+  cellbridge_data:

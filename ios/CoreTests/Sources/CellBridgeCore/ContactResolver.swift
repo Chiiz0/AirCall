@@ -1,0 +1,1 @@
+../../../CellBridgeApp/Shared/ContactResolver.swift

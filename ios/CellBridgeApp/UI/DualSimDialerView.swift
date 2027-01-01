@@ -1,9 +1,12 @@
+import ContactsUI
 import SwiftUI
+import UIKit
 
 public struct DualSimDialerView: View {
     @Bindable var state: BridgeAppState
     @State private var dialedNumber: String = ""
     @State private var showHistorySheet = false
+    @State private var showContactPicker = false
 
     private let keypadRows: [[(digit: String, sub: String)]] = [
         [("1", ""), ("2", "ABC"), ("3", "DEF")],
@@ -19,24 +22,50 @@ public struct DualSimDialerView: View {
 
                 Spacer(minLength: 6)
 
-                HStack {
-                    Text(dialedNumber.isEmpty ? "输入电话号码" : dialedNumber)
-                        .font(.system(size: dialedNumber.isEmpty ? 22 : 34, weight: .medium, design: .rounded))
-                        .foregroundStyle(dialedNumber.isEmpty ? .secondary : .primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
+                VStack(spacing: 4) {
+                    HStack {
+                        Text(dialedNumber.isEmpty ? "输入电话号码" : dialedNumber)
+                            .font(.system(size: dialedNumber.isEmpty ? 22 : 34, weight: .medium, design: .rounded))
+                            .foregroundStyle(dialedNumber.isEmpty ? .secondary : .primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
 
-                    if !dialedNumber.isEmpty {
-                        Button {
-                            _ = dialedNumber.popLast()
-                        } label: {
-                            Image(systemName: "delete.left.fill")
-                                .font(.title3)
-                                .foregroundStyle(.secondary)
+                        if !dialedNumber.isEmpty {
+                            Button {
+                                _ = dialedNumber.popLast()
+                            } label: {
+                                Image(systemName: "delete.left.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .simultaneousGesture(
+                                LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+                                    dialedNumber.removeAll()
+                                }
+                            )
+                        } else {
+                            Button {
+                                if let raw = UIPasteboard.general.string {
+                                    let filtered = raw.filter { $0.isNumber || $0 == "+" || $0 == "*" || $0 == "#" }
+                                    if !filtered.isEmpty {
+                                        dialedNumber = filtered
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "doc.on.clipboard")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .accessibilityLabel("粘贴电话号码")
                         }
                     }
+                    if !dialedNumber.isEmpty, let matchedName = state.displayName(for: dialedNumber) {
+                        Text(matchedName)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.blue)
+                    }
                 }
-                .frame(height: 46)
+                .frame(height: 58)
                 .padding(.horizontal, 24)
 
                 VStack(spacing: 14) {
@@ -59,6 +88,16 @@ public struct DualSimDialerView: View {
                                     .background(Color(.secondarySystemBackground), in: Circle())
                                 }
                                 .buttonStyle(.plain)
+                                .simultaneousGesture(
+                                    LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+                                        if item.digit == "0" {
+                                            if dialedNumber.hasSuffix("0") {
+                                                _ = dialedNumber.popLast()
+                                            }
+                                            dialedNumber.append("+")
+                                        }
+                                    }
+                                )
                             }
                         }
                     }
@@ -93,27 +132,57 @@ public struct DualSimDialerView: View {
                         Circle()
                             .fill(state.serverConnected && state.androidOnline ? Color.green : Color.orange)
                             .frame(width: 8, height: 8)
-                        Text(state.androidOnline ? "PHB110 在线" : "网关待连接")
+                        Text(state.androidOnline ? "\(state.gatewayModel) 在线" : "网关待连接")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showHistorySheet = true
-                    } label: {
-                        Label("通话记录", systemImage: "clock.arrow.circlepath")
+                    HStack(spacing: 14) {
+                        Button {
+                            showContactPicker = true
+                        } label: {
+                            Label("通讯录选号", systemImage: "person.crop.circle.badge.plus")
+                        }
+
+                        Button {
+                            state.selectedTab = .shield
+                        } label: {
+                            Label("骚扰拦截", systemImage: state.callShieldPolicy.enabled == true ? "checkmark.shield.fill" : "shield")
+                        }
+
+                        Button {
+                            showHistorySheet = true
+                        } label: {
+                            Label("通话记录", systemImage: "clock.arrow.circlepath")
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $showContactPicker) {
+                SystemContactPhonePicker { pickedNumber in
+                    let cleaned = pickedNumber.filter { $0.isNumber || $0 == "+" || $0 == "*" || $0 == "#" }
+                    if !cleaned.isEmpty {
+                        dialedNumber = cleaned
                     }
                 }
             }
             .sheet(isPresented: $showHistorySheet) {
-                CallHistorySheetView(state: state) { selectedNumber, subId in
-                    dialedNumber = selectedNumber
-                    if let subId {
-                        state.selectedDialSubID = subId
+                CallHistorySheetView(
+                    state: state,
+                    onSelect: { selectedNumber, subId in
+                        dialedNumber = selectedNumber
+                        if let subId {
+                            state.selectedDialSubID = subId
+                        }
+                        showHistorySheet = false
+                    },
+                    onOpenSms: { selectedNumber in
+                        showHistorySheet = false
+                        state.selectedTab = .sms
+                        state.pendingNavigationSmsPeer = PhoneNumberNormalizer.normalize(selectedNumber)
                     }
-                    showHistorySheet = false
-                }
+                )
             }
         }
     }
@@ -124,7 +193,7 @@ public struct DualSimDialerView: View {
                 ForEach([Int32(1), Int32(2)], id: \.self) { fallbackSub in
                     simPill(
                         title: "SIM\(fallbackSub)",
-                        subtitle: "等待一加 11 同步",
+                        subtitle: "等待安卓网关同步",
                         selected: state.selectedDialSubID == fallbackSub
                     ) {
                         state.selectedDialSubID = fallbackSub
@@ -174,6 +243,7 @@ public struct DualSimDialerView: View {
 private struct CallHistorySheetView: View {
     let state: BridgeAppState
     let onSelect: (String, Int32?) -> Void
+    let onOpenSms: (String) -> Void
 
     var body: some View {
         NavigationStack {
@@ -182,26 +252,65 @@ private struct CallHistorySheetView: View {
                     ContentUnavailableView("暂无通话记录", systemImage: "phone.badge.clock")
                 } else {
                     ForEach(state.recentCalls) { item in
-                        Button {
-                            onSelect(item.remote_number ?? "", item.sub_id)
-                        } label: {
-                            HStack {
-                                Image(systemName: iconForCall(item))
-                                    .foregroundStyle(colorForCall(item))
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(item.remote_number ?? "未知号码")
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(colorForCall(item) == .red ? .red : .primary)
-                                    Text("\(item.sim_label ?? "SIM") · \(item.hangup_reason?.rawValue ?? "")")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                        HStack(spacing: 12) {
+                            Button {
+                                onSelect(item.remote_number ?? "", item.sub_id)
+                            } label: {
+                                HStack {
+                                    Image(systemName: iconForCall(item))
+                                        .foregroundStyle(colorForCall(item))
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        let num = item.remote_number ?? "未知号码"
+                                        let contactName = state.displayName(for: num)
+                                        Text(contactName.map { "\($0) (\(num))" } ?? num)
+                                            .font(.body.weight(.medium))
+                                            .foregroundStyle(colorForCall(item) == .red ? .red : .primary)
+                                        let durText = BridgeTimestampFormatter.formatCallDuration(
+                                            answeredAtMs: item.answered_at_ms?.value ?? 0,
+                                            endedAtMs: item.ended_at_ms?.value ?? 0
+                                        )
+                                        let reasonText = item.isIntercepted
+                                            ? "已拦截 · \(item.interceptBadgeLabel)"
+                                            : (item.hangup_reason ?? .unspecified).localizedLabel
+                                        Text("\(item.sim_label ?? "SIM") · \(durText.map { "通话 \($0)" } ?? reasonText)")
+                                            .font(.caption2)
+                                            .foregroundStyle(item.isIntercepted ? .orange : .secondary)
+                                    }
+                                    Spacer()
+                                    if let ts = item.started_at_ms?.value, ts > 0 {
+                                        Text(BridgeTimestampFormatter.formatListTimestamp(ms: ts))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
-                                Spacer()
-                                if let ts = item.started_at_ms?.value, ts > 0 {
-                                    Text(Date(timeIntervalSince1970: Double(ts) / 1000.0), style: .time)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+
+                            if let num = item.remote_number, !num.isEmpty {
+                                Button {
+                                    onOpenSms(num)
+                                } label: {
+                                    Image(systemName: "message.circle.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(.blue)
                                 }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("发送短信")
+                            }
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            if let num = item.remote_number, !num.isEmpty, num != "未知号码" {
+                                Button(role: .destructive) {
+                                    state.addToBlacklist(num)
+                                } label: {
+                                    Label("拉黑", systemImage: "hand.raised.slash.fill")
+                                }
+                                Button {
+                                    state.addToWhitelist(num)
+                                } label: {
+                                    Label("加白", systemImage: "checkmark.shield.fill")
+                                }
+                                .tint(.green)
                             }
                         }
                     }
@@ -212,6 +321,9 @@ private struct CallHistorySheetView: View {
     }
 
     private func iconForCall(_ item: CallLogEntryWire) -> String {
+        if item.isIntercepted {
+            return "shield.slash.fill"
+        }
         if item.direction == "outbound" {
             return "phone.arrow.up.right"
         }
@@ -222,9 +334,43 @@ private struct CallHistorySheetView: View {
     }
 
     private func colorForCall(_ item: CallLogEntryWire) -> Color {
+        if item.isIntercepted {
+            return .orange
+        }
         if item.direction == "inbound" && (item.answered_at_ms?.value ?? 0) == 0 {
             return .red
         }
         return .primary
+    }
+}
+
+struct SystemContactPhonePicker: UIViewControllerRepresentable {
+    let onSelectPhone: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onSelectPhone: onSelectPhone)
+    }
+
+    func makeUIViewController(context: Context) -> CNContactPickerViewController {
+        let picker = CNContactPickerViewController()
+        picker.displayedPropertyKeys = [CNContactPhoneNumbersKey]
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: CNContactPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, CNContactPickerDelegate {
+        let onSelectPhone: (String) -> Void
+
+        init(onSelectPhone: @escaping (String) -> Void) {
+            self.onSelectPhone = onSelectPhone
+        }
+
+        func contactPicker(_ picker: CNContactPickerViewController, didSelect contactProperty: CNContactProperty) {
+            if let phone = contactProperty.value as? CNPhoneNumber {
+                onSelectPhone(phone.stringValue)
+            }
+        }
     }
 }

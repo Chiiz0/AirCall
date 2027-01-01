@@ -10,15 +10,30 @@ android {
         applicationId = "com.cellbridge.agent"
         minSdk = 33
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0-phb110"
+        versionCode = (System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull()) ?: 2
+        versionName = System.getenv("ANDROID_VERSION_NAME") ?: "1.1.0-universal"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+        if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD").orEmpty()
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS").orEmpty()
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD").orEmpty()
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            // Always sign release APK (using CI release keystore if configured, or debug key for local testing)
+            // because Android PackageManager strictly rejects unsigned APKs mounted under /system/priv-app!
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

@@ -38,15 +38,17 @@ public final class NotificationService: UNNotificationServiceExtension {
                 body: decrypted.body,
                 timestampMs: decrypted.timestamp_ms
             )
+            mutable.badge = NSNumber(value: LocalBridgeStore.shared.unreadInboundCount())
 
             let simPrefix = decrypted.sim_label.isEmpty ? "SIM" : decrypted.sim_label
-            mutable.title = "[\(simPrefix)] \(decrypted.sender)"
+            let flashTag = decrypted.is_flash_sms ? " ⚡闪信" : ""
+            mutable.title = "[\(simPrefix)\(flashTag)] \(decrypted.sender)"
             mutable.body = decrypted.body
             mutable.interruptionLevel = .timeSensitive
 
             var updatedInfo = userInfo
             updatedInfo["sender"] = decrypted.sender
-            updatedInfo["sub_id"] = decrypted.sub_id
+            updatedInfo["sub_id"] = Int(decrypted.sub_id)
             updatedInfo["sim_label"] = decrypted.sim_label
             updatedInfo["msg_id"] = decrypted.msg_id
 
@@ -58,6 +60,17 @@ public final class NotificationService: UNNotificationServiceExtension {
                 mutable.categoryIdentifier = "CELLBRIDGE_PLAIN_SMS"
             }
             mutable.userInfo = updatedInfo
+        } else if let encryptedAlertB64 = userInfo["encrypted_alert"] as? String,
+                  !encryptedAlertB64.isEmpty,
+                  let keyData = SharedKeychain.loadSMSKeyData(),
+                  let decAlert = try? SmsCrypto.decryptAlert(combinedBase64: encryptedAlertB64, keyData: keyData) {
+            mutable.title = decAlert.title
+            mutable.body = decAlert.body
+            mutable.interruptionLevel = .timeSensitive
+            mutable.categoryIdentifier = ""
+        } else {
+            // Avoid showing broken Copy OTP / Quick Reply actions if AES key is not yet configured
+            mutable.categoryIdentifier = ""
         }
 
         contentHandler(mutable)

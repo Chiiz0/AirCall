@@ -8,6 +8,10 @@ import android.util.Log
 class BootCompletedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         Log.i("BootReceiver", "Starting BridgeForegroundService on action=${intent?.action}")
-        BridgeForegroundService.ensureRunning(context.applicationContext)
+        runCatching {
+            BridgeForegroundService.ensureRunning(context.applicationContext)
+        }.onFailure { err ->
+            Log.w("BootReceiver", "Deferred service start on ${intent?.action}: ${err.message}")
+        }
     }
 }

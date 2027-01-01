@@ -17,10 +17,14 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
 
     private let lock = NSLock()
     private var activeCallID: String?
+    private var sessionGeneration: UInt64 = 0
     private var turnCredentials: TurnCredentialsWire?
     private var pathMonitor: NWPathMonitor?
     private let pathQueue = DispatchQueue(label: "com.cellbridge.ios.rtc.path")
+    private let teardownQueue = DispatchQueue(label: "com.cellbridge.ios.rtc.teardown", qos: .userInitiated)
     private var lastNetworkSignature: String = ""
+    private var disconnectedIceWorkItem: DispatchWorkItem?
+    private var lastIceRestartAt: Date = .distantPast
 
     #if canImport(WebRTC)
     private let factory: RTCPeerConnectionFactory
@@ -28,6 +32,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
     private var localAudioTrack: RTCAudioTrack?
     private var remoteDescriptionReady: Bool = false
     private var queuedRemoteCandidates: [RTCIceCandidate] = []
+    private var preSessionCandidates: [String: [RTCIceCandidate]] = [:]
     #endif
 
     public override init() {
@@ -47,32 +52,46 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
     public func updateTurnCredentials(_ creds: TurnCredentialsWire?) {
         lock.lock()
         self.turnCredentials = creds
+        #if canImport(WebRTC)
+        let pc = self.peerConnection
+        #endif
         lock.unlock()
+
+        #if canImport(WebRTC)
+        // Never invoke libwebrtc C++ methods while holding `self.lock` (prevents AB-BA deadlock with signaling_thread_).
+        if let pc, let creds, let urls = creds.urls, !urls.isEmpty {
+            let config = RTCConfiguration()
+            config.sdpSemantics = .unifiedPlan
+            config.continualGatheringPolicy = .gatherContinually
+            config.iceServers = [
+                RTCIceServer(
+                    urlStrings: urls,
+                    username: creds.username ?? "",
+                    credential: creds.credential ?? ""
+                )
+            ]
+            _ = pc.setConfiguration(config)
+        }
+        #endif
     }
 
     public func setMuted(_ muted: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
         #if canImport(WebRTC)
-        localAudioTrack?.isEnabled = !muted
+        lock.lock()
+        let track = localAudioTrack
+        lock.unlock()
+        track?.isEnabled = !muted
         #endif
     }
 
     /// Creates an outgoing SDP Offer (used for `call.dial` or Phase 3 `ICE Restart`).
     public func createOffer(callID: String, iceRestart: Bool = false, completion: @escaping @Sendable (String?) -> Void) {
         #if canImport(WebRTC)
-        lock.lock()
-        if activeCallID != callID || peerConnection == nil {
-            closeLocked()
-            activeCallID = callID
-            peerConnection = makePeerConnectionLocked(callID: callID)
-        }
-        guard let pc = peerConnection else {
-            lock.unlock()
+        let pc: RTCPeerConnection? = prepareOrReusePeerConnection(callID: callID, resetRemoteReady: iceRestart)
+        guard let pc else {
             completion(nil)
             return
         }
-        lock.unlock()
 
         var mandatory: [String: String] = [
             kRTCMediaConstraintsOfferToReceiveAudio: kRTCMediaConstraintsValueTrue,
@@ -118,18 +137,10 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
     /// Applies a Server SDP Offer (e.g. embedded in PushKit VoIP wake payload) and produces an SDP Answer.
     public func acceptRemoteOfferAndCreateAnswer(callID: String, offerSDP: String, completion: @escaping @Sendable (String?) -> Void) {
         #if canImport(WebRTC)
-        lock.lock()
-        if activeCallID != callID || peerConnection == nil {
-            closeLocked()
-            activeCallID = callID
-            peerConnection = makePeerConnectionLocked(callID: callID)
-        }
-        guard let pc = peerConnection else {
-            lock.unlock()
+        guard let pc = prepareOrReusePeerConnection(callID: callID, resetRemoteReady: true) else {
             completion(nil)
             return
         }
-        lock.unlock()
 
         let remoteDesc = RTCSessionDescription(type: .offer, sdp: offerSDP)
         pc.setRemoteDescription(remoteDesc) { [weak self] error in
@@ -188,16 +199,22 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
 
     public func addRemoteCandidate(_ ice: RtcIceWire) {
         #if canImport(WebRTC)
-        lock.lock()
-        guard activeCallID == ice.call_id, let pc = peerConnection else {
-            lock.unlock()
-            return
-        }
+        guard !ice.call_id.isEmpty, !ice.candidate.isEmpty else { return }
         let candidate = RTCIceCandidate(
             sdp: ice.candidate,
             sdpMLineIndex: ice.sdp_mline_index ?? 0,
             sdpMid: ice.sdp_mid ?? "0"
         )
+        lock.lock()
+        // Buffer server Trickle ICE candidates arriving while phone is still ringing (before user taps Answer)!
+        guard activeCallID == ice.call_id, let pc = peerConnection else {
+            if preSessionCandidates.count > 8 {
+                preSessionCandidates.removeAll()
+            }
+            preSessionCandidates[ice.call_id, default: []].append(candidate)
+            lock.unlock()
+            return
+        }
         if !remoteDescriptionReady {
             queuedRemoteCandidates.append(candidate)
             lock.unlock()
@@ -208,9 +225,17 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         #endif
     }
 
-    public func triggerIceRestartIfActive() {
+    public func triggerIceRestartIfActive(force: Bool = false) {
         lock.lock()
         let callID = activeCallID
+        let now = Date()
+        if !force && now.timeIntervalSince(lastIceRestartAt) < 8.0 {
+            lock.unlock()
+            return
+        }
+        if callID != nil {
+            lastIceRestartAt = now
+        }
         lock.unlock()
         guard let callID else { return }
         createOffer(callID: callID, iceRestart: true) { _ in }
@@ -218,32 +243,129 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
 
     public func close() {
         lock.lock()
-        closeLocked()
-        lock.unlock()
-    }
-
-    private func closeLocked() {
+        sessionGeneration &+= 1
         activeCallID = nil
+        disconnectedIceWorkItem?.cancel()
+        disconnectedIceWorkItem = nil
+        lastIceRestartAt = .distantPast
         #if canImport(WebRTC)
         remoteDescriptionReady = false
         queuedRemoteCandidates.removeAll()
-        localAudioTrack?.isEnabled = false
+        let oldTrack = localAudioTrack
+        let oldPC = peerConnection
         localAudioTrack = nil
-        peerConnection?.close()
         peerConnection = nil
         #endif
+        lock.unlock()
+
+        #if canImport(WebRTC)
+        disposePeerConnectionAsync(pc: oldPC, track: oldTrack)
+        #endif
     }
+
+    #if canImport(WebRTC)
+    /// Detaches delegate immediately and closes `RTCPeerConnection` off-lock on a dedicated background queue
+    /// so `PeerConnection::Close()` NEVER deadlocks `@MainActor` against `libwebrtc` `signaling_thread_`!
+    private func disposePeerConnectionAsync(pc: RTCPeerConnection?, track: RTCAudioTrack?) {
+        guard pc != nil || track != nil else { return }
+        nonisolated(unsafe) let capturedPC = pc
+        nonisolated(unsafe) let capturedTrack = track
+        capturedPC?.delegate = nil
+        teardownQueue.async {
+            capturedTrack?.isEnabled = false
+            capturedPC?.close()
+        }
+    }
+
+    private func prepareOrReusePeerConnection(callID: String, resetRemoteReady: Bool) -> RTCPeerConnection? {
+        lock.lock()
+        if activeCallID == callID, let existing = peerConnection {
+            if resetRemoteReady {
+                remoteDescriptionReady = false
+            }
+            lock.unlock()
+            return existing
+        }
+
+        sessionGeneration &+= 1
+        let expectedGen = sessionGeneration
+        activeCallID = callID
+        disconnectedIceWorkItem?.cancel()
+        disconnectedIceWorkItem = nil
+        lastIceRestartAt = .distantPast
+        remoteDescriptionReady = false
+        queuedRemoteCandidates.removeAll()
+        if let buffered = preSessionCandidates.removeValue(forKey: callID), !buffered.isEmpty {
+            queuedRemoteCandidates.append(contentsOf: buffered)
+        }
+        let creds = turnCredentials
+        let oldTrack = localAudioTrack
+        let oldPC = peerConnection
+        localAudioTrack = nil
+        peerConnection = nil
+        lock.unlock()
+
+        disposePeerConnectionAsync(pc: oldPC, track: oldTrack)
+
+        // Create RTCPeerConnection & RTCAudioTrack completely outside `self.lock`!
+        let config = RTCConfiguration()
+        config.sdpSemantics = .unifiedPlan
+        config.continualGatheringPolicy = .gatherContinually
+        if let creds, let urls = creds.urls, !urls.isEmpty {
+            config.iceServers = [
+                RTCIceServer(
+                    urlStrings: urls,
+                    username: creds.username ?? "",
+                    credential: creds.credential ?? ""
+                )
+            ]
+        }
+        let constraints = RTCMediaConstraints(
+            mandatoryConstraints: nil,
+            optionalConstraints: ["DtlsSrtpKeyAgreement": kRTCMediaConstraintsValueTrue]
+        )
+        guard let newPC = factory.peerConnection(with: config, constraints: constraints, delegate: self) else {
+            return nil
+        }
+        let audioConstraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+        let audioSource = factory.audioSource(with: audioConstraints)
+        let newTrack = factory.audioTrack(with: audioSource, trackId: "ios-mic-\(callID)")
+        newTrack.isEnabled = true
+        newPC.add(newTrack, streamIds: ["cellbridge-ios-stream"])
+
+        lock.lock()
+        guard sessionGeneration == expectedGen, activeCallID == callID else {
+            lock.unlock()
+            disposePeerConnectionAsync(pc: newPC, track: newTrack)
+            return nil
+        }
+        peerConnection = newPC
+        localAudioTrack = newTrack
+        lock.unlock()
+        return newPC
+    }
+    #endif
 
     private func startNetworkHandoffMonitor() {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self, path.status == .satisfied else { return }
-            let interfaces = path.availableInterfaces.map(\.name).sorted().joined(separator: ",")
-            if !self.lastNetworkSignature.isEmpty && self.lastNetworkSignature != interfaces {
+            // Preserve Network.framework's preference order across primary cellular/Wi-Fi/Ethernet routes
+            let orderedPrimary = path.availableInterfaces
+                .filter { $0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet }
+                .map { "\($0.type):\($0.name)" }
+                .joined(separator: ">")
+            guard !orderedPrimary.isEmpty else { return }
+
+            self.lock.lock()
+            let prev = self.lastNetworkSignature
+            self.lastNetworkSignature = orderedPrimary
+            self.lock.unlock()
+
+            if !prev.isEmpty && prev != orderedPrimary {
                 // Seamless Wi-Fi <-> 5G handoff: perform ICE Restart without dropping active voice call!
                 self.triggerIceRestartIfActive()
             }
-            self.lastNetworkSignature = interfaces
         }
         monitor.start(queue: pathQueue)
         self.pathMonitor = monitor
@@ -273,37 +395,6 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
             pc.add(cand) { _ in }
         }
     }
-
-    private func makePeerConnectionLocked(callID: String) -> RTCPeerConnection? {
-        let config = RTCConfiguration()
-        config.sdpSemantics = .unifiedPlan
-        config.continualGatheringPolicy = .gatherContinually
-        if let creds = turnCredentials, let urls = creds.urls, !urls.isEmpty {
-            config.iceServers = [
-                RTCIceServer(
-                    urlStrings: urls,
-                    username: creds.username ?? "",
-                    credential: creds.credential ?? ""
-                )
-            ]
-        }
-
-        let constraints = RTCMediaConstraints(
-            mandatoryConstraints: nil,
-            optionalConstraints: ["DtlsSrtpKeyAgreement": kRTCMediaConstraintsValueTrue]
-        )
-        guard let pc = factory.peerConnection(with: config, constraints: constraints, delegate: self) else {
-            return nil
-        }
-
-        let audioConstraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
-        let audioSource = factory.audioSource(with: audioConstraints)
-        let track = factory.audioTrack(with: audioSource, trackId: "ios-mic-\(callID)")
-        track.isEnabled = true
-        localAudioTrack = track
-        pc.add(track, streamIds: ["cellbridge-ios-stream"])
-        return pc
-    }
     #endif
 }
 
@@ -328,8 +419,35 @@ extension WebRTCClient: RTCPeerConnectionDelegate {
         default: "new"
         }
         delegate?.webRTCClient(self, didChangeConnectionState: label)
-        if newState == .failed {
-            triggerIceRestartIfActive()
+        switch newState {
+        case .connected, .completed, .closed:
+            lock.lock()
+            disconnectedIceWorkItem?.cancel()
+            disconnectedIceWorkItem = nil
+            lock.unlock()
+        case .disconnected:
+            lock.lock()
+            disconnectedIceWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let curPC = self.peerConnection
+                self.lock.unlock()
+                if curPC?.iceConnectionState == .disconnected {
+                    self.triggerIceRestartIfActive(force: false)
+                }
+            }
+            disconnectedIceWorkItem = item
+            lock.unlock()
+            pathQueue.asyncAfter(deadline: .now() + 3.5, execute: item)
+        case .failed:
+            lock.lock()
+            disconnectedIceWorkItem?.cancel()
+            disconnectedIceWorkItem = nil
+            lock.unlock()
+            triggerIceRestartIfActive(force: true)
+        default:
+            break
         }
     }
 

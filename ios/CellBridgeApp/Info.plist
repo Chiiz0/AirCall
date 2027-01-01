@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
-	<string>CellBridge</string>
+	<string>AirCall</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -20,10 +20,27 @@
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.cellbridge.ios.pair</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>cellbridge</string>
+			</array>
+		</dict>
+	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>AirCall 仅在您点击扫码配对时使用相机识别自建服务器二维码 (cellbridge://enroll)。</string>
+	<key>NSContactsUsageDescription</key>
+	<string>AirCall 使用本地通讯录在双卡来电界面、通话记录与短信会话中显示联系人姓名，通讯录数据绝不上传服务器。</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>CellBridge 需要麦克风权限以通过一加 11 网关进行高清双向蜂窝通话。</string>
+	<string>AirCall 需要麦克风权限以通过安卓蜂窝网关进行高清双向通话。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>voip</string>

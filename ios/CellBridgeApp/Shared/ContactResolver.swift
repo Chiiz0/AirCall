@@ -1,0 +1,180 @@
+import Foundation
+#if canImport(Contacts)
+import Contacts
+#endif
+
+/// Thread-safe, zero-latency phone-number-to-contact-name resolver backed by `CNContactStore`.
+/// Never blocks PushKit synchronous incoming-call reporting turns.
+public final class ContactResolver: @unchecked Sendable {
+    public static let shared = ContactResolver()
+
+    private let lock = NSLock()
+    private var nameByNormalizedNumber: [String: String] = [:]
+    private var hasIndexed = false
+    private var indexingInFlight = false
+    public var onContactsUpdated: (@Sendable () -> Void)?
+
+    public init() {
+        #if canImport(Contacts)
+        NotificationCenter.default.addObserver(
+            forName: .CNContactStoreDidChange,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            DispatchQueue.global(qos: .utility).async {
+                self.reloadIndexNow()
+            }
+        }
+        #endif
+    }
+
+    /// Injects custom mappings (also useful for deterministic unit tests).
+    public func registerCustomMappings(_ mappings: [String: String]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for (rawNum, name) in mappings {
+            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty else { continue }
+            for key in Self.lookupKeys(for: rawNum) {
+                nameByNormalizedNumber[key] = trimmedName
+            }
+        }
+        hasIndexed = true
+    }
+
+    /// Requests Contacts authorization (if undetermined) and builds the in-memory phone index asynchronously.
+    public func requestAccessAndReload(completion: (@Sendable () -> Void)? = nil) {
+        #if canImport(Contacts)
+        let status = CNContactStore.authorizationStatus(for: .contacts)
+        if Self.isAuthorizedStatus(status) {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                self?.reloadIndexNow()
+                completion?()
+            }
+            return
+        }
+        if status == .notDetermined {
+            let store = CNContactStore()
+            store.requestAccess(for: .contacts) { [weak self] granted, _ in
+                if granted {
+                    self?.reloadIndexNow()
+                }
+                completion?()
+            }
+            return
+        }
+        #endif
+        completion?()
+    }
+
+    public func reloadIndexNow() {
+        #if canImport(Contacts)
+        let status = CNContactStore.authorizationStatus(for: .contacts)
+        guard Self.isAuthorizedStatus(status) else { return }
+
+        let store = CNContactStore()
+        let keys: [any CNKeyDescriptor] = [
+            CNContactFormatter.descriptorForRequiredKeys(for: .fullName),
+            CNContactPhoneNumbersKey as CNKeyDescriptor
+        ]
+        let req = CNContactFetchRequest(keysToFetch: keys)
+        var built: [String: String] = [:]
+
+        try? store.enumerateContacts(with: req) { contact, _ in
+            let formatted = CNContactFormatter.string(from: contact, style: .fullName)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallback = "\(contact.familyName)\(contact.givenName)".trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName = (formatted?.isEmpty == false) ? formatted! : fallback
+            guard !displayName.isEmpty else { return }
+
+            for labeled in contact.phoneNumbers {
+                for key in Self.lookupKeys(for: labeled.value.stringValue) {
+                    built[key] = displayName
+                }
+            }
+        }
+
+        lock.lock()
+        nameByNormalizedNumber = built
+        hasIndexed = true
+        indexingInFlight = false
+        let cb = onContactsUpdated
+        lock.unlock()
+        cb?()
+        #endif
+    }
+
+    /// Non-blocking synchronous lookup safe for UI rendering and PushKit callbacks.
+    public func displayName(for rawNumber: String) -> String? {
+        let keys = Self.lookupKeys(for: rawNumber)
+        guard !keys.isEmpty else { return nil }
+
+        lock.lock()
+        for k in keys {
+            if let hit = nameByNormalizedNumber[k] {
+                lock.unlock()
+                return hit
+            }
+        }
+        let shouldScheduleLazyLoad = !hasIndexed && !indexingInFlight
+        if shouldScheduleLazyLoad {
+            indexingInFlight = true
+        }
+        lock.unlock()
+
+        #if canImport(Contacts)
+        if shouldScheduleLazyLoad {
+            if Self.isAuthorizedStatus(CNContactStore.authorizationStatus(for: .contacts)) {
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    self?.reloadIndexNow()
+                }
+            } else {
+                lock.lock()
+                indexingInFlight = false
+                lock.unlock()
+            }
+        }
+        #endif
+        return nil
+    }
+
+    public static func lookupKeys(for rawNumber: String) -> [String] {
+        PhoneNumberNormalizer.matchKeys(for: rawNumber)
+    }
+
+    /// Returns privacy-preserving 16-hex-char SHA-256 contact tokens for Call Shield stranger filtering.
+    public func allIndexedContactHashes(limit: Int = 5000) -> [String] {
+        lock.lock()
+        let keys = Array(nameByNormalizedNumber.keys)
+        lock.unlock()
+        if keys.isEmpty { return [] }
+        var seen = Set<String>()
+        var out: [String] = []
+        for k in keys {
+            for h in PhoneNumberNormalizer.contactHashes(for: k) where seen.insert(h).inserted {
+                out.append(h)
+                if out.count >= limit {
+                    return out
+                }
+            }
+        }
+        return out
+    }
+
+    #if canImport(Contacts)
+    private static func isAuthorizedStatus(_ status: CNAuthorizationStatus) -> Bool {
+        if status == .authorized {
+            return true
+        }
+        if #available(iOS 18.0, macOS 15.0, *) {
+            #if os(iOS)
+            if status == .limited {
+                return true
+            }
+            #endif
+        }
+        return false
+    }
+    #endif
+}

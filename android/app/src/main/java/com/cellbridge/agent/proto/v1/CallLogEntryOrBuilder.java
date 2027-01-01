@@ -117,4 +117,44 @@ public interface CallLogEntryOrBuilder extends
    * @return The endedAtMs.
    */
   long getEndedAtMs();
+
+  /**
+   * <pre>
+   * Machine rule tag, e.g. "BLOCK_ALL", "BLACKLIST", "MARKETING_95_400"
+   * </pre>
+   *
+   * <code>string intercept_rule = 12;</code>
+   * @return The interceptRule.
+   */
+  java.lang.String getInterceptRule();
+  /**
+   * <pre>
+   * Machine rule tag, e.g. "BLOCK_ALL", "BLACKLIST", "MARKETING_95_400"
+   * </pre>
+   *
+   * <code>string intercept_rule = 12;</code>
+   * @return The bytes for interceptRule.
+   */
+  com.google.protobuf.ByteString
+      getInterceptRuleBytes();
+
+  /**
+   * <pre>
+   * Human-readable interception summary shown in iOS Intercept History
+   * </pre>
+   *
+   * <code>string intercept_detail = 13;</code>
+   * @return The interceptDetail.
+   */
+  java.lang.String getInterceptDetail();
+  /**
+   * <pre>
+   * Human-readable interception summary shown in iOS Intercept History
+   * </pre>
+   *
+   * <code>string intercept_detail = 13;</code>
+   * @return The bytes for interceptDetail.
+   */
+  com.google.protobuf.ByteString
+      getInterceptDetailBytes();
 }

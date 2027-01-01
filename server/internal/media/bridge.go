@@ -5,17 +5,21 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	bridgev1 "github.com/cellbridge/server/internal/pb/cellbridge/v1"
 	"github.com/pion/interceptor"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 )
 
 const (
 	// OpusFmtp enforces 20ms-friendly low-latency voice framing with In-band FEC and DTX.
-	OpusFmtp = "minptime=10;useinbandfec=1;usedtx=1"
+	OpusFmtp           = "minptime=10;useinbandfec=1;usedtx=1"
+	iceGatherWaitLimit = 150 * time.Millisecond
 )
 
 // Leg identifies one side of the B2BUA audio bridge.
@@ -43,22 +47,34 @@ type ICECandidateSink func(callID string, leg Leg, candidate *bridgev1.RtcIce)
 // StateChangeSink is invoked when either leg's PeerConnectionState changes.
 type StateChangeSink func(callID string, leg Leg, state webrtc.PeerConnectionState)
 
+// TrackRTPSink receives raw zero-transcode Opus RTP packets when a leg needs cross-node federation forwarding.
+type TrackRTPSink func(callID string, fromLeg Leg, rawRTP []byte)
+
 // BridgeManagerConfig configures the Pion WebRTC B2BUA engine.
 type BridgeManagerConfig struct {
-	PublicIPs []string // Optional NAT1To1 public IP mapping for server host candidates
-	ICEServers []webrtc.ICEServer
-	OnLocalICE ICECandidateSink
-	OnLegState StateChangeSink
-	Logger     *slog.Logger
+	UDPListenAddr  string       // Optional single-port ICE UDP mux address (e.g. "0.0.0.0:3479" or "0.0.0.0:8443")
+	TCPMuxListener net.Listener // Optional single-port ICE-TCP mux listener (demuxed from the `:8443`/`:9443` HTTPS/WSS port)
+	PublicIPs      []string     // Optional NAT1To1 public IP mapping for server host candidates
+	ICEServers     []webrtc.ICEServer
+	OnLocalICE     ICECandidateSink
+	OnLegState     StateChangeSink
+	OnTrackRTP     TrackRTPSink
+	Logger         *slog.Logger
 }
 
 // BridgeManager manages active per-call B2BUA WebRTC sessions.
 type BridgeManager struct {
-	cfg      BridgeManagerConfig
-	api      *webrtc.API
-	log      *slog.Logger
-	mu       sync.RWMutex
-	sessions map[string]*BridgeSession
+	cfg          BridgeManagerConfig
+	api          *webrtc.API
+	udpConn      *net.UDPConn
+	udpMux       io.Closer
+	tcpMux       io.Closer
+	tcpListener  net.Listener
+	boundPort    int
+	boundTCPPort int
+	log          *slog.Logger
+	mu           sync.RWMutex
+	sessions     map[string]*BridgeSession
 }
 
 // NewBridgeManager builds a Pion WebRTC API tuned strictly for Opus HD voice relay.
@@ -88,6 +104,44 @@ func NewBridgeManager(cfg BridgeManagerConfig) (*BridgeManager, error) {
 	}
 
 	settingEngine := webrtc.SettingEngine{}
+	var (
+		udpConn      *net.UDPConn
+		udpMux       io.Closer
+		tcpMux       io.Closer
+		boundPort    int
+		boundTCPPort int
+	)
+	if cfg.UDPListenAddr != "" {
+		udpAddr, err := net.ResolveUDPAddr("udp4", cfg.UDPListenAddr)
+		if err != nil {
+			return nil, fmt.Errorf("resolve webrtc udp addr %q: %w", cfg.UDPListenAddr, err)
+		}
+		udpConn, err = net.ListenUDP("udp4", udpAddr)
+		if err != nil {
+			return nil, fmt.Errorf("listen webrtc ice udp mux %q: %w", cfg.UDPListenAddr, err)
+		}
+		if la, ok := udpConn.LocalAddr().(*net.UDPAddr); ok {
+			boundPort = la.Port
+		}
+		mux := webrtc.NewICEUDPMux(nil, udpConn)
+		udpMux = mux
+		settingEngine.SetICEUDPMux(mux)
+		log.Info("Pion WebRTC single-port ICEUDPMux started", "listen", udpConn.LocalAddr().String())
+	}
+	if cfg.TCPMuxListener != nil {
+		if ta, ok := cfg.TCPMuxListener.Addr().(*net.TCPAddr); ok {
+			boundTCPPort = ta.Port
+		}
+		tMux := webrtc.NewICETCPMux(nil, cfg.TCPMuxListener, 32)
+		tcpMux = tMux
+		settingEngine.SetICETCPMux(tMux)
+		settingEngine.SetNetworkTypes([]webrtc.NetworkType{
+			webrtc.NetworkTypeUDP4,
+			webrtc.NetworkTypeTCP4,
+		})
+		log.Info("Pion WebRTC single-port ICETCPMux enabled", "listen", cfg.TCPMuxListener.Addr().String())
+	}
+
 	if len(cfg.PublicIPs) > 0 {
 		settingEngine.SetNAT1To1IPs(cfg.PublicIPs, webrtc.ICECandidateTypeHost)
 	} else {
@@ -102,11 +156,43 @@ func NewBridgeManager(cfg BridgeManagerConfig) (*BridgeManager, error) {
 	)
 
 	return &BridgeManager{
-		cfg:      cfg,
-		api:      api,
-		log:      log,
-		sessions: make(map[string]*BridgeSession),
+		cfg:          cfg,
+		api:          api,
+		udpConn:      udpConn,
+		udpMux:       udpMux,
+		tcpMux:       tcpMux,
+		tcpListener:  cfg.TCPMuxListener,
+		boundPort:    boundPort,
+		boundTCPPort: boundTCPPort,
+		log:          log,
+		sessions:     make(map[string]*BridgeSession),
 	}, nil
+}
+
+// BoundUDPPort returns the single-port ICE UDP mux port if configured, or 0 when using ephemeral ports.
+func (m *BridgeManager) BoundUDPPort() int {
+	return m.boundPort
+}
+
+// BoundTCPPort returns the single-port ICE-TCP passive mux port if configured, or 0 when disabled.
+func (m *BridgeManager) BoundTCPPort() int {
+	return m.boundTCPPort
+}
+
+// ActiveMediaStats returns live non-sensitive RTP relay packet counters across all active B2BUA sessions.
+func (m *BridgeManager) ActiveMediaStats() map[string]any {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var andToIOS, iosToAnd uint64
+	for _, s := range m.sessions {
+		andToIOS += s.androidToIOSPackets.Load()
+		iosToAnd += s.iosToAndroidPackets.Load()
+	}
+	return map[string]any{
+		"media_sessions":            len(m.sessions),
+		"rtp_android_to_ios_frames": andToIOS,
+		"rtp_ios_to_android_frames": iosToAnd,
+	}
 }
 
 // BridgeSession owns the Android and iOS PeerConnections for a single CallID and pumps RTP zero-copy.
@@ -115,7 +201,7 @@ type BridgeSession struct {
 	log    *slog.Logger
 
 	mu        sync.Mutex
-	closed    bool
+	closed    atomic.Bool
 	androidPC *webrtc.PeerConnection
 	iosPC     *webrtc.PeerConnection
 
@@ -124,6 +210,14 @@ type BridgeSession struct {
 
 	pendingAndroidICE []webrtc.ICECandidateInit
 	pendingIOSICE     []webrtc.ICECandidateInit
+
+	iceMu           sync.Mutex
+	localAndroidICE []*bridgev1.RtcIce
+	localIOSICE     []*bridgev1.RtcIce
+
+	onTrackRTP           TrackRTPSink
+	forwardAndroidToPeer atomic.Bool
+	forwardIOSToPeer     atomic.Bool
 
 	androidToIOSPackets atomic.Uint64
 	iosToAndroidPackets atomic.Uint64
@@ -165,7 +259,7 @@ func (m *BridgeManager) CloseSession(callID string) {
 	}
 }
 
-// CloseAll tears down all active media sessions on server shutdown.
+// CloseAll tears down all active media sessions and closes any shared ICE UDP mux socket.
 func (m *BridgeManager) CloseAll() {
 	m.mu.Lock()
 	list := make([]*BridgeSession, 0, len(m.sessions))
@@ -173,9 +267,30 @@ func (m *BridgeManager) CloseAll() {
 		list = append(list, s)
 		delete(m.sessions, id)
 	}
+	udpMux := m.udpMux
+	udpConn := m.udpConn
+	tcpMux := m.tcpMux
+	tcpLn := m.tcpListener
+	m.udpMux = nil
+	m.udpConn = nil
+	m.tcpMux = nil
+	m.tcpListener = nil
 	m.mu.Unlock()
+
 	for _, s := range list {
 		s.Close()
+	}
+	if tcpMux != nil {
+		_ = tcpMux.Close()
+	}
+	if tcpLn != nil {
+		_ = tcpLn.Close()
+	}
+	if udpMux != nil {
+		_ = udpMux.Close()
+	}
+	if udpConn != nil {
+		_ = udpConn.Close()
 	}
 }
 
@@ -234,64 +349,45 @@ func (m *BridgeManager) newSessionLocked(callID string) (*BridgeSession, error) 
 		iosPC:        iosPC,
 		androidToIOS: androidToIOS,
 		iosToAndroid: iosToAndroid,
+		onTrackRTP:   m.cfg.OnTrackRTP,
 	}
 
 	// Drain incoming RTCP packets on both RTP senders so Pion interceptors stay healthy.
 	go drainRTCP(iosSender)
 	go drainRTCP(androidSender)
 
-	// Zero-transcode RTP relay: Android cellular downlink -> iOS speaker
+	// Zero-transcode RTP relay: Android cellular downlink -> iOS speaker (local leg and/or federated peer trunk)
 	androidPC.OnTrack(func(remote *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
 		sess.log.Info("Android remote Opus track attached", "call_id", callID, "codec", remote.Codec().MimeType)
-		sess.pumpRTP(remote, androidToIOS, &sess.androidToIOSPackets)
+		sess.pumpRTP(LegAndroid, remote, androidToIOS, &sess.androidToIOSPackets)
 	})
 
-	// Zero-transcode RTP relay: iOS microphone -> Android cellular uplink
+	// Zero-transcode RTP relay: iOS microphone -> Android cellular uplink (local leg and/or federated peer trunk)
 	iosPC.OnTrack(func(remote *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
 		sess.log.Info("iOS remote Opus track attached", "call_id", callID, "codec", remote.Codec().MimeType)
-		sess.pumpRTP(remote, iosToAndroid, &sess.iosToAndroidPackets)
+		sess.pumpRTP(LegIOS, remote, iosToAndroid, &sess.iosToAndroidPackets)
 	})
 
 	androidPC.OnICECandidate(func(c *webrtc.ICECandidate) {
-		if c == nil || m.cfg.OnLocalICE == nil {
+		if c == nil || sess.closed.Load() {
 			return
 		}
-		init := c.ToJSON()
-		mid := ""
-		if init.SDPMid != nil {
-			mid = *init.SDPMid
+		iceMsg := candidateToProto(callID, c)
+		sess.recordLocalICE(LegAndroid, iceMsg)
+		if m.cfg.OnLocalICE != nil {
+			m.cfg.OnLocalICE(callID, LegAndroid, iceMsg)
 		}
-		mline := int32(0)
-		if init.SDPMLineIndex != nil {
-			mline = int32(*init.SDPMLineIndex)
-		}
-		m.cfg.OnLocalICE(callID, LegAndroid, &bridgev1.RtcIce{
-			CallId:        callID,
-			Candidate:     init.Candidate,
-			SdpMid:        mid,
-			SdpMlineIndex: mline,
-		})
 	})
 
 	iosPC.OnICECandidate(func(c *webrtc.ICECandidate) {
-		if c == nil || m.cfg.OnLocalICE == nil {
+		if c == nil || sess.closed.Load() {
 			return
 		}
-		init := c.ToJSON()
-		mid := ""
-		if init.SDPMid != nil {
-			mid = *init.SDPMid
+		iceMsg := candidateToProto(callID, c)
+		sess.recordLocalICE(LegIOS, iceMsg)
+		if m.cfg.OnLocalICE != nil {
+			m.cfg.OnLocalICE(callID, LegIOS, iceMsg)
 		}
-		mline := int32(0)
-		if init.SDPMLineIndex != nil {
-			mline = int32(*init.SDPMLineIndex)
-		}
-		m.cfg.OnLocalICE(callID, LegIOS, &bridgev1.RtcIce{
-			CallId:        callID,
-			Candidate:     init.Candidate,
-			SdpMid:        mid,
-			SdpMlineIndex: mline,
-		})
 	})
 
 	if m.cfg.OnLegState != nil {
@@ -306,6 +402,24 @@ func (m *BridgeManager) newSessionLocked(callID string) (*BridgeSession, error) 
 	return sess, nil
 }
 
+func candidateToProto(callID string, c *webrtc.ICECandidate) *bridgev1.RtcIce {
+	init := c.ToJSON()
+	mid := "0"
+	if init.SDPMid != nil && *init.SDPMid != "" {
+		mid = *init.SDPMid
+	}
+	mline := int32(0)
+	if init.SDPMLineIndex != nil {
+		mline = int32(*init.SDPMLineIndex)
+	}
+	return &bridgev1.RtcIce{
+		CallId:        callID,
+		Candidate:     init.Candidate,
+		SdpMid:        mid,
+		SdpMlineIndex: mline,
+	}
+}
+
 func drainRTCP(sender *webrtc.RTPSender) {
 	buf := make([]byte, 1500)
 	for {
@@ -315,23 +429,121 @@ func drainRTCP(sender *webrtc.RTPSender) {
 	}
 }
 
-func (s *BridgeSession) pumpRTP(src *webrtc.TrackRemote, dst *webrtc.TrackLocalStaticRTP, counter *atomic.Uint64) {
+func (s *BridgeSession) pumpRTP(fromLeg Leg, src *webrtc.TrackRemote, dst *webrtc.TrackLocalStaticRTP, counter *atomic.Uint64) {
 	for {
 		pkt, _, err := src.ReadRTP()
 		if err != nil {
-			if !errors.Is(err, io.EOF) {
+			if !errors.Is(err, io.EOF) && !s.closed.Load() {
 				s.log.Debug("RTP read loop exited", "call_id", s.CallID, "err", err)
 			}
 			return
 		}
-		if err := dst.WriteRTP(pkt); err != nil {
-			if !errors.Is(err, io.ErrClosedPipe) {
-				s.log.Debug("RTP write exited", "call_id", s.CallID, "err", err)
-			}
+		if s.closed.Load() {
 			return
+		}
+		// Strip hop-by-hop RTP header extensions negotiated independently per leg so Pion's egress
+		// interceptors attach clean extension IDs without cross-leg ID collisions.
+		outPkt := *pkt
+		outPkt.Header.Extension = false
+		outPkt.Header.ExtensionProfile = 0
+		outPkt.Header.Extensions = nil
+
+		forwardPeer := (fromLeg == LegAndroid && s.forwardAndroidToPeer.Load()) ||
+			(fromLeg == LegIOS && s.forwardIOSToPeer.Load())
+		if forwardPeer && s.onTrackRTP != nil {
+			if rawBytes, mErr := outPkt.Marshal(); mErr == nil {
+				s.onTrackRTP(s.CallID, fromLeg, rawBytes)
+			}
+		}
+
+		if err := dst.WriteRTP(&outPkt); err != nil {
+			if s.closed.Load() {
+				return
+			}
+			// Keep pumping across transient egress gaps (e.g., during Wi-Fi <-> 5G ICE Restart or cross-node leg).
+			if forwardPeer {
+				counter.Add(1)
+			}
+			continue
 		}
 		counter.Add(1)
 	}
+}
+
+// SetRemotePeerForward enables or disables zero-transcode RTP forwarding from a local WebRTC leg across the CN <-> Global peer trunk.
+func (s *BridgeSession) SetRemotePeerForward(fromLeg Leg, enabled bool) {
+	if fromLeg == LegAndroid {
+		s.forwardAndroidToPeer.Store(enabled)
+	} else if fromLeg == LegIOS {
+		s.forwardIOSToPeer.Store(enabled)
+	}
+}
+
+// InjectRemotePeerRTP injects a zero-transcode Opus RTP packet received from the federated peer server into the local egress leg.
+func (s *BridgeSession) InjectRemotePeerRTP(toLeg Leg, rawRTP []byte) error {
+	if s.closed.Load() || len(rawRTP) == 0 {
+		return nil
+	}
+	var pkt rtp.Packet
+	if err := pkt.Unmarshal(rawRTP); err != nil {
+		return err
+	}
+	pkt.Header.Extension = false
+	pkt.Header.ExtensionProfile = 0
+	pkt.Header.Extensions = nil
+
+	var dst *webrtc.TrackLocalStaticRTP
+	var counter *atomic.Uint64
+	if toLeg == LegIOS {
+		dst = s.androidToIOS
+		counter = &s.androidToIOSPackets
+	} else {
+		dst = s.iosToAndroid
+		counter = &s.iosToAndroidPackets
+	}
+	if dst == nil {
+		return nil
+	}
+	if err := dst.WriteRTP(&pkt); err != nil {
+		return err
+	}
+	counter.Add(1)
+	return nil
+}
+
+func (s *BridgeSession) recordLocalICE(leg Leg, ice *bridgev1.RtcIce) {
+	s.iceMu.Lock()
+	defer s.iceMu.Unlock()
+	if leg == LegAndroid {
+		s.localAndroidICE = append(s.localAndroidICE, ice)
+	} else {
+		s.localIOSICE = append(s.localIOSICE, ice)
+	}
+}
+
+func (s *BridgeSession) resetLocalICE(leg Leg) {
+	s.iceMu.Lock()
+	defer s.iceMu.Unlock()
+	if leg == LegAndroid {
+		s.localAndroidICE = nil
+	} else {
+		s.localIOSICE = nil
+	}
+}
+
+// LocalICECandidates returns a snapshot of server-gathered Trickle ICE candidates for replay to a newly connected peer.
+func (s *BridgeSession) LocalICECandidates(leg Leg) []*bridgev1.RtcIce {
+	s.iceMu.Lock()
+	defer s.iceMu.Unlock()
+	var src []*bridgev1.RtcIce
+	if leg == LegAndroid {
+		src = s.localAndroidICE
+	} else {
+		src = s.localIOSICE
+	}
+	out := make([]*bridgev1.RtcIce, len(src))
+	copy(out, src)
+	return out
 }
 
 // RelayStats returns forwarded RTP packet counts in both directions.
@@ -342,27 +554,44 @@ func (s *BridgeSession) RelayStats() (androidToIOS, iosToAndroid uint64) {
 // AcceptRemoteOffer applies a client-generated SDP Offer (including ICE Restart offers) and returns the Server's SDP Answer.
 func (s *BridgeSession) AcceptRemoteOffer(leg Leg, offerSDP string) (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
+		s.mu.Unlock()
 		return "", errors.New("bridge session closed")
 	}
 
 	pc := s.pcForLeg(leg)
+	if pc.SignalingState() == webrtc.SignalingStateHaveLocalOffer {
+		_ = pc.SetLocalDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeRollback})
+	}
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,
 		SDP:  offerSDP,
 	}); err != nil {
+		s.mu.Unlock()
 		return "", fmt.Errorf("set %s remote offer: %w", leg, err)
 	}
 
 	s.flushPendingICELocked(leg, pc)
+	s.resetLocalICE(leg)
 
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
+		s.mu.Unlock()
 		return "", fmt.Errorf("create %s answer: %w", leg, err)
 	}
+	gatherDone := webrtc.GatheringCompletePromise(pc)
 	if err := pc.SetLocalDescription(answer); err != nil {
+		s.mu.Unlock()
 		return "", fmt.Errorf("set %s local answer: %w", leg, err)
+	}
+	s.mu.Unlock()
+
+	waitForInitialGathering(gatherDone)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ld := pc.LocalDescription(); ld != nil && ld.SDP != "" {
+		return ld.SDP, nil
 	}
 	return answer.SDP, nil
 }
@@ -370,31 +599,68 @@ func (s *BridgeSession) AcceptRemoteOffer(leg Leg, offerSDP string) (string, err
 // CreateServerOffer generates an SDP Offer from the Server toward the target leg (used for PushKit pre-negotiation or ICE restart).
 func (s *BridgeSession) CreateServerOffer(leg Leg, iceRestart bool) (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
+		s.mu.Unlock()
 		return "", errors.New("bridge session closed")
 	}
 
 	pc := s.pcForLeg(leg)
+	switch pc.SignalingState() {
+	case webrtc.SignalingStateHaveRemoteOffer:
+		// Client is already negotiating an Offer (e.g. simultaneous client-initiated ICE restart); avoid SDP glare.
+		s.mu.Unlock()
+		return "", errors.New("remote offer negotiation already in flight")
+	case webrtc.SignalingStateHaveLocalOffer:
+		// An unanswered Server Offer is already active on this PeerConnection; return its authoritative LocalDescription
+		// so re-transmissions match Pion's pending DTLS/ICE state without triggering InvalidModificationError.
+		if ld := pc.LocalDescription(); ld != nil && ld.SDP != "" {
+			sdp := ld.SDP
+			s.mu.Unlock()
+			return sdp, nil
+		}
+	}
+	s.resetLocalICE(leg)
+
 	var opts *webrtc.OfferOptions
 	if iceRestart {
 		opts = &webrtc.OfferOptions{ICERestart: true}
 	}
 	offer, err := pc.CreateOffer(opts)
 	if err != nil {
+		s.mu.Unlock()
 		return "", fmt.Errorf("create %s server offer: %w", leg, err)
 	}
+	gatherDone := webrtc.GatheringCompletePromise(pc)
 	if err := pc.SetLocalDescription(offer); err != nil {
+		s.mu.Unlock()
 		return "", fmt.Errorf("set %s server local offer: %w", leg, err)
 	}
+	s.mu.Unlock()
+
+	waitForInitialGathering(gatherDone)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ld := pc.LocalDescription(); ld != nil && ld.SDP != "" {
+		return ld.SDP, nil
+	}
 	return offer.SDP, nil
+}
+
+func waitForInitialGathering(gatherDone <-chan struct{}) {
+	timer := time.NewTimer(iceGatherWaitLimit)
+	defer timer.Stop()
+	select {
+	case <-gatherDone:
+	case <-timer.C:
+	}
 }
 
 // AcceptRemoteAnswer applies the client's SDP Answer to a previously issued Server SDP Offer.
 func (s *BridgeSession) AcceptRemoteAnswer(leg Leg, answerSDP string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return errors.New("bridge session closed")
 	}
 
@@ -416,7 +682,7 @@ func (s *BridgeSession) AddRemoteICECandidate(leg Leg, ice *bridgev1.RtcIce) err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return nil
 	}
 
@@ -431,7 +697,7 @@ func (s *BridgeSession) AddRemoteICECandidate(leg Leg, ice *bridgev1.RtcIce) err
 	}
 
 	pc := s.pcForLeg(leg)
-	if pc.RemoteDescription() == nil {
+	if pc.RemoteDescription() == nil || pc.SignalingState() == webrtc.SignalingStateHaveLocalOffer {
 		if leg == LegAndroid {
 			s.pendingAndroidICE = append(s.pendingAndroidICE, init)
 		} else {
@@ -467,12 +733,10 @@ func (s *BridgeSession) pcForLeg(leg Leg) *webrtc.PeerConnection {
 
 // Close closes both PeerConnections idempotently.
 func (s *BridgeSession) Close() {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	if !s.closed.CompareAndSwap(false, true) {
 		return
 	}
-	s.closed = true
+	s.mu.Lock()
 	aPC := s.androidPC
 	iPC := s.iosPC
 	s.mu.Unlock()

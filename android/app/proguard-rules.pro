@@ -1,3 +1,7 @@
 -keep class org.webrtc.** { *; }
+-keepclassmembers class org.webrtc.audio.JavaAudioDeviceModule { *; }
+-keepclassmembers class org.webrtc.audio.WebRtcAudioRecord { *; }
+-keepclassmembers class org.webrtc.audio.WebRtcAudioRecord$AudioRecordJavaThread { *; }
 -keep class com.cellbridge.agent.proto.** { *; }
+-keep class org.lsposed.hiddenapibypass.** { *; }
 -dontwarn org.lsposed.hiddenapibypass.**

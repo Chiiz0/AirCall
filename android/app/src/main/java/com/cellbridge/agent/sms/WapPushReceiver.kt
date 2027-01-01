@@ -6,6 +6,7 @@ import android.content.Intent
 import android.provider.Telephony
 import android.telephony.SubscriptionManager
 import android.util.Log
+import com.cellbridge.agent.service.BridgeForegroundService
 
 /**
  * Receives WAP_PUSH_RECEIVED notifications (carrier MMS notification headers / push alerts)
@@ -15,13 +16,20 @@ class WapPushReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != Telephony.Sms.Intents.WAP_PUSH_RECEIVED_ACTION) return
+        val appCtx = context.applicationContext
+        runCatching { BridgeForegroundService.ensureRunning(appCtx) }
+
         val subId = intent.getIntExtra(
             SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX,
             intent.getIntExtra("subscription", SubscriptionManager.INVALID_SUBSCRIPTION_ID)
         )
+        val slotHint = intent.getIntExtra(
+            SubscriptionManager.EXTRA_SLOT_INDEX,
+            intent.getIntExtra("slot", -1)
+        )
         val data = intent.getByteArrayExtra("data")
         val readable = data?.let { extractPrintableText(it) }.orEmpty()
-        Log.i("WapPushReceiver", "Received WAP push (${data?.size ?: 0} bytes) on subId=$subId")
+        Log.i("WapPushReceiver", "Received WAP push (${data?.size ?: 0} bytes) on subId=$subId slot=$slotHint")
 
         val summary = if (readable.isNotBlank()) {
             "[运营商彩信/推送通知] $readable"
@@ -29,12 +37,13 @@ class WapPushReceiver : BroadcastReceiver() {
             "[运营商彩信通知] 收到一条彩信推送 (${data?.size ?: 0} bytes)"
         }
         SmsIngestHub.ingest(
-            context = context.applicationContext,
+            context = appCtx,
             subId = subId,
             sender = "WAP-PUSH",
             body = summary,
             timestampMs = System.currentTimeMillis(),
-            isFlash = false
+            isFlash = false,
+            slotHint = slotHint
         )
     }
 

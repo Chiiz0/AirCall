@@ -82,10 +82,10 @@ const (
 	CallState_CALL_STATE_IDLE            CallState = 1
 	CallState_CALL_STATE_PARKING_FOR_IOS CallState = 2 // Server parked inbound call while PushKit wakes iPhone (<=35s)
 	CallState_CALL_STATE_IOS_RINGING     CallState = 3 // iPhone reported CallKit / LiveCommunicationKit incoming call
-	CallState_CALL_STATE_DIALING         CallState = 4 // Outbound call initiated from iPhone to OnePlus 11
+	CallState_CALL_STATE_DIALING         CallState = 4 // Outbound call initiated from iPhone to Android gateway
 	CallState_CALL_STATE_ALERTING        CallState = 5 // Remote carrier ringing on outbound call
 	CallState_CALL_STATE_ANSWERING       CallState = 6 // iPhone answered; bridging WebRTC & invoking Call.answer()
-	CallState_CALL_STATE_ACTIVE          CallState = 7 // Full-duplex Opus <-> SM8550 digital audio active
+	CallState_CALL_STATE_ACTIVE          CallState = 7 // Full-duplex Opus <-> Android digital call audio active
 	CallState_CALL_STATE_HOLDING         CallState = 8
 	CallState_CALL_STATE_ENDED           CallState = 9
 )
@@ -149,43 +149,46 @@ func (CallState) EnumDescriptor() ([]byte, []int) {
 type HangupReason int32
 
 const (
-	HangupReason_HANGUP_REASON_UNSPECIFIED     HangupReason = 0
-	HangupReason_HANGUP_REASON_NORMAL_CLEARING HangupReason = 1
-	HangupReason_HANGUP_REASON_USER_BUSY       HangupReason = 2
-	HangupReason_HANGUP_REASON_REMOTE_CANCEL   HangupReason = 3 // Caller hung up before iPhone answered (NEVER send 2nd VoIP push)
-	HangupReason_HANGUP_REASON_REMOTE_HANGUP   HangupReason = 4 // Remote party hung up after call connected
-	HangupReason_HANGUP_REASON_IOS_REJECTED    HangupReason = 5 // User declined on iPhone lock screen
-	HangupReason_HANGUP_REASON_IOS_HANGUP      HangupReason = 6 // User ended active call on iPhone
-	HangupReason_HANGUP_REASON_PARKING_TIMEOUT HangupReason = 7 // 35s parking window expired without iOS answer
-	HangupReason_HANGUP_REASON_MEDIA_FAILURE   HangupReason = 8 // WebRTC / audio engine failure
-	HangupReason_HANGUP_REASON_NO_CARRIER      HangupReason = 9 // Android cellular radio / SIM unavailable
+	HangupReason_HANGUP_REASON_UNSPECIFIED      HangupReason = 0
+	HangupReason_HANGUP_REASON_NORMAL_CLEARING  HangupReason = 1
+	HangupReason_HANGUP_REASON_USER_BUSY        HangupReason = 2
+	HangupReason_HANGUP_REASON_REMOTE_CANCEL    HangupReason = 3  // Caller hung up before iPhone answered (NEVER send 2nd VoIP push)
+	HangupReason_HANGUP_REASON_REMOTE_HANGUP    HangupReason = 4  // Remote party hung up after call connected
+	HangupReason_HANGUP_REASON_IOS_REJECTED     HangupReason = 5  // User declined on iPhone lock screen
+	HangupReason_HANGUP_REASON_IOS_HANGUP       HangupReason = 6  // User ended active call on iPhone
+	HangupReason_HANGUP_REASON_PARKING_TIMEOUT  HangupReason = 7  // 35s parking window expired without iOS answer
+	HangupReason_HANGUP_REASON_MEDIA_FAILURE    HangupReason = 8  // WebRTC / audio engine failure
+	HangupReason_HANGUP_REASON_NO_CARRIER       HangupReason = 9  // Android cellular radio / SIM unavailable
+	HangupReason_HANGUP_REASON_SPAM_INTERCEPTED HangupReason = 10 // Blocked silently by Universal Call Shield before ringing iOS
 )
 
 // Enum value maps for HangupReason.
 var (
 	HangupReason_name = map[int32]string{
-		0: "HANGUP_REASON_UNSPECIFIED",
-		1: "HANGUP_REASON_NORMAL_CLEARING",
-		2: "HANGUP_REASON_USER_BUSY",
-		3: "HANGUP_REASON_REMOTE_CANCEL",
-		4: "HANGUP_REASON_REMOTE_HANGUP",
-		5: "HANGUP_REASON_IOS_REJECTED",
-		6: "HANGUP_REASON_IOS_HANGUP",
-		7: "HANGUP_REASON_PARKING_TIMEOUT",
-		8: "HANGUP_REASON_MEDIA_FAILURE",
-		9: "HANGUP_REASON_NO_CARRIER",
+		0:  "HANGUP_REASON_UNSPECIFIED",
+		1:  "HANGUP_REASON_NORMAL_CLEARING",
+		2:  "HANGUP_REASON_USER_BUSY",
+		3:  "HANGUP_REASON_REMOTE_CANCEL",
+		4:  "HANGUP_REASON_REMOTE_HANGUP",
+		5:  "HANGUP_REASON_IOS_REJECTED",
+		6:  "HANGUP_REASON_IOS_HANGUP",
+		7:  "HANGUP_REASON_PARKING_TIMEOUT",
+		8:  "HANGUP_REASON_MEDIA_FAILURE",
+		9:  "HANGUP_REASON_NO_CARRIER",
+		10: "HANGUP_REASON_SPAM_INTERCEPTED",
 	}
 	HangupReason_value = map[string]int32{
-		"HANGUP_REASON_UNSPECIFIED":     0,
-		"HANGUP_REASON_NORMAL_CLEARING": 1,
-		"HANGUP_REASON_USER_BUSY":       2,
-		"HANGUP_REASON_REMOTE_CANCEL":   3,
-		"HANGUP_REASON_REMOTE_HANGUP":   4,
-		"HANGUP_REASON_IOS_REJECTED":    5,
-		"HANGUP_REASON_IOS_HANGUP":      6,
-		"HANGUP_REASON_PARKING_TIMEOUT": 7,
-		"HANGUP_REASON_MEDIA_FAILURE":   8,
-		"HANGUP_REASON_NO_CARRIER":      9,
+		"HANGUP_REASON_UNSPECIFIED":      0,
+		"HANGUP_REASON_NORMAL_CLEARING":  1,
+		"HANGUP_REASON_USER_BUSY":        2,
+		"HANGUP_REASON_REMOTE_CANCEL":    3,
+		"HANGUP_REASON_REMOTE_HANGUP":    4,
+		"HANGUP_REASON_IOS_REJECTED":     5,
+		"HANGUP_REASON_IOS_HANGUP":       6,
+		"HANGUP_REASON_PARKING_TIMEOUT":  7,
+		"HANGUP_REASON_MEDIA_FAILURE":    8,
+		"HANGUP_REASON_NO_CARRIER":       9,
+		"HANGUP_REASON_SPAM_INTERCEPTED": 10,
 	}
 )
 
@@ -328,16 +331,16 @@ func (SmsDeliveryStatus) EnumDescriptor() ([]byte, []int) {
 	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{4}
 }
 
-// DeviceCommandType defines remote unattended maintenance operations for OnePlus 11 (PHB110).
+// DeviceCommandType defines remote unattended maintenance operations for the Android gateway.
 type DeviceCommandType int32
 
 const (
 	DeviceCommandType_DEVICE_COMMAND_TYPE_UNSPECIFIED             DeviceCommandType = 0
 	DeviceCommandType_DEVICE_COMMAND_TYPE_TOGGLE_AIRPLANE_RECOVER DeviceCommandType = 1 // Root airplane mode cycle to re-register IMS/5G
-	DeviceCommandType_DEVICE_COMMAND_TYPE_SET_CHARGE_LIMIT        DeviceCommandType = 2 // Enable/disable Oplus mmi_charging_enable 45-55% lock
-	DeviceCommandType_DEVICE_COMMAND_TYPE_RUN_AUDIO_LOOPBACK_TEST DeviceCommandType = 3 // Verify SM8550 CallAudioTap health & latency
+	DeviceCommandType_DEVICE_COMMAND_TYPE_SET_CHARGE_LIMIT        DeviceCommandType = 2 // Enable/disable multi-OEM sysfs 45-55% battery lock
+	DeviceCommandType_DEVICE_COMMAND_TYPE_RUN_AUDIO_LOOPBACK_TEST DeviceCommandType = 3 // Verify digital CallAudioTap health & latency
 	DeviceCommandType_DEVICE_COMMAND_TYPE_FORCE_SYNC_STATUS       DeviceCommandType = 4 // Immediate dual-SIM & battery telemetry push
-	DeviceCommandType_DEVICE_COMMAND_TYPE_SWITCH_AUDIO_STRATEGY   DeviceCommandType = 5 // Switch between MODE_CALL_REDIRECT and TYPE_TELEPHONY
+	DeviceCommandType_DEVICE_COMMAND_TYPE_SWITCH_AUDIO_STRATEGY   DeviceCommandType = 5 // Switch between AUTO, MODE_CALL_REDIRECT, TYPE_TELEPHONY, INCALL_REDIRECT_COMPAT
 )
 
 // Enum value maps for DeviceCommandType.
@@ -422,6 +425,12 @@ type Envelope struct {
 	//	*Envelope_PushTokenRegister
 	//	*Envelope_SystemAlert
 	//	*Envelope_Heartbeat
+	//	*Envelope_CallHold
+	//	*Envelope_CallShieldPolicy
+	//	*Envelope_CallIntercepted
+	//	*Envelope_ShieldLookupRequest
+	//	*Envelope_ShieldLookupResponse
+	//	*Envelope_ShieldIntelReport
 	Payload       isEnvelope_Payload `protobuf_oneof:"payload"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -711,6 +720,60 @@ func (x *Envelope) GetHeartbeat() *Heartbeat {
 	return nil
 }
 
+func (x *Envelope) GetCallHold() *CallHold {
+	if x != nil {
+		if x, ok := x.Payload.(*Envelope_CallHold); ok {
+			return x.CallHold
+		}
+	}
+	return nil
+}
+
+func (x *Envelope) GetCallShieldPolicy() *CallShieldPolicy {
+	if x != nil {
+		if x, ok := x.Payload.(*Envelope_CallShieldPolicy); ok {
+			return x.CallShieldPolicy
+		}
+	}
+	return nil
+}
+
+func (x *Envelope) GetCallIntercepted() *CallLogEntry {
+	if x != nil {
+		if x, ok := x.Payload.(*Envelope_CallIntercepted); ok {
+			return x.CallIntercepted
+		}
+	}
+	return nil
+}
+
+func (x *Envelope) GetShieldLookupRequest() *ShieldLookupRequest {
+	if x != nil {
+		if x, ok := x.Payload.(*Envelope_ShieldLookupRequest); ok {
+			return x.ShieldLookupRequest
+		}
+	}
+	return nil
+}
+
+func (x *Envelope) GetShieldLookupResponse() *ShieldLookupResponse {
+	if x != nil {
+		if x, ok := x.Payload.(*Envelope_ShieldLookupResponse); ok {
+			return x.ShieldLookupResponse
+		}
+	}
+	return nil
+}
+
+func (x *Envelope) GetShieldIntelReport() *ShieldIntelReport {
+	if x != nil {
+		if x, ok := x.Payload.(*Envelope_ShieldIntelReport); ok {
+			return x.ShieldIntelReport
+		}
+	}
+	return nil
+}
+
 type isEnvelope_Payload interface {
 	isEnvelope_Payload()
 }
@@ -803,6 +866,30 @@ type Envelope_Heartbeat struct {
 	Heartbeat *Heartbeat `protobuf:"bytes,31,opt,name=heartbeat,proto3,oneof"`
 }
 
+type Envelope_CallHold struct {
+	CallHold *CallHold `protobuf:"bytes,32,opt,name=call_hold,json=callHold,proto3,oneof"`
+}
+
+type Envelope_CallShieldPolicy struct {
+	CallShieldPolicy *CallShieldPolicy `protobuf:"bytes,33,opt,name=call_shield_policy,json=callShieldPolicy,proto3,oneof"`
+}
+
+type Envelope_CallIntercepted struct {
+	CallIntercepted *CallLogEntry `protobuf:"bytes,34,opt,name=call_intercepted,json=callIntercepted,proto3,oneof"`
+}
+
+type Envelope_ShieldLookupRequest struct {
+	ShieldLookupRequest *ShieldLookupRequest `protobuf:"bytes,35,opt,name=shield_lookup_request,json=shieldLookupRequest,proto3,oneof"`
+}
+
+type Envelope_ShieldLookupResponse struct {
+	ShieldLookupResponse *ShieldLookupResponse `protobuf:"bytes,36,opt,name=shield_lookup_response,json=shieldLookupResponse,proto3,oneof"`
+}
+
+type Envelope_ShieldIntelReport struct {
+	ShieldIntelReport *ShieldIntelReport `protobuf:"bytes,37,opt,name=shield_intel_report,json=shieldIntelReport,proto3,oneof"`
+}
+
 func (*Envelope_SimStatusSync) isEnvelope_Payload() {}
 
 func (*Envelope_CallInboundRinging) isEnvelope_Payload() {}
@@ -846,6 +933,18 @@ func (*Envelope_PushTokenRegister) isEnvelope_Payload() {}
 func (*Envelope_SystemAlert) isEnvelope_Payload() {}
 
 func (*Envelope_Heartbeat) isEnvelope_Payload() {}
+
+func (*Envelope_CallHold) isEnvelope_Payload() {}
+
+func (*Envelope_CallShieldPolicy) isEnvelope_Payload() {}
+
+func (*Envelope_CallIntercepted) isEnvelope_Payload() {}
+
+func (*Envelope_ShieldLookupRequest) isEnvelope_Payload() {}
+
+func (*Envelope_ShieldLookupResponse) isEnvelope_Payload() {}
+
+func (*Envelope_ShieldIntelReport) isEnvelope_Payload() {}
 
 type SimCardStatus struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
@@ -968,9 +1067,9 @@ type BatteryTelemetry struct {
 	LevelPercent       int32                  `protobuf:"varint,1,opt,name=level_percent,json=levelPercent,proto3" json:"level_percent,omitempty"`  // 0..100
 	TemperatureC       float32                `protobuf:"fixed32,2,opt,name=temperature_c,json=temperatureC,proto3" json:"temperature_c,omitempty"` // Degrees Celsius (e.g. 33.5)
 	IsCharging         bool                   `protobuf:"varint,3,opt,name=is_charging,json=isCharging,proto3" json:"is_charging,omitempty"`
-	ChargeBypassActive bool                   `protobuf:"varint,4,opt,name=charge_bypass_active,json=chargeBypassActive,proto3" json:"charge_bypass_active,omitempty"` // True when mmi_charging_enable == 0 holding ~50%
+	ChargeBypassActive bool                   `protobuf:"varint,4,opt,name=charge_bypass_active,json=chargeBypassActive,proto3" json:"charge_bypass_active,omitempty"` // True when OEM charging switch is holding ~50%
 	ChargeLimitEnabled bool                   `protobuf:"varint,5,opt,name=charge_limit_enabled,json=chargeLimitEnabled,proto3" json:"charge_limit_enabled,omitempty"` // True when 45%-55% smart hysteresis policy is active
-	ChgNodePath        string                 `protobuf:"bytes,6,opt,name=chg_node_path,json=chgNodePath,proto3" json:"chg_node_path,omitempty"`                       // Resolved Oplus sysfs control path
+	ChgNodePath        string                 `protobuf:"bytes,6,opt,name=chg_node_path,json=chgNodePath,proto3" json:"chg_node_path,omitempty"`                       // Resolved OEM sysfs charge switch profile & path (or "UNSUPPORTED")
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -1049,8 +1148,8 @@ func (x *BatteryTelemetry) GetChgNodePath() string {
 
 type AudioEngineTelemetry struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
-	ActiveStrategy  string                 `protobuf:"bytes,1,opt,name=active_strategy,json=activeStrategy,proto3" json:"active_strategy,omitempty"` // "MODE_CALL_REDIRECT" or "TYPE_TELEPHONY"
-	SampleRateHz    int32                  `protobuf:"varint,2,opt,name=sample_rate_hz,json=sampleRateHz,proto3" json:"sample_rate_hz,omitempty"`    // 48000 or 16000
+	ActiveStrategy  string                 `protobuf:"bytes,1,opt,name=active_strategy,json=activeStrategy,proto3" json:"active_strategy,omitempty"` // "MODE_CALL_REDIRECT", "TYPE_TELEPHONY", or "INCALL_REDIRECT_COMPAT"
+	SampleRateHz    int32                  `protobuf:"varint,2,opt,name=sample_rate_hz,json=sampleRateHz,proto3" json:"sample_rate_hz,omitempty"`    // 48000, 32000, 16000, or 8000
 	FrameMs         int32                  `protobuf:"varint,3,opt,name=frame_ms,json=frameMs,proto3" json:"frame_ms,omitempty"`                     // 20
 	AecDisabled     bool                   `protobuf:"varint,4,opt,name=aec_disabled,json=aecDisabled,proto3" json:"aec_disabled,omitempty"`         // Must be true for pure digital tap
 	CallAudioActive bool                   `protobuf:"varint,5,opt,name=call_audio_active,json=callAudioActive,proto3" json:"call_audio_active,omitempty"`
@@ -1128,8 +1227,8 @@ type SimStatusSync struct {
 	Sims              []*SimCardStatus       `protobuf:"bytes,1,rep,name=sims,proto3" json:"sims,omitempty"`
 	Battery           *BatteryTelemetry      `protobuf:"bytes,2,opt,name=battery,proto3" json:"battery,omitempty"`
 	Audio             *AudioEngineTelemetry  `protobuf:"bytes,3,opt,name=audio,proto3" json:"audio,omitempty"`
-	DeviceModel       string                 `protobuf:"bytes,4,opt,name=device_model,json=deviceModel,proto3" json:"device_model,omitempty"` // "PHB110"
-	OsVersion         string                 `protobuf:"bytes,5,opt,name=os_version,json=osVersion,proto3" json:"os_version,omitempty"`       // ColorOS / Android build display
+	DeviceModel       string                 `protobuf:"bytes,4,opt,name=device_model,json=deviceModel,proto3" json:"device_model,omitempty"` // e.g. "OnePlus PHB110", "Pixel 8 Pro", "Xiaomi 14"
+	OsVersion         string                 `protobuf:"bytes,5,opt,name=os_version,json=osVersion,proto3" json:"os_version,omitempty"`       // Android release + ROM family + SoC summary
 	UptimeSeconds     int64                  `protobuf:"varint,6,opt,name=uptime_seconds,json=uptimeSeconds,proto3" json:"uptime_seconds,omitempty"`
 	BasebandHealCount int32                  `protobuf:"varint,7,opt,name=baseband_heal_count,json=basebandHealCount,proto3" json:"baseband_heal_count,omitempty"`
 	unknownFields     protoimpl.UnknownFields
@@ -1539,6 +1638,58 @@ func (x *CallDtmf) GetDurationMs() int32 {
 	return 0
 }
 
+type CallHold struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	CallId        string                 `protobuf:"bytes,1,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
+	OnHold        bool                   `protobuf:"varint,2,opt,name=on_hold,json=onHold,proto3" json:"on_hold,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CallHold) Reset() {
+	*x = CallHold{}
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CallHold) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CallHold) ProtoMessage() {}
+
+func (x *CallHold) ProtoReflect() protoreflect.Message {
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CallHold.ProtoReflect.Descriptor instead.
+func (*CallHold) Descriptor() ([]byte, []int) {
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *CallHold) GetCallId() string {
+	if x != nil {
+		return x.CallId
+	}
+	return ""
+}
+
+func (x *CallHold) GetOnHold() bool {
+	if x != nil {
+		return x.OnHold
+	}
+	return false
+}
+
 type CallHangup struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	CallId        string                 `protobuf:"bytes,1,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
@@ -1550,7 +1701,7 @@ type CallHangup struct {
 
 func (x *CallHangup) Reset() {
 	*x = CallHangup{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[10]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1562,7 +1713,7 @@ func (x *CallHangup) String() string {
 func (*CallHangup) ProtoMessage() {}
 
 func (x *CallHangup) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[10]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1575,7 +1726,7 @@ func (x *CallHangup) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CallHangup.ProtoReflect.Descriptor instead.
 func (*CallHangup) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{10}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *CallHangup) GetCallId() string {
@@ -1614,7 +1765,7 @@ type CallStateChanged struct {
 
 func (x *CallStateChanged) Reset() {
 	*x = CallStateChanged{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[11]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1626,7 +1777,7 @@ func (x *CallStateChanged) String() string {
 func (*CallStateChanged) ProtoMessage() {}
 
 func (x *CallStateChanged) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[11]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1639,7 +1790,7 @@ func (x *CallStateChanged) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CallStateChanged.ProtoReflect.Descriptor instead.
 func (*CallStateChanged) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{11}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *CallStateChanged) GetCallId() string {
@@ -1703,7 +1854,7 @@ type RtcSdp struct {
 
 func (x *RtcSdp) Reset() {
 	*x = RtcSdp{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[12]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1715,7 +1866,7 @@ func (x *RtcSdp) String() string {
 func (*RtcSdp) ProtoMessage() {}
 
 func (x *RtcSdp) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[12]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1728,7 +1879,7 @@ func (x *RtcSdp) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RtcSdp.ProtoReflect.Descriptor instead.
 func (*RtcSdp) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{12}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *RtcSdp) GetCallId() string {
@@ -1771,7 +1922,7 @@ type RtcIce struct {
 
 func (x *RtcIce) Reset() {
 	*x = RtcIce{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[13]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1783,7 +1934,7 @@ func (x *RtcIce) String() string {
 func (*RtcIce) ProtoMessage() {}
 
 func (x *RtcIce) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[13]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1796,7 +1947,7 @@ func (x *RtcIce) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RtcIce.ProtoReflect.Descriptor instead.
 func (*RtcIce) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{13}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *RtcIce) GetCallId() string {
@@ -1839,7 +1990,7 @@ type TurnCredentials struct {
 
 func (x *TurnCredentials) Reset() {
 	*x = TurnCredentials{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[14]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1851,7 +2002,7 @@ func (x *TurnCredentials) String() string {
 func (*TurnCredentials) ProtoMessage() {}
 
 func (x *TurnCredentials) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[14]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1864,7 +2015,7 @@ func (x *TurnCredentials) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TurnCredentials.ProtoReflect.Descriptor instead.
 func (*TurnCredentials) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{14}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *TurnCredentials) GetUrls() []string {
@@ -1911,7 +2062,7 @@ type SmsInbound struct {
 
 func (x *SmsInbound) Reset() {
 	*x = SmsInbound{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[15]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1923,7 +2074,7 @@ func (x *SmsInbound) String() string {
 func (*SmsInbound) ProtoMessage() {}
 
 func (x *SmsInbound) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[15]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1936,7 +2087,7 @@ func (x *SmsInbound) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SmsInbound.ProtoReflect.Descriptor instead.
 func (*SmsInbound) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{15}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *SmsInbound) GetMsgId() string {
@@ -2004,7 +2155,7 @@ type SmsAck struct {
 
 func (x *SmsAck) Reset() {
 	*x = SmsAck{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[16]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2016,7 +2167,7 @@ func (x *SmsAck) String() string {
 func (*SmsAck) ProtoMessage() {}
 
 func (x *SmsAck) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[16]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2029,7 +2180,7 @@ func (x *SmsAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SmsAck.ProtoReflect.Descriptor instead.
 func (*SmsAck) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{16}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *SmsAck) GetMsgId() string {
@@ -2051,7 +2202,7 @@ type SmsOutbound struct {
 
 func (x *SmsOutbound) Reset() {
 	*x = SmsOutbound{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[17]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2063,7 +2214,7 @@ func (x *SmsOutbound) String() string {
 func (*SmsOutbound) ProtoMessage() {}
 
 func (x *SmsOutbound) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[17]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2076,7 +2227,7 @@ func (x *SmsOutbound) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SmsOutbound.ProtoReflect.Descriptor instead.
 func (*SmsOutbound) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{17}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *SmsOutbound) GetMsgId() string {
@@ -2120,7 +2271,7 @@ type SmsSendResult struct {
 
 func (x *SmsSendResult) Reset() {
 	*x = SmsSendResult{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[18]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2132,7 +2283,7 @@ func (x *SmsSendResult) String() string {
 func (*SmsSendResult) ProtoMessage() {}
 
 func (x *SmsSendResult) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[18]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2145,7 +2296,7 @@ func (x *SmsSendResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SmsSendResult.ProtoReflect.Descriptor instead.
 func (*SmsSendResult) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{18}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *SmsSendResult) GetMsgId() string {
@@ -2195,7 +2346,7 @@ type DeviceCommand struct {
 
 func (x *DeviceCommand) Reset() {
 	*x = DeviceCommand{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[19]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2207,7 +2358,7 @@ func (x *DeviceCommand) String() string {
 func (*DeviceCommand) ProtoMessage() {}
 
 func (x *DeviceCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[19]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2220,7 +2371,7 @@ func (x *DeviceCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeviceCommand.ProtoReflect.Descriptor instead.
 func (*DeviceCommand) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{19}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *DeviceCommand) GetCommandId() string {
@@ -2264,7 +2415,7 @@ type DeviceCommandResult struct {
 
 func (x *DeviceCommandResult) Reset() {
 	*x = DeviceCommandResult{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[20]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2276,7 +2427,7 @@ func (x *DeviceCommandResult) String() string {
 func (*DeviceCommandResult) ProtoMessage() {}
 
 func (x *DeviceCommandResult) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[20]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2289,7 +2440,7 @@ func (x *DeviceCommandResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeviceCommandResult.ProtoReflect.Descriptor instead.
 func (*DeviceCommandResult) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{20}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *DeviceCommandResult) GetCommandId() string {
@@ -2328,25 +2479,27 @@ func (x *DeviceCommandResult) GetMetrics() map[string]string {
 }
 
 type CallLogEntry struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	CallId        string                 `protobuf:"bytes,1,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
-	Direction     string                 `protobuf:"bytes,2,opt,name=direction,proto3" json:"direction,omitempty"` // "inbound" | "outbound"
-	SubId         int32                  `protobuf:"varint,3,opt,name=sub_id,json=subId,proto3" json:"sub_id,omitempty"`
-	SlotIndex     int32                  `protobuf:"varint,4,opt,name=slot_index,json=slotIndex,proto3" json:"slot_index,omitempty"`
-	SimLabel      string                 `protobuf:"bytes,5,opt,name=sim_label,json=simLabel,proto3" json:"sim_label,omitempty"`
-	RemoteNumber  string                 `protobuf:"bytes,6,opt,name=remote_number,json=remoteNumber,proto3" json:"remote_number,omitempty"`
-	FinalState    CallState              `protobuf:"varint,7,opt,name=final_state,json=finalState,proto3,enum=cellbridge.v1.CallState" json:"final_state,omitempty"`
-	HangupReason  HangupReason           `protobuf:"varint,8,opt,name=hangup_reason,json=hangupReason,proto3,enum=cellbridge.v1.HangupReason" json:"hangup_reason,omitempty"`
-	StartedAtMs   int64                  `protobuf:"varint,9,opt,name=started_at_ms,json=startedAtMs,proto3" json:"started_at_ms,omitempty"`
-	AnsweredAtMs  int64                  `protobuf:"varint,10,opt,name=answered_at_ms,json=answeredAtMs,proto3" json:"answered_at_ms,omitempty"`
-	EndedAtMs     int64                  `protobuf:"varint,11,opt,name=ended_at_ms,json=endedAtMs,proto3" json:"ended_at_ms,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	CallId          string                 `protobuf:"bytes,1,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
+	Direction       string                 `protobuf:"bytes,2,opt,name=direction,proto3" json:"direction,omitempty"` // "inbound" | "outbound"
+	SubId           int32                  `protobuf:"varint,3,opt,name=sub_id,json=subId,proto3" json:"sub_id,omitempty"`
+	SlotIndex       int32                  `protobuf:"varint,4,opt,name=slot_index,json=slotIndex,proto3" json:"slot_index,omitempty"`
+	SimLabel        string                 `protobuf:"bytes,5,opt,name=sim_label,json=simLabel,proto3" json:"sim_label,omitempty"`
+	RemoteNumber    string                 `protobuf:"bytes,6,opt,name=remote_number,json=remoteNumber,proto3" json:"remote_number,omitempty"`
+	FinalState      CallState              `protobuf:"varint,7,opt,name=final_state,json=finalState,proto3,enum=cellbridge.v1.CallState" json:"final_state,omitempty"`
+	HangupReason    HangupReason           `protobuf:"varint,8,opt,name=hangup_reason,json=hangupReason,proto3,enum=cellbridge.v1.HangupReason" json:"hangup_reason,omitempty"`
+	StartedAtMs     int64                  `protobuf:"varint,9,opt,name=started_at_ms,json=startedAtMs,proto3" json:"started_at_ms,omitempty"`
+	AnsweredAtMs    int64                  `protobuf:"varint,10,opt,name=answered_at_ms,json=answeredAtMs,proto3" json:"answered_at_ms,omitempty"`
+	EndedAtMs       int64                  `protobuf:"varint,11,opt,name=ended_at_ms,json=endedAtMs,proto3" json:"ended_at_ms,omitempty"`
+	InterceptRule   string                 `protobuf:"bytes,12,opt,name=intercept_rule,json=interceptRule,proto3" json:"intercept_rule,omitempty"`       // Machine rule tag, e.g. "BLOCK_ALL", "BLACKLIST", "MARKETING_95_400"
+	InterceptDetail string                 `protobuf:"bytes,13,opt,name=intercept_detail,json=interceptDetail,proto3" json:"intercept_detail,omitempty"` // Human-readable interception summary shown in iOS Intercept History
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *CallLogEntry) Reset() {
 	*x = CallLogEntry{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[21]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2358,7 +2511,7 @@ func (x *CallLogEntry) String() string {
 func (*CallLogEntry) ProtoMessage() {}
 
 func (x *CallLogEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[21]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2371,7 +2524,7 @@ func (x *CallLogEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CallLogEntry.ProtoReflect.Descriptor instead.
 func (*CallLogEntry) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{21}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *CallLogEntry) GetCallId() string {
@@ -2451,6 +2604,590 @@ func (x *CallLogEntry) GetEndedAtMs() int64 {
 	return 0
 }
 
+func (x *CallLogEntry) GetInterceptRule() string {
+	if x != nil {
+		return x.InterceptRule
+	}
+	return ""
+}
+
+func (x *CallLogEntry) GetInterceptDetail() string {
+	if x != nil {
+		return x.InterceptDetail
+	}
+	return ""
+}
+
+type SimShieldRule struct {
+	state                 protoimpl.MessageState `protogen:"open.v1"`
+	SlotIndex             int32                  `protobuf:"varint,1,opt,name=slot_index,json=slotIndex,proto3" json:"slot_index,omitempty"`                                       // Physical SIM slot: 0 (SIM1) or 1 (SIM2)
+	SubId                 int32                  `protobuf:"varint,2,opt,name=sub_id,json=subId,proto3" json:"sub_id,omitempty"`                                                   // Optional Android subId hint
+	Enabled               bool                   `protobuf:"varint,3,opt,name=enabled,proto3" json:"enabled,omitempty"`                                                            // Per-SIM master shield toggle
+	BlockAllIncoming      bool                   `protobuf:"varint,4,opt,name=block_all_incoming,json=blockAllIncoming,proto3" json:"block_all_incoming,omitempty"`                // Roaming / OTP-only SIM protection: block all incoming voice calls
+	BlockAnonymous        bool                   `protobuf:"varint,5,opt,name=block_anonymous,json=blockAnonymous,proto3" json:"block_anonymous,omitempty"`                        // Block empty / Private / Unknown / Restricted caller ID
+	BlockStrangers        bool                   `protobuf:"varint,6,opt,name=block_strangers,json=blockStrangers,proto3" json:"block_strangers,omitempty"`                        // Allow only Whitelist + synced iOS/Android Contacts
+	BlockMarketing        bool                   `protobuf:"varint,7,opt,name=block_marketing,json=blockMarketing,proto3" json:"block_marketing,omitempty"`                        // Block 400*, 800*, 1010*, and 7+ digit 95* marketing lines (keeps 5-digit 955xx banks)
+	BlockVirtualOperators bool                   `protobuf:"varint,8,opt,name=block_virtual_operators,json=blockVirtualOperators,proto3" json:"block_virtual_operators,omitempty"` // Block 170*, 171*, 162*, 165*, 167* virtual carrier spam ranges
+	BlockInternational    bool                   `protobuf:"varint,9,opt,name=block_international,json=blockInternational,proto3" json:"block_international,omitempty"`            // Block non-+86 international prefix calls (00* / +* except +86/0086)
+	AllowRepeatedCalls    bool                   `protobuf:"varint,10,opt,name=allow_repeated_calls,json=allowRepeatedCalls,proto3" json:"allow_repeated_calls,omitempty"`         // Breakthrough if same caller dials >=2 times within 3 minutes
+	QuietHoursEnabled     bool                   `protobuf:"varint,11,opt,name=quiet_hours_enabled,json=quietHoursEnabled,proto3" json:"quiet_hours_enabled,omitempty"`            // Scheduled quiet-hours auto-interception
+	QuietStartMinute      int32                  `protobuf:"varint,12,opt,name=quiet_start_minute,json=quietStartMinute,proto3" json:"quiet_start_minute,omitempty"`               // Minutes from midnight [0..1439], default 1380 (23:00)
+	QuietEndMinute        int32                  `protobuf:"varint,13,opt,name=quiet_end_minute,json=quietEndMinute,proto3" json:"quiet_end_minute,omitempty"`                     // Minutes from midnight [0..1439], default 480 (08:00)
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
+}
+
+func (x *SimShieldRule) Reset() {
+	*x = SimShieldRule{}
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SimShieldRule) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SimShieldRule) ProtoMessage() {}
+
+func (x *SimShieldRule) ProtoReflect() protoreflect.Message {
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SimShieldRule.ProtoReflect.Descriptor instead.
+func (*SimShieldRule) Descriptor() ([]byte, []int) {
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *SimShieldRule) GetSlotIndex() int32 {
+	if x != nil {
+		return x.SlotIndex
+	}
+	return 0
+}
+
+func (x *SimShieldRule) GetSubId() int32 {
+	if x != nil {
+		return x.SubId
+	}
+	return 0
+}
+
+func (x *SimShieldRule) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+func (x *SimShieldRule) GetBlockAllIncoming() bool {
+	if x != nil {
+		return x.BlockAllIncoming
+	}
+	return false
+}
+
+func (x *SimShieldRule) GetBlockAnonymous() bool {
+	if x != nil {
+		return x.BlockAnonymous
+	}
+	return false
+}
+
+func (x *SimShieldRule) GetBlockStrangers() bool {
+	if x != nil {
+		return x.BlockStrangers
+	}
+	return false
+}
+
+func (x *SimShieldRule) GetBlockMarketing() bool {
+	if x != nil {
+		return x.BlockMarketing
+	}
+	return false
+}
+
+func (x *SimShieldRule) GetBlockVirtualOperators() bool {
+	if x != nil {
+		return x.BlockVirtualOperators
+	}
+	return false
+}
+
+func (x *SimShieldRule) GetBlockInternational() bool {
+	if x != nil {
+		return x.BlockInternational
+	}
+	return false
+}
+
+func (x *SimShieldRule) GetAllowRepeatedCalls() bool {
+	if x != nil {
+		return x.AllowRepeatedCalls
+	}
+	return false
+}
+
+func (x *SimShieldRule) GetQuietHoursEnabled() bool {
+	if x != nil {
+		return x.QuietHoursEnabled
+	}
+	return false
+}
+
+func (x *SimShieldRule) GetQuietStartMinute() int32 {
+	if x != nil {
+		return x.QuietStartMinute
+	}
+	return 0
+}
+
+func (x *SimShieldRule) GetQuietEndMinute() int32 {
+	if x != nil {
+		return x.QuietEndMinute
+	}
+	return 0
+}
+
+type CallShieldPolicy struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Enabled          bool                   `protobuf:"varint,1,opt,name=enabled,proto3" json:"enabled,omitempty"`                                          // Global One-Tap Call Shield master switch
+	SimRules         []*SimShieldRule       `protobuf:"bytes,2,rep,name=sim_rules,json=simRules,proto3" json:"sim_rules,omitempty"`                         // Independent per-SIM rules (slot 0 & slot 1)
+	WhitelistNumbers []string               `protobuf:"bytes,3,rep,name=whitelist_numbers,json=whitelistNumbers,proto3" json:"whitelist_numbers,omitempty"` // Always allowed (highest priority, overrides all block rules)
+	BlacklistNumbers []string               `protobuf:"bytes,4,rep,name=blacklist_numbers,json=blacklistNumbers,proto3" json:"blacklist_numbers,omitempty"` // Always intercepted across enabled SIMs
+	BlockedPrefixes  []string               `protobuf:"bytes,5,rep,name=blocked_prefixes,json=blockedPrefixes,proto3" json:"blocked_prefixes,omitempty"`    // Custom blocked prefixes (e.g. "952", "0216", "+852")
+	ContactHashes    []string               `protobuf:"bytes,6,rep,name=contact_hashes,json=contactHashes,proto3" json:"contact_hashes,omitempty"`          // Privacy-preserving 16-hex SHA-256("cb-contact:"+normNum) from iPhone Contacts
+	UpdatedAtMs      int64                  `protobuf:"varint,7,opt,name=updated_at_ms,json=updatedAtMs,proto3" json:"updated_at_ms,omitempty"`
+	// Plan C: Self-Hosted Cloud Spam Intelligence Center (Federated OEM marks + Cron Feeds + Real-Time Lookup)
+	CloudLookupEnabled       bool     `protobuf:"varint,8,opt,name=cloud_lookup_enabled,json=cloudLookupEnabled,proto3" json:"cloud_lookup_enabled,omitempty"`                      // Enable <250ms real-time cloud DB lookup from CallScreeningService across all ROMs
+	FederatedLearningEnabled bool     `protobuf:"varint,9,opt,name=federated_learning_enabled,json=federatedLearningEnabled,proto3" json:"federated_learning_enabled,omitempty"`    // Auto-ingest OEM_CLOUD_MARK & ROM spam hits into shared server intelligence DB
+	RemoteFeedUrls           []string `protobuf:"bytes,10,rep,name=remote_feed_urls,json=remoteFeedUrls,proto3" json:"remote_feed_urls,omitempty"`                                  // Remote TXT/JSON spam number & prefix subscription URLs auto-refreshed by server
+	FeedRefreshIntervalHours int32    `protobuf:"varint,11,opt,name=feed_refresh_interval_hours,json=feedRefreshIntervalHours,proto3" json:"feed_refresh_interval_hours,omitempty"` // Cron auto-refresh interval in hours (default 12)
+	CustomLookupWebhookUrl   string   `protobuf:"bytes,12,opt,name=custom_lookup_webhook_url,json=customLookupWebhookUrl,proto3" json:"custom_lookup_webhook_url,omitempty"`        // Optional HTTP webhook for real-time stranger reputation lookup
+	// Server-populated read-only telemetry returned in shield.policy_sync & SyncSnapshot
+	CloudIntelTotalCount     int32  `protobuf:"varint,13,opt,name=cloud_intel_total_count,json=cloudIntelTotalCount,proto3" json:"cloud_intel_total_count,omitempty"`
+	CloudIntelFederatedCount int32  `protobuf:"varint,14,opt,name=cloud_intel_federated_count,json=cloudIntelFederatedCount,proto3" json:"cloud_intel_federated_count,omitempty"`
+	LastFeedSyncAtMs         int64  `protobuf:"varint,15,opt,name=last_feed_sync_at_ms,json=lastFeedSyncAtMs,proto3" json:"last_feed_sync_at_ms,omitempty"`
+	LastFeedSyncStatus       string `protobuf:"bytes,16,opt,name=last_feed_sync_status,json=lastFeedSyncStatus,proto3" json:"last_feed_sync_status,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
+}
+
+func (x *CallShieldPolicy) Reset() {
+	*x = CallShieldPolicy{}
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CallShieldPolicy) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CallShieldPolicy) ProtoMessage() {}
+
+func (x *CallShieldPolicy) ProtoReflect() protoreflect.Message {
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CallShieldPolicy.ProtoReflect.Descriptor instead.
+func (*CallShieldPolicy) Descriptor() ([]byte, []int) {
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *CallShieldPolicy) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+func (x *CallShieldPolicy) GetSimRules() []*SimShieldRule {
+	if x != nil {
+		return x.SimRules
+	}
+	return nil
+}
+
+func (x *CallShieldPolicy) GetWhitelistNumbers() []string {
+	if x != nil {
+		return x.WhitelistNumbers
+	}
+	return nil
+}
+
+func (x *CallShieldPolicy) GetBlacklistNumbers() []string {
+	if x != nil {
+		return x.BlacklistNumbers
+	}
+	return nil
+}
+
+func (x *CallShieldPolicy) GetBlockedPrefixes() []string {
+	if x != nil {
+		return x.BlockedPrefixes
+	}
+	return nil
+}
+
+func (x *CallShieldPolicy) GetContactHashes() []string {
+	if x != nil {
+		return x.ContactHashes
+	}
+	return nil
+}
+
+func (x *CallShieldPolicy) GetUpdatedAtMs() int64 {
+	if x != nil {
+		return x.UpdatedAtMs
+	}
+	return 0
+}
+
+func (x *CallShieldPolicy) GetCloudLookupEnabled() bool {
+	if x != nil {
+		return x.CloudLookupEnabled
+	}
+	return false
+}
+
+func (x *CallShieldPolicy) GetFederatedLearningEnabled() bool {
+	if x != nil {
+		return x.FederatedLearningEnabled
+	}
+	return false
+}
+
+func (x *CallShieldPolicy) GetRemoteFeedUrls() []string {
+	if x != nil {
+		return x.RemoteFeedUrls
+	}
+	return nil
+}
+
+func (x *CallShieldPolicy) GetFeedRefreshIntervalHours() int32 {
+	if x != nil {
+		return x.FeedRefreshIntervalHours
+	}
+	return 0
+}
+
+func (x *CallShieldPolicy) GetCustomLookupWebhookUrl() string {
+	if x != nil {
+		return x.CustomLookupWebhookUrl
+	}
+	return ""
+}
+
+func (x *CallShieldPolicy) GetCloudIntelTotalCount() int32 {
+	if x != nil {
+		return x.CloudIntelTotalCount
+	}
+	return 0
+}
+
+func (x *CallShieldPolicy) GetCloudIntelFederatedCount() int32 {
+	if x != nil {
+		return x.CloudIntelFederatedCount
+	}
+	return 0
+}
+
+func (x *CallShieldPolicy) GetLastFeedSyncAtMs() int64 {
+	if x != nil {
+		return x.LastFeedSyncAtMs
+	}
+	return 0
+}
+
+func (x *CallShieldPolicy) GetLastFeedSyncStatus() string {
+	if x != nil {
+		return x.LastFeedSyncStatus
+	}
+	return ""
+}
+
+type ShieldLookupRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	CallerNumber  string                 `protobuf:"bytes,2,opt,name=caller_number,json=callerNumber,proto3" json:"caller_number,omitempty"`
+	SlotIndex     int32                  `protobuf:"varint,3,opt,name=slot_index,json=slotIndex,proto3" json:"slot_index,omitempty"`
+	SubId         int32                  `protobuf:"varint,4,opt,name=sub_id,json=subId,proto3" json:"sub_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ShieldLookupRequest) Reset() {
+	*x = ShieldLookupRequest{}
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ShieldLookupRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ShieldLookupRequest) ProtoMessage() {}
+
+func (x *ShieldLookupRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ShieldLookupRequest.ProtoReflect.Descriptor instead.
+func (*ShieldLookupRequest) Descriptor() ([]byte, []int) {
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *ShieldLookupRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *ShieldLookupRequest) GetCallerNumber() string {
+	if x != nil {
+		return x.CallerNumber
+	}
+	return ""
+}
+
+func (x *ShieldLookupRequest) GetSlotIndex() int32 {
+	if x != nil {
+		return x.SlotIndex
+	}
+	return 0
+}
+
+func (x *ShieldLookupRequest) GetSubId() int32 {
+	if x != nil {
+		return x.SubId
+	}
+	return 0
+}
+
+type ShieldLookupResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	Blocked       bool                   `protobuf:"varint,2,opt,name=blocked,proto3" json:"blocked,omitempty"`
+	Rule          string                 `protobuf:"bytes,3,opt,name=rule,proto3" json:"rule,omitempty"`         // e.g. "CLOUD_INTEL_FEDERATED", "CLOUD_INTEL_FEED", "CLOUD_INTEL_WEBHOOK"
+	Detail        string                 `protobuf:"bytes,4,opt,name=detail,proto3" json:"detail,omitempty"`     // Human-readable interception reason shown on iPhone
+	Category      string                 `protobuf:"bytes,5,opt,name=category,proto3" json:"category,omitempty"` // "FRAUD", "MARKETING", "HARASSMENT", "ROM_BLACKLIST", etc.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ShieldLookupResponse) Reset() {
+	*x = ShieldLookupResponse{}
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ShieldLookupResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ShieldLookupResponse) ProtoMessage() {}
+
+func (x *ShieldLookupResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ShieldLookupResponse.ProtoReflect.Descriptor instead.
+func (*ShieldLookupResponse) Descriptor() ([]byte, []int) {
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *ShieldLookupResponse) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *ShieldLookupResponse) GetBlocked() bool {
+	if x != nil {
+		return x.Blocked
+	}
+	return false
+}
+
+func (x *ShieldLookupResponse) GetRule() string {
+	if x != nil {
+		return x.Rule
+	}
+	return ""
+}
+
+func (x *ShieldLookupResponse) GetDetail() string {
+	if x != nil {
+		return x.Detail
+	}
+	return ""
+}
+
+func (x *ShieldLookupResponse) GetCategory() string {
+	if x != nil {
+		return x.Category
+	}
+	return ""
+}
+
+type ShieldIntelEntry struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Pattern       string                 `protobuf:"bytes,1,opt,name=pattern,proto3" json:"pattern,omitempty"` // Normalized phone number or prefix ending with '*' (e.g. "9528*")
+	IsPrefix      bool                   `protobuf:"varint,2,opt,name=is_prefix,json=isPrefix,proto3" json:"is_prefix,omitempty"`
+	Category      string                 `protobuf:"bytes,3,opt,name=category,proto3" json:"category,omitempty"`                             // "FRAUD", "MARKETING", "HARASSMENT", "OEM_CLOUD_MARK"
+	Label         string                 `protobuf:"bytes,4,opt,name=label,proto3" json:"label,omitempty"`                                   // Human-readable tag (e.g. "泰迪熊云端标记: 广告推销")
+	SourceDevice  string                 `protobuf:"bytes,5,opt,name=source_device,json=sourceDevice,proto3" json:"source_device,omitempty"` // e.g. "oneplus-phb110"
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ShieldIntelEntry) Reset() {
+	*x = ShieldIntelEntry{}
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ShieldIntelEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ShieldIntelEntry) ProtoMessage() {}
+
+func (x *ShieldIntelEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ShieldIntelEntry.ProtoReflect.Descriptor instead.
+func (*ShieldIntelEntry) Descriptor() ([]byte, []int) {
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *ShieldIntelEntry) GetPattern() string {
+	if x != nil {
+		return x.Pattern
+	}
+	return ""
+}
+
+func (x *ShieldIntelEntry) GetIsPrefix() bool {
+	if x != nil {
+		return x.IsPrefix
+	}
+	return false
+}
+
+func (x *ShieldIntelEntry) GetCategory() string {
+	if x != nil {
+		return x.Category
+	}
+	return ""
+}
+
+func (x *ShieldIntelEntry) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *ShieldIntelEntry) GetSourceDevice() string {
+	if x != nil {
+		return x.SourceDevice
+	}
+	return ""
+}
+
+type ShieldIntelReport struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Entries       []*ShieldIntelEntry    `protobuf:"bytes,1,rep,name=entries,proto3" json:"entries,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ShieldIntelReport) Reset() {
+	*x = ShieldIntelReport{}
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ShieldIntelReport) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ShieldIntelReport) ProtoMessage() {}
+
+func (x *ShieldIntelReport) ProtoReflect() protoreflect.Message {
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ShieldIntelReport.ProtoReflect.Descriptor instead.
+func (*ShieldIntelReport) Descriptor() ([]byte, []int) {
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *ShieldIntelReport) GetEntries() []*ShieldIntelEntry {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
 type ActiveCallSnapshot struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	CallId          string                 `protobuf:"bytes,1,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
@@ -2468,7 +3205,7 @@ type ActiveCallSnapshot struct {
 
 func (x *ActiveCallSnapshot) Reset() {
 	*x = ActiveCallSnapshot{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[22]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2480,7 +3217,7 @@ func (x *ActiveCallSnapshot) String() string {
 func (*ActiveCallSnapshot) ProtoMessage() {}
 
 func (x *ActiveCallSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[22]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2493,7 +3230,7 @@ func (x *ActiveCallSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActiveCallSnapshot.ProtoReflect.Descriptor instead.
 func (*ActiveCallSnapshot) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{22}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *ActiveCallSnapshot) GetCallId() string {
@@ -2569,7 +3306,7 @@ type SyncPull struct {
 
 func (x *SyncPull) Reset() {
 	*x = SyncPull{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[23]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2581,7 +3318,7 @@ func (x *SyncPull) String() string {
 func (*SyncPull) ProtoMessage() {}
 
 func (x *SyncPull) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[23]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2594,7 +3331,7 @@ func (x *SyncPull) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncPull.ProtoReflect.Descriptor instead.
 func (*SyncPull) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{23}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *SyncPull) GetSinceTimestampMs() int64 {
@@ -2612,20 +3349,21 @@ func (x *SyncPull) GetLastSeq() uint64 {
 }
 
 type SyncSnapshot struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	LatestStatus    *SimStatusSync         `protobuf:"bytes,1,opt,name=latest_status,json=latestStatus,proto3" json:"latest_status,omitempty"`
-	UnreadSms       []*SmsInbound          `protobuf:"bytes,2,rep,name=unread_sms,json=unreadSms,proto3" json:"unread_sms,omitempty"`
-	RecentCalls     []*CallLogEntry        `protobuf:"bytes,3,rep,name=recent_calls,json=recentCalls,proto3" json:"recent_calls,omitempty"`
-	ActiveCall      *ActiveCallSnapshot    `protobuf:"bytes,4,opt,name=active_call,json=activeCall,proto3" json:"active_call,omitempty"`
-	TurnCredentials *TurnCredentials       `protobuf:"bytes,5,opt,name=turn_credentials,json=turnCredentials,proto3" json:"turn_credentials,omitempty"`
-	AndroidOnline   bool                   `protobuf:"varint,6,opt,name=android_online,json=androidOnline,proto3" json:"android_online,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	LatestStatus     *SimStatusSync         `protobuf:"bytes,1,opt,name=latest_status,json=latestStatus,proto3" json:"latest_status,omitempty"`
+	UnreadSms        []*SmsInbound          `protobuf:"bytes,2,rep,name=unread_sms,json=unreadSms,proto3" json:"unread_sms,omitempty"`
+	RecentCalls      []*CallLogEntry        `protobuf:"bytes,3,rep,name=recent_calls,json=recentCalls,proto3" json:"recent_calls,omitempty"`
+	ActiveCall       *ActiveCallSnapshot    `protobuf:"bytes,4,opt,name=active_call,json=activeCall,proto3" json:"active_call,omitempty"`
+	TurnCredentials  *TurnCredentials       `protobuf:"bytes,5,opt,name=turn_credentials,json=turnCredentials,proto3" json:"turn_credentials,omitempty"`
+	AndroidOnline    bool                   `protobuf:"varint,6,opt,name=android_online,json=androidOnline,proto3" json:"android_online,omitempty"`
+	CallShieldPolicy *CallShieldPolicy      `protobuf:"bytes,7,opt,name=call_shield_policy,json=callShieldPolicy,proto3" json:"call_shield_policy,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *SyncSnapshot) Reset() {
 	*x = SyncSnapshot{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[24]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2637,7 +3375,7 @@ func (x *SyncSnapshot) String() string {
 func (*SyncSnapshot) ProtoMessage() {}
 
 func (x *SyncSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[24]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2650,7 +3388,7 @@ func (x *SyncSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncSnapshot.ProtoReflect.Descriptor instead.
 func (*SyncSnapshot) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{24}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *SyncSnapshot) GetLatestStatus() *SimStatusSync {
@@ -2695,6 +3433,13 @@ func (x *SyncSnapshot) GetAndroidOnline() bool {
 	return false
 }
 
+func (x *SyncSnapshot) GetCallShieldPolicy() *CallShieldPolicy {
+	if x != nil {
+		return x.CallShieldPolicy
+	}
+	return nil
+}
+
 type PushTokenRegister struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	VoipPushToken  string                 `protobuf:"bytes,1,opt,name=voip_push_token,json=voipPushToken,proto3" json:"voip_push_token,omitempty"`    // Hex token from PKPushRegistry (.voIP)
@@ -2708,7 +3453,7 @@ type PushTokenRegister struct {
 
 func (x *PushTokenRegister) Reset() {
 	*x = PushTokenRegister{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[25]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2720,7 +3465,7 @@ func (x *PushTokenRegister) String() string {
 func (*PushTokenRegister) ProtoMessage() {}
 
 func (x *PushTokenRegister) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[25]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2733,7 +3478,7 @@ func (x *PushTokenRegister) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PushTokenRegister.ProtoReflect.Descriptor instead.
 func (*PushTokenRegister) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{25}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *PushTokenRegister) GetVoipPushToken() string {
@@ -2784,7 +3529,7 @@ type SystemAlert struct {
 
 func (x *SystemAlert) Reset() {
 	*x = SystemAlert{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[26]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2796,7 +3541,7 @@ func (x *SystemAlert) String() string {
 func (*SystemAlert) ProtoMessage() {}
 
 func (x *SystemAlert) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[26]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2809,7 +3554,7 @@ func (x *SystemAlert) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SystemAlert.ProtoReflect.Descriptor instead.
 func (*SystemAlert) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{26}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *SystemAlert) GetAlertId() string {
@@ -2857,7 +3602,7 @@ type Heartbeat struct {
 
 func (x *Heartbeat) Reset() {
 	*x = Heartbeat{}
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[27]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2869,7 +3614,7 @@ func (x *Heartbeat) String() string {
 func (*Heartbeat) ProtoMessage() {}
 
 func (x *Heartbeat) ProtoReflect() protoreflect.Message {
-	mi := &file_cellbridge_v1_bridge_proto_msgTypes[27]
+	mi := &file_cellbridge_v1_bridge_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2882,7 +3627,7 @@ func (x *Heartbeat) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Heartbeat.ProtoReflect.Descriptor instead.
 func (*Heartbeat) Descriptor() ([]byte, []int) {
-	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{27}
+	return file_cellbridge_v1_bridge_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *Heartbeat) GetClientTimeMs() int64 {
@@ -2903,7 +3648,7 @@ var File_cellbridge_v1_bridge_proto protoreflect.FileDescriptor
 
 const file_cellbridge_v1_bridge_proto_rawDesc = "" +
 	"\n" +
-	"\x1acellbridge/v1/bridge.proto\x12\rcellbridge.v1\"\x90\r\n" +
+	"\x1acellbridge/v1/bridge.proto\x12\rcellbridge.v1\"\xee\x10\n" +
 	"\bEnvelope\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x10\n" +
 	"\x03ack\x18\x02 \x01(\x04R\x03ack\x12\x15\n" +
@@ -2939,7 +3684,13 @@ const file_cellbridge_v1_bridge_proto_rawDesc = "" +
 	"\rsync_snapshot\x18\x1c \x01(\v2\x1b.cellbridge.v1.SyncSnapshotH\x00R\fsyncSnapshot\x12R\n" +
 	"\x13push_token_register\x18\x1d \x01(\v2 .cellbridge.v1.PushTokenRegisterH\x00R\x11pushTokenRegister\x12?\n" +
 	"\fsystem_alert\x18\x1e \x01(\v2\x1a.cellbridge.v1.SystemAlertH\x00R\vsystemAlert\x128\n" +
-	"\theartbeat\x18\x1f \x01(\v2\x18.cellbridge.v1.HeartbeatH\x00R\theartbeatB\t\n" +
+	"\theartbeat\x18\x1f \x01(\v2\x18.cellbridge.v1.HeartbeatH\x00R\theartbeat\x126\n" +
+	"\tcall_hold\x18  \x01(\v2\x17.cellbridge.v1.CallHoldH\x00R\bcallHold\x12O\n" +
+	"\x12call_shield_policy\x18! \x01(\v2\x1f.cellbridge.v1.CallShieldPolicyH\x00R\x10callShieldPolicy\x12H\n" +
+	"\x10call_intercepted\x18\" \x01(\v2\x1b.cellbridge.v1.CallLogEntryH\x00R\x0fcallIntercepted\x12X\n" +
+	"\x15shield_lookup_request\x18# \x01(\v2\".cellbridge.v1.ShieldLookupRequestH\x00R\x13shieldLookupRequest\x12[\n" +
+	"\x16shield_lookup_response\x18$ \x01(\v2#.cellbridge.v1.ShieldLookupResponseH\x00R\x14shieldLookupResponse\x12R\n" +
+	"\x13shield_intel_report\x18% \x01(\v2 .cellbridge.v1.ShieldIntelReportH\x00R\x11shieldIntelReportB\t\n" +
 	"\apayload\"\xdd\x02\n" +
 	"\rSimCardStatus\x12\x1d\n" +
 	"\n" +
@@ -3007,7 +3758,10 @@ const file_cellbridge_v1_bridge_proto_rawDesc = "" +
 	"\acall_id\x18\x01 \x01(\tR\x06callId\x12\x14\n" +
 	"\x05digit\x18\x02 \x01(\tR\x05digit\x12\x1f\n" +
 	"\vduration_ms\x18\x03 \x01(\x05R\n" +
-	"durationMs\"r\n" +
+	"durationMs\"<\n" +
+	"\bCallHold\x12\x17\n" +
+	"\acall_id\x18\x01 \x01(\tR\x06callId\x12\x17\n" +
+	"\aon_hold\x18\x02 \x01(\bR\x06onHold\"r\n" +
 	"\n" +
 	"CallHangup\x12\x17\n" +
 	"\acall_id\x18\x01 \x01(\tR\x06callId\x123\n" +
@@ -3082,7 +3836,7 @@ const file_cellbridge_v1_bridge_proto_rawDesc = "" +
 	"\ametrics\x18\x05 \x03(\v2/.cellbridge.v1.DeviceCommandResult.MetricsEntryR\ametrics\x1a:\n" +
 	"\fMetricsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa4\x03\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf6\x03\n" +
 	"\fCallLogEntry\x12\x17\n" +
 	"\acall_id\x18\x01 \x01(\tR\x06callId\x12\x1c\n" +
 	"\tdirection\x18\x02 \x01(\tR\tdirection\x12\x15\n" +
@@ -3097,7 +3851,65 @@ const file_cellbridge_v1_bridge_proto_rawDesc = "" +
 	"\rstarted_at_ms\x18\t \x01(\x03R\vstartedAtMs\x12$\n" +
 	"\x0eanswered_at_ms\x18\n" +
 	" \x01(\x03R\fansweredAtMs\x12\x1e\n" +
-	"\vended_at_ms\x18\v \x01(\x03R\tendedAtMs\"\xe1\x02\n" +
+	"\vended_at_ms\x18\v \x01(\x03R\tendedAtMs\x12%\n" +
+	"\x0eintercept_rule\x18\f \x01(\tR\rinterceptRule\x12)\n" +
+	"\x10intercept_detail\x18\r \x01(\tR\x0finterceptDetail\"\xab\x04\n" +
+	"\rSimShieldRule\x12\x1d\n" +
+	"\n" +
+	"slot_index\x18\x01 \x01(\x05R\tslotIndex\x12\x15\n" +
+	"\x06sub_id\x18\x02 \x01(\x05R\x05subId\x12\x18\n" +
+	"\aenabled\x18\x03 \x01(\bR\aenabled\x12,\n" +
+	"\x12block_all_incoming\x18\x04 \x01(\bR\x10blockAllIncoming\x12'\n" +
+	"\x0fblock_anonymous\x18\x05 \x01(\bR\x0eblockAnonymous\x12'\n" +
+	"\x0fblock_strangers\x18\x06 \x01(\bR\x0eblockStrangers\x12'\n" +
+	"\x0fblock_marketing\x18\a \x01(\bR\x0eblockMarketing\x126\n" +
+	"\x17block_virtual_operators\x18\b \x01(\bR\x15blockVirtualOperators\x12/\n" +
+	"\x13block_international\x18\t \x01(\bR\x12blockInternational\x120\n" +
+	"\x14allow_repeated_calls\x18\n" +
+	" \x01(\bR\x12allowRepeatedCalls\x12.\n" +
+	"\x13quiet_hours_enabled\x18\v \x01(\bR\x11quietHoursEnabled\x12,\n" +
+	"\x12quiet_start_minute\x18\f \x01(\x05R\x10quietStartMinute\x12(\n" +
+	"\x10quiet_end_minute\x18\r \x01(\x05R\x0equietEndMinute\"\xa4\x06\n" +
+	"\x10CallShieldPolicy\x12\x18\n" +
+	"\aenabled\x18\x01 \x01(\bR\aenabled\x129\n" +
+	"\tsim_rules\x18\x02 \x03(\v2\x1c.cellbridge.v1.SimShieldRuleR\bsimRules\x12+\n" +
+	"\x11whitelist_numbers\x18\x03 \x03(\tR\x10whitelistNumbers\x12+\n" +
+	"\x11blacklist_numbers\x18\x04 \x03(\tR\x10blacklistNumbers\x12)\n" +
+	"\x10blocked_prefixes\x18\x05 \x03(\tR\x0fblockedPrefixes\x12%\n" +
+	"\x0econtact_hashes\x18\x06 \x03(\tR\rcontactHashes\x12\"\n" +
+	"\rupdated_at_ms\x18\a \x01(\x03R\vupdatedAtMs\x120\n" +
+	"\x14cloud_lookup_enabled\x18\b \x01(\bR\x12cloudLookupEnabled\x12<\n" +
+	"\x1afederated_learning_enabled\x18\t \x01(\bR\x18federatedLearningEnabled\x12(\n" +
+	"\x10remote_feed_urls\x18\n" +
+	" \x03(\tR\x0eremoteFeedUrls\x12=\n" +
+	"\x1bfeed_refresh_interval_hours\x18\v \x01(\x05R\x18feedRefreshIntervalHours\x129\n" +
+	"\x19custom_lookup_webhook_url\x18\f \x01(\tR\x16customLookupWebhookUrl\x125\n" +
+	"\x17cloud_intel_total_count\x18\r \x01(\x05R\x14cloudIntelTotalCount\x12=\n" +
+	"\x1bcloud_intel_federated_count\x18\x0e \x01(\x05R\x18cloudIntelFederatedCount\x12.\n" +
+	"\x14last_feed_sync_at_ms\x18\x0f \x01(\x03R\x10lastFeedSyncAtMs\x121\n" +
+	"\x15last_feed_sync_status\x18\x10 \x01(\tR\x12lastFeedSyncStatus\"\x8f\x01\n" +
+	"\x13ShieldLookupRequest\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x12#\n" +
+	"\rcaller_number\x18\x02 \x01(\tR\fcallerNumber\x12\x1d\n" +
+	"\n" +
+	"slot_index\x18\x03 \x01(\x05R\tslotIndex\x12\x15\n" +
+	"\x06sub_id\x18\x04 \x01(\x05R\x05subId\"\x97\x01\n" +
+	"\x14ShieldLookupResponse\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x12\x18\n" +
+	"\ablocked\x18\x02 \x01(\bR\ablocked\x12\x12\n" +
+	"\x04rule\x18\x03 \x01(\tR\x04rule\x12\x16\n" +
+	"\x06detail\x18\x04 \x01(\tR\x06detail\x12\x1a\n" +
+	"\bcategory\x18\x05 \x01(\tR\bcategory\"\xa0\x01\n" +
+	"\x10ShieldIntelEntry\x12\x18\n" +
+	"\apattern\x18\x01 \x01(\tR\apattern\x12\x1b\n" +
+	"\tis_prefix\x18\x02 \x01(\bR\bisPrefix\x12\x1a\n" +
+	"\bcategory\x18\x03 \x01(\tR\bcategory\x12\x14\n" +
+	"\x05label\x18\x04 \x01(\tR\x05label\x12#\n" +
+	"\rsource_device\x18\x05 \x01(\tR\fsourceDevice\"N\n" +
+	"\x11ShieldIntelReport\x129\n" +
+	"\aentries\x18\x01 \x03(\v2\x1f.cellbridge.v1.ShieldIntelEntryR\aentries\"\xe1\x02\n" +
 	"\x12ActiveCallSnapshot\x12\x17\n" +
 	"\acall_id\x18\x01 \x01(\tR\x06callId\x12.\n" +
 	"\x05state\x18\x02 \x01(\x0e2\x18.cellbridge.v1.CallStateR\x05state\x12\x15\n" +
@@ -3111,7 +3923,7 @@ const file_cellbridge_v1_bridge_proto_rawDesc = "" +
 	"\rcancel_reason\x18\t \x01(\x0e2\x1b.cellbridge.v1.HangupReasonR\fcancelReason\"S\n" +
 	"\bSyncPull\x12,\n" +
 	"\x12since_timestamp_ms\x18\x01 \x01(\x03R\x10sinceTimestampMs\x12\x19\n" +
-	"\blast_seq\x18\x02 \x01(\x04R\alastSeq\"\x81\x03\n" +
+	"\blast_seq\x18\x02 \x01(\x04R\alastSeq\"\xd0\x03\n" +
 	"\fSyncSnapshot\x12A\n" +
 	"\rlatest_status\x18\x01 \x01(\v2\x1c.cellbridge.v1.SimStatusSyncR\flatestStatus\x128\n" +
 	"\n" +
@@ -3120,7 +3932,8 @@ const file_cellbridge_v1_bridge_proto_rawDesc = "" +
 	"\vactive_call\x18\x04 \x01(\v2!.cellbridge.v1.ActiveCallSnapshotR\n" +
 	"activeCall\x12I\n" +
 	"\x10turn_credentials\x18\x05 \x01(\v2\x1e.cellbridge.v1.TurnCredentialsR\x0fturnCredentials\x12%\n" +
-	"\x0eandroid_online\x18\x06 \x01(\bR\randroidOnline\"\xbe\x01\n" +
+	"\x0eandroid_online\x18\x06 \x01(\bR\randroidOnline\x12M\n" +
+	"\x12call_shield_policy\x18\a \x01(\v2\x1f.cellbridge.v1.CallShieldPolicyR\x10callShieldPolicy\"\xbe\x01\n" +
 	"\x11PushTokenRegister\x12&\n" +
 	"\x0fvoip_push_token\x18\x01 \x01(\tR\rvoipPushToken\x12(\n" +
 	"\x10alert_push_token\x18\x02 \x01(\tR\x0ealertPushToken\x12\x1b\n" +
@@ -3153,7 +3966,7 @@ const file_cellbridge_v1_bridge_proto_rawDesc = "" +
 	"\x14CALL_STATE_ANSWERING\x10\x06\x12\x15\n" +
 	"\x11CALL_STATE_ACTIVE\x10\a\x12\x16\n" +
 	"\x12CALL_STATE_HOLDING\x10\b\x12\x14\n" +
-	"\x10CALL_STATE_ENDED\x10\t*\xcf\x02\n" +
+	"\x10CALL_STATE_ENDED\x10\t*\xf3\x02\n" +
 	"\fHangupReason\x12\x1d\n" +
 	"\x19HANGUP_REASON_UNSPECIFIED\x10\x00\x12!\n" +
 	"\x1dHANGUP_REASON_NORMAL_CLEARING\x10\x01\x12\x1b\n" +
@@ -3164,7 +3977,9 @@ const file_cellbridge_v1_bridge_proto_rawDesc = "" +
 	"\x18HANGUP_REASON_IOS_HANGUP\x10\x06\x12!\n" +
 	"\x1dHANGUP_REASON_PARKING_TIMEOUT\x10\a\x12\x1f\n" +
 	"\x1bHANGUP_REASON_MEDIA_FAILURE\x10\b\x12\x1c\n" +
-	"\x18HANGUP_REASON_NO_CARRIER\x10\t*z\n" +
+	"\x18HANGUP_REASON_NO_CARRIER\x10\t\x12\"\n" +
+	"\x1eHANGUP_REASON_SPAM_INTERCEPTED\x10\n" +
+	"*z\n" +
 	"\aSdpType\x12\x18\n" +
 	"\x14SDP_TYPE_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eSDP_TYPE_OFFER\x10\x01\x12\x15\n" +
@@ -3199,7 +4014,7 @@ func file_cellbridge_v1_bridge_proto_rawDescGZIP() []byte {
 }
 
 var file_cellbridge_v1_bridge_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_cellbridge_v1_bridge_proto_msgTypes = make([]protoimpl.MessageInfo, 29)
+var file_cellbridge_v1_bridge_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
 var file_cellbridge_v1_bridge_proto_goTypes = []any{
 	(DeviceRole)(0),              // 0: cellbridge.v1.DeviceRole
 	(CallState)(0),               // 1: cellbridge.v1.CallState
@@ -3217,25 +4032,32 @@ var file_cellbridge_v1_bridge_proto_goTypes = []any{
 	(*CallReject)(nil),           // 13: cellbridge.v1.CallReject
 	(*CallDial)(nil),             // 14: cellbridge.v1.CallDial
 	(*CallDtmf)(nil),             // 15: cellbridge.v1.CallDtmf
-	(*CallHangup)(nil),           // 16: cellbridge.v1.CallHangup
-	(*CallStateChanged)(nil),     // 17: cellbridge.v1.CallStateChanged
-	(*RtcSdp)(nil),               // 18: cellbridge.v1.RtcSdp
-	(*RtcIce)(nil),               // 19: cellbridge.v1.RtcIce
-	(*TurnCredentials)(nil),      // 20: cellbridge.v1.TurnCredentials
-	(*SmsInbound)(nil),           // 21: cellbridge.v1.SmsInbound
-	(*SmsAck)(nil),               // 22: cellbridge.v1.SmsAck
-	(*SmsOutbound)(nil),          // 23: cellbridge.v1.SmsOutbound
-	(*SmsSendResult)(nil),        // 24: cellbridge.v1.SmsSendResult
-	(*DeviceCommand)(nil),        // 25: cellbridge.v1.DeviceCommand
-	(*DeviceCommandResult)(nil),  // 26: cellbridge.v1.DeviceCommandResult
-	(*CallLogEntry)(nil),         // 27: cellbridge.v1.CallLogEntry
-	(*ActiveCallSnapshot)(nil),   // 28: cellbridge.v1.ActiveCallSnapshot
-	(*SyncPull)(nil),             // 29: cellbridge.v1.SyncPull
-	(*SyncSnapshot)(nil),         // 30: cellbridge.v1.SyncSnapshot
-	(*PushTokenRegister)(nil),    // 31: cellbridge.v1.PushTokenRegister
-	(*SystemAlert)(nil),          // 32: cellbridge.v1.SystemAlert
-	(*Heartbeat)(nil),            // 33: cellbridge.v1.Heartbeat
-	nil,                          // 34: cellbridge.v1.DeviceCommandResult.MetricsEntry
+	(*CallHold)(nil),             // 16: cellbridge.v1.CallHold
+	(*CallHangup)(nil),           // 17: cellbridge.v1.CallHangup
+	(*CallStateChanged)(nil),     // 18: cellbridge.v1.CallStateChanged
+	(*RtcSdp)(nil),               // 19: cellbridge.v1.RtcSdp
+	(*RtcIce)(nil),               // 20: cellbridge.v1.RtcIce
+	(*TurnCredentials)(nil),      // 21: cellbridge.v1.TurnCredentials
+	(*SmsInbound)(nil),           // 22: cellbridge.v1.SmsInbound
+	(*SmsAck)(nil),               // 23: cellbridge.v1.SmsAck
+	(*SmsOutbound)(nil),          // 24: cellbridge.v1.SmsOutbound
+	(*SmsSendResult)(nil),        // 25: cellbridge.v1.SmsSendResult
+	(*DeviceCommand)(nil),        // 26: cellbridge.v1.DeviceCommand
+	(*DeviceCommandResult)(nil),  // 27: cellbridge.v1.DeviceCommandResult
+	(*CallLogEntry)(nil),         // 28: cellbridge.v1.CallLogEntry
+	(*SimShieldRule)(nil),        // 29: cellbridge.v1.SimShieldRule
+	(*CallShieldPolicy)(nil),     // 30: cellbridge.v1.CallShieldPolicy
+	(*ShieldLookupRequest)(nil),  // 31: cellbridge.v1.ShieldLookupRequest
+	(*ShieldLookupResponse)(nil), // 32: cellbridge.v1.ShieldLookupResponse
+	(*ShieldIntelEntry)(nil),     // 33: cellbridge.v1.ShieldIntelEntry
+	(*ShieldIntelReport)(nil),    // 34: cellbridge.v1.ShieldIntelReport
+	(*ActiveCallSnapshot)(nil),   // 35: cellbridge.v1.ActiveCallSnapshot
+	(*SyncPull)(nil),             // 36: cellbridge.v1.SyncPull
+	(*SyncSnapshot)(nil),         // 37: cellbridge.v1.SyncSnapshot
+	(*PushTokenRegister)(nil),    // 38: cellbridge.v1.PushTokenRegister
+	(*SystemAlert)(nil),          // 39: cellbridge.v1.SystemAlert
+	(*Heartbeat)(nil),            // 40: cellbridge.v1.Heartbeat
+	nil,                          // 41: cellbridge.v1.DeviceCommandResult.MetricsEntry
 }
 var file_cellbridge_v1_bridge_proto_depIdxs = []int32{
 	0,  // 0: cellbridge.v1.Envelope.sender_role:type_name -> cellbridge.v1.DeviceRole
@@ -3245,48 +4067,57 @@ var file_cellbridge_v1_bridge_proto_depIdxs = []int32{
 	13, // 4: cellbridge.v1.Envelope.call_reject:type_name -> cellbridge.v1.CallReject
 	14, // 5: cellbridge.v1.Envelope.call_dial:type_name -> cellbridge.v1.CallDial
 	15, // 6: cellbridge.v1.Envelope.call_dtmf:type_name -> cellbridge.v1.CallDtmf
-	16, // 7: cellbridge.v1.Envelope.call_hangup:type_name -> cellbridge.v1.CallHangup
-	17, // 8: cellbridge.v1.Envelope.call_state_changed:type_name -> cellbridge.v1.CallStateChanged
-	18, // 9: cellbridge.v1.Envelope.rtc_sdp:type_name -> cellbridge.v1.RtcSdp
-	19, // 10: cellbridge.v1.Envelope.rtc_ice:type_name -> cellbridge.v1.RtcIce
-	20, // 11: cellbridge.v1.Envelope.turn_credentials:type_name -> cellbridge.v1.TurnCredentials
-	21, // 12: cellbridge.v1.Envelope.sms_inbound:type_name -> cellbridge.v1.SmsInbound
-	22, // 13: cellbridge.v1.Envelope.sms_ack:type_name -> cellbridge.v1.SmsAck
-	23, // 14: cellbridge.v1.Envelope.sms_outbound:type_name -> cellbridge.v1.SmsOutbound
-	24, // 15: cellbridge.v1.Envelope.sms_send_result:type_name -> cellbridge.v1.SmsSendResult
-	25, // 16: cellbridge.v1.Envelope.device_command:type_name -> cellbridge.v1.DeviceCommand
-	26, // 17: cellbridge.v1.Envelope.device_command_result:type_name -> cellbridge.v1.DeviceCommandResult
-	29, // 18: cellbridge.v1.Envelope.sync_pull:type_name -> cellbridge.v1.SyncPull
-	30, // 19: cellbridge.v1.Envelope.sync_snapshot:type_name -> cellbridge.v1.SyncSnapshot
-	31, // 20: cellbridge.v1.Envelope.push_token_register:type_name -> cellbridge.v1.PushTokenRegister
-	32, // 21: cellbridge.v1.Envelope.system_alert:type_name -> cellbridge.v1.SystemAlert
-	33, // 22: cellbridge.v1.Envelope.heartbeat:type_name -> cellbridge.v1.Heartbeat
-	7,  // 23: cellbridge.v1.SimStatusSync.sims:type_name -> cellbridge.v1.SimCardStatus
-	8,  // 24: cellbridge.v1.SimStatusSync.battery:type_name -> cellbridge.v1.BatteryTelemetry
-	9,  // 25: cellbridge.v1.SimStatusSync.audio:type_name -> cellbridge.v1.AudioEngineTelemetry
-	2,  // 26: cellbridge.v1.CallReject.reason:type_name -> cellbridge.v1.HangupReason
-	2,  // 27: cellbridge.v1.CallHangup.reason:type_name -> cellbridge.v1.HangupReason
-	1,  // 28: cellbridge.v1.CallStateChanged.state:type_name -> cellbridge.v1.CallState
-	2,  // 29: cellbridge.v1.CallStateChanged.hangup_reason:type_name -> cellbridge.v1.HangupReason
-	3,  // 30: cellbridge.v1.RtcSdp.sdp_type:type_name -> cellbridge.v1.SdpType
-	4,  // 31: cellbridge.v1.SmsSendResult.status:type_name -> cellbridge.v1.SmsDeliveryStatus
-	5,  // 32: cellbridge.v1.DeviceCommand.command_type:type_name -> cellbridge.v1.DeviceCommandType
-	5,  // 33: cellbridge.v1.DeviceCommandResult.command_type:type_name -> cellbridge.v1.DeviceCommandType
-	34, // 34: cellbridge.v1.DeviceCommandResult.metrics:type_name -> cellbridge.v1.DeviceCommandResult.MetricsEntry
-	1,  // 35: cellbridge.v1.CallLogEntry.final_state:type_name -> cellbridge.v1.CallState
-	2,  // 36: cellbridge.v1.CallLogEntry.hangup_reason:type_name -> cellbridge.v1.HangupReason
-	1,  // 37: cellbridge.v1.ActiveCallSnapshot.state:type_name -> cellbridge.v1.CallState
-	2,  // 38: cellbridge.v1.ActiveCallSnapshot.cancel_reason:type_name -> cellbridge.v1.HangupReason
-	10, // 39: cellbridge.v1.SyncSnapshot.latest_status:type_name -> cellbridge.v1.SimStatusSync
-	21, // 40: cellbridge.v1.SyncSnapshot.unread_sms:type_name -> cellbridge.v1.SmsInbound
-	27, // 41: cellbridge.v1.SyncSnapshot.recent_calls:type_name -> cellbridge.v1.CallLogEntry
-	28, // 42: cellbridge.v1.SyncSnapshot.active_call:type_name -> cellbridge.v1.ActiveCallSnapshot
-	20, // 43: cellbridge.v1.SyncSnapshot.turn_credentials:type_name -> cellbridge.v1.TurnCredentials
-	44, // [44:44] is the sub-list for method output_type
-	44, // [44:44] is the sub-list for method input_type
-	44, // [44:44] is the sub-list for extension type_name
-	44, // [44:44] is the sub-list for extension extendee
-	0,  // [0:44] is the sub-list for field type_name
+	17, // 7: cellbridge.v1.Envelope.call_hangup:type_name -> cellbridge.v1.CallHangup
+	18, // 8: cellbridge.v1.Envelope.call_state_changed:type_name -> cellbridge.v1.CallStateChanged
+	19, // 9: cellbridge.v1.Envelope.rtc_sdp:type_name -> cellbridge.v1.RtcSdp
+	20, // 10: cellbridge.v1.Envelope.rtc_ice:type_name -> cellbridge.v1.RtcIce
+	21, // 11: cellbridge.v1.Envelope.turn_credentials:type_name -> cellbridge.v1.TurnCredentials
+	22, // 12: cellbridge.v1.Envelope.sms_inbound:type_name -> cellbridge.v1.SmsInbound
+	23, // 13: cellbridge.v1.Envelope.sms_ack:type_name -> cellbridge.v1.SmsAck
+	24, // 14: cellbridge.v1.Envelope.sms_outbound:type_name -> cellbridge.v1.SmsOutbound
+	25, // 15: cellbridge.v1.Envelope.sms_send_result:type_name -> cellbridge.v1.SmsSendResult
+	26, // 16: cellbridge.v1.Envelope.device_command:type_name -> cellbridge.v1.DeviceCommand
+	27, // 17: cellbridge.v1.Envelope.device_command_result:type_name -> cellbridge.v1.DeviceCommandResult
+	36, // 18: cellbridge.v1.Envelope.sync_pull:type_name -> cellbridge.v1.SyncPull
+	37, // 19: cellbridge.v1.Envelope.sync_snapshot:type_name -> cellbridge.v1.SyncSnapshot
+	38, // 20: cellbridge.v1.Envelope.push_token_register:type_name -> cellbridge.v1.PushTokenRegister
+	39, // 21: cellbridge.v1.Envelope.system_alert:type_name -> cellbridge.v1.SystemAlert
+	40, // 22: cellbridge.v1.Envelope.heartbeat:type_name -> cellbridge.v1.Heartbeat
+	16, // 23: cellbridge.v1.Envelope.call_hold:type_name -> cellbridge.v1.CallHold
+	30, // 24: cellbridge.v1.Envelope.call_shield_policy:type_name -> cellbridge.v1.CallShieldPolicy
+	28, // 25: cellbridge.v1.Envelope.call_intercepted:type_name -> cellbridge.v1.CallLogEntry
+	31, // 26: cellbridge.v1.Envelope.shield_lookup_request:type_name -> cellbridge.v1.ShieldLookupRequest
+	32, // 27: cellbridge.v1.Envelope.shield_lookup_response:type_name -> cellbridge.v1.ShieldLookupResponse
+	34, // 28: cellbridge.v1.Envelope.shield_intel_report:type_name -> cellbridge.v1.ShieldIntelReport
+	7,  // 29: cellbridge.v1.SimStatusSync.sims:type_name -> cellbridge.v1.SimCardStatus
+	8,  // 30: cellbridge.v1.SimStatusSync.battery:type_name -> cellbridge.v1.BatteryTelemetry
+	9,  // 31: cellbridge.v1.SimStatusSync.audio:type_name -> cellbridge.v1.AudioEngineTelemetry
+	2,  // 32: cellbridge.v1.CallReject.reason:type_name -> cellbridge.v1.HangupReason
+	2,  // 33: cellbridge.v1.CallHangup.reason:type_name -> cellbridge.v1.HangupReason
+	1,  // 34: cellbridge.v1.CallStateChanged.state:type_name -> cellbridge.v1.CallState
+	2,  // 35: cellbridge.v1.CallStateChanged.hangup_reason:type_name -> cellbridge.v1.HangupReason
+	3,  // 36: cellbridge.v1.RtcSdp.sdp_type:type_name -> cellbridge.v1.SdpType
+	4,  // 37: cellbridge.v1.SmsSendResult.status:type_name -> cellbridge.v1.SmsDeliveryStatus
+	5,  // 38: cellbridge.v1.DeviceCommand.command_type:type_name -> cellbridge.v1.DeviceCommandType
+	5,  // 39: cellbridge.v1.DeviceCommandResult.command_type:type_name -> cellbridge.v1.DeviceCommandType
+	41, // 40: cellbridge.v1.DeviceCommandResult.metrics:type_name -> cellbridge.v1.DeviceCommandResult.MetricsEntry
+	1,  // 41: cellbridge.v1.CallLogEntry.final_state:type_name -> cellbridge.v1.CallState
+	2,  // 42: cellbridge.v1.CallLogEntry.hangup_reason:type_name -> cellbridge.v1.HangupReason
+	29, // 43: cellbridge.v1.CallShieldPolicy.sim_rules:type_name -> cellbridge.v1.SimShieldRule
+	33, // 44: cellbridge.v1.ShieldIntelReport.entries:type_name -> cellbridge.v1.ShieldIntelEntry
+	1,  // 45: cellbridge.v1.ActiveCallSnapshot.state:type_name -> cellbridge.v1.CallState
+	2,  // 46: cellbridge.v1.ActiveCallSnapshot.cancel_reason:type_name -> cellbridge.v1.HangupReason
+	10, // 47: cellbridge.v1.SyncSnapshot.latest_status:type_name -> cellbridge.v1.SimStatusSync
+	22, // 48: cellbridge.v1.SyncSnapshot.unread_sms:type_name -> cellbridge.v1.SmsInbound
+	28, // 49: cellbridge.v1.SyncSnapshot.recent_calls:type_name -> cellbridge.v1.CallLogEntry
+	35, // 50: cellbridge.v1.SyncSnapshot.active_call:type_name -> cellbridge.v1.ActiveCallSnapshot
+	21, // 51: cellbridge.v1.SyncSnapshot.turn_credentials:type_name -> cellbridge.v1.TurnCredentials
+	30, // 52: cellbridge.v1.SyncSnapshot.call_shield_policy:type_name -> cellbridge.v1.CallShieldPolicy
+	53, // [53:53] is the sub-list for method output_type
+	53, // [53:53] is the sub-list for method input_type
+	53, // [53:53] is the sub-list for extension type_name
+	53, // [53:53] is the sub-list for extension extendee
+	0,  // [0:53] is the sub-list for field type_name
 }
 
 func init() { file_cellbridge_v1_bridge_proto_init() }
@@ -3317,6 +4148,12 @@ func file_cellbridge_v1_bridge_proto_init() {
 		(*Envelope_PushTokenRegister)(nil),
 		(*Envelope_SystemAlert)(nil),
 		(*Envelope_Heartbeat)(nil),
+		(*Envelope_CallHold)(nil),
+		(*Envelope_CallShieldPolicy)(nil),
+		(*Envelope_CallIntercepted)(nil),
+		(*Envelope_ShieldLookupRequest)(nil),
+		(*Envelope_ShieldLookupResponse)(nil),
+		(*Envelope_ShieldIntelReport)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -3324,7 +4161,7 @@ func file_cellbridge_v1_bridge_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_cellbridge_v1_bridge_proto_rawDesc), len(file_cellbridge_v1_bridge_proto_rawDesc)),
 			NumEnums:      6,
-			NumMessages:   29,
+			NumMessages:   36,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

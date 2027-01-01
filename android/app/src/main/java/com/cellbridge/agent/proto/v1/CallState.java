@@ -41,7 +41,7 @@ public enum CallState
   CALL_STATE_IOS_RINGING(3),
   /**
    * <pre>
-   * Outbound call initiated from iPhone to OnePlus 11
+   * Outbound call initiated from iPhone to Android gateway
    * </pre>
    *
    * <code>CALL_STATE_DIALING = 4;</code>
@@ -65,7 +65,7 @@ public enum CallState
   CALL_STATE_ANSWERING(6),
   /**
    * <pre>
-   * Full-duplex Opus &lt;-&gt; SM8550 digital audio active
+   * Full-duplex Opus &lt;-&gt; Android digital call audio active
    * </pre>
    *
    * <code>CALL_STATE_ACTIVE = 7;</code>
@@ -108,7 +108,7 @@ public enum CallState
   public static final int CALL_STATE_IOS_RINGING_VALUE = 3;
   /**
    * <pre>
-   * Outbound call initiated from iPhone to OnePlus 11
+   * Outbound call initiated from iPhone to Android gateway
    * </pre>
    *
    * <code>CALL_STATE_DIALING = 4;</code>
@@ -132,7 +132,7 @@ public enum CallState
   public static final int CALL_STATE_ANSWERING_VALUE = 6;
   /**
    * <pre>
-   * Full-duplex Opus &lt;-&gt; SM8550 digital audio active
+   * Full-duplex Opus &lt;-&gt; Android digital call audio active
    * </pre>
    *
    * <code>CALL_STATE_ACTIVE = 7;</code>

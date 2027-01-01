@@ -1,8 +1,11 @@
 package com.cellbridge.agent.audio
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.util.Log
+import com.cellbridge.agent.CellBridgeApplication
 import com.cellbridge.agent.config.GatewayConfig
+import com.cellbridge.agent.hardware.DeviceProfile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -11,13 +14,17 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Adaptive SM8550 digital call audio orchestrator:
  * - Prefers Strategy A (Android 13+ MODE_CALL_REDIRECT)
- * - Falls back automatically to Strategy B (AudioDeviceInfo.TYPE_TELEPHONY)
- * - Supports Phase 0 WAV capture/injection and Phase 3 health diagnostics.
+ * - Automatically monitors live frame delivery & RMS energy, hot-swapping to Strategy B
+ *   (AudioDeviceInfo.TYPE_TELEPHONY) if firmware stalls or outputs continuous digital zero-energy
+ * - Supports SELinux-safe Phase 0 WAV capture/injection and Phase 3 health diagnostics.
  */
 class AdaptiveCallAudioEngine(private val context: Context) {
 
@@ -28,6 +35,15 @@ class AdaptiveCallAudioEngine(private val context: Context) {
     private var activeTap: CallAudioTap? = null
 
     private var probeJob: Job? = null
+    private var watchdogJob: Job? = null
+
+    private val phase0Active = AtomicBoolean(false)
+    private val callConnected = AtomicBoolean(false)
+    private val totalFramesDelivered = AtomicLong(0L)
+    private val consecutiveZeroEnergyFrames = AtomicInteger(0)
+
+    val isPhase0ProbeRunning: Boolean
+        get() = phase0Active.get()
 
     val activeStrategyName: String
         get() = activeTap?.strategyName ?: config.preferredAudioStrategy
@@ -38,32 +54,124 @@ class AdaptiveCallAudioEngine(private val context: Context) {
     val isCallAudioActive: Boolean
         get() = activeTap?.isRunning == true
 
+    fun notifyCallConnected(connected: Boolean) {
+        callConnected.set(connected)
+        if (connected) {
+            consecutiveZeroEnergyFrames.set(0)
+        }
+    }
+
     @Synchronized
     fun startCallBridge(
         preferredRateHz: Int = config.sampleRateHz,
+        forPhase0Probe: Boolean = false,
         onDownlinkPcm20ms: (ByteArray) -> Unit
     ): Boolean {
-        stopCallBridge()
+        if (!forPhase0Probe && phase0Active.get()) {
+            Log.i(TAG, "Skipping WebRTC startCallBridge while Phase 0 WAV probe owns CallAudioTap")
+            return true
+        }
+        stopInternal(preservePhase0Flag = forPhase0Probe)
 
         val preference = config.preferredAudioStrategy
         val candidates: List<CallAudioTap> = when (preference) {
-            GatewayConfig.STRATEGY_CALL_REDIRECT -> listOf(CallRedirectAudioStrategy(context))
+            GatewayConfig.STRATEGY_CALL_REDIRECT -> listOf(CallRedirectAudioStrategy(context, allowInCallModeCompat = false))
             GatewayConfig.STRATEGY_TELEPHONY_DEVICE -> listOf(TelephonyDeviceAudioStrategy(context))
+            GatewayConfig.STRATEGY_INCALL_REDIRECT_COMPAT -> listOf(CallRedirectAudioStrategy(context, allowInCallModeCompat = true))
             else -> listOf(
-                CallRedirectAudioStrategy(context),
-                TelephonyDeviceAudioStrategy(context)
+                CallRedirectAudioStrategy(context, allowInCallModeCompat = false),
+                TelephonyDeviceAudioStrategy(context),
+                CallRedirectAudioStrategy(context, allowInCallModeCompat = true)
             )
         }
 
+        totalFramesDelivered.set(0L)
+        consecutiveZeroEnergyFrames.set(0)
+
+        val wrappedCallback: (ByteArray) -> Unit = { frame ->
+            totalFramesDelivered.incrementAndGet()
+            if (callConnected.get()) {
+                val rms = WavPcmToolkit.computeRms(frame)
+                if (rms < 1e-6) {
+                    consecutiveZeroEnergyFrames.incrementAndGet()
+                } else {
+                    consecutiveZeroEnergyFrames.set(0)
+                }
+            }
+            onDownlinkPcm20ms(frame)
+        }
+
         for (strategy in candidates) {
-            if (strategy.start(preferredRateHz, onDownlinkPcm20ms)) {
+            if (strategy.start(preferredRateHz, wrappedCallback)) {
                 activeTap = strategy
                 Log.i(TAG, "CallAudioTap active using ${strategy.strategyName} @ ${strategy.sampleRateHz}Hz")
+                if (preference == GatewayConfig.STRATEGY_AUTO && strategy.strategyName == GatewayConfig.STRATEGY_CALL_REDIRECT) {
+                    startLiveFallbackWatchdog(preferredRateHz, wrappedCallback)
+                }
                 return true
             }
         }
         Log.e(TAG, "All digital CallAudioTap strategies failed to initialize")
         return false
+    }
+
+    private fun startLiveFallbackWatchdog(preferredRateHz: Int, callback: (ByteArray) -> Unit) {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch {
+            var lastCount = 0L
+            var stalledPolls = 0
+            while (isActive) {
+                delay(500L)
+                val current = activeTap as? CallRedirectAudioStrategy ?: break
+                if (!current.isRunning) break
+
+                val countNow = totalFramesDelivered.get()
+                if (countNow == lastCount) {
+                    stalledPolls++
+                } else {
+                    stalledPolls = 0
+                    lastCount = countNow
+                }
+
+                val readStalled = current.consecutiveReadErrors >= 20 || stalledPolls >= 4 // >= 2.0s zero reads
+                val zeroEnergyStalled = callConnected.get() && consecutiveZeroEnergyFrames.get() >= 175 // >= 3.5s pure 0s
+
+                if (readStalled || zeroEnergyStalled) {
+                    Log.w(
+                        TAG,
+                        "Strategy A live anomaly (readErrors=${current.consecutiveReadErrors}, stalledPolls=$stalledPolls, " +
+                            "zeroFrames=${consecutiveZeroEnergyFrames.get()}); attempting hot-swap to Strategy B TYPE_TELEPHONY"
+                    )
+                    synchronized(this@AdaptiveCallAudioEngine) {
+                        if (activeTap === current) {
+                            current.stop()
+                            val fallbackB = TelephonyDeviceAudioStrategy(context)
+                            val fallbackC = CallRedirectAudioStrategy(context, allowInCallModeCompat = true)
+                            when {
+                                fallbackB.start(preferredRateHz, callback) -> {
+                                    activeTap = fallbackB
+                                    consecutiveZeroEnergyFrames.set(0)
+                                    Log.i(TAG, "Hot-swapped live call audio to Strategy B @ ${fallbackB.sampleRateHz}Hz")
+                                }
+                                fallbackC.start(preferredRateHz, callback) -> {
+                                    activeTap = fallbackC
+                                    consecutiveZeroEnergyFrames.set(0)
+                                    Log.i(TAG, "Hot-swapped live call audio to Strategy C @ ${fallbackC.sampleRateHz}Hz")
+                                }
+                                else -> {
+                                    Log.w(TAG, "Fallback strategies B/C unavailable on ROM; re-engaging Strategy A")
+                                    if (current.start(preferredRateHz, callback)) {
+                                        activeTap = current
+                                        consecutiveZeroEnergyFrames.set(0)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
     }
 
     fun writeUplinkFrame(pcm20ms: ByteArray): Boolean {
@@ -72,6 +180,17 @@ class AdaptiveCallAudioEngine(private val context: Context) {
 
     @Synchronized
     fun stopCallBridge() {
+        phase0Active.set(false)
+        callConnected.set(false)
+        stopInternal(preservePhase0Flag = false)
+    }
+
+    private fun stopInternal(preservePhase0Flag: Boolean) {
+        if (!preservePhase0Flag) {
+            phase0Active.set(false)
+        }
+        watchdogJob?.cancel()
+        watchdogJob = null
         probeJob?.cancel()
         probeJob = null
         activeTap?.stop()
@@ -81,7 +200,8 @@ class AdaptiveCallAudioEngine(private val context: Context) {
     /**
      * Phase 0 ADB Verification Probe:
      * Captures cellular downlink to [wavOutPath] while injecting [wavInPath] (or synthesized 440Hz tone)
-     * into the cellular uplink for [durationSec] seconds.
+     * into the cellular uplink for [durationSec] seconds. Stages via app cacheDir + root `cp` when
+     * targeting `/data/local/tmp` under Enforcing SELinux.
      */
     fun startPhase0WavProbe(
         wavOutPath: String = "/data/local/tmp/downlink.wav",
@@ -89,39 +209,50 @@ class AdaptiveCallAudioEngine(private val context: Context) {
         durationSec: Int = 15,
         onComplete: ((Boolean, String) -> Unit)? = null
     ) {
-        stopCallBridge()
-        val outFile = File(wavOutPath)
-        val inFile = File(wavInPath)
+        phase0Active.set(true)
+        callConnected.set(true)
+        val stagedOut = File(context.cacheDir, "phase0_downlink.wav")
         val capturedFrames = AtomicLong(0)
         var peakRms = 0.0
+        var writerRef: WavPcmToolkit.StreamingWavWriter? = null
 
-        val writer = runCatching {
-            WavPcmToolkit.StreamingWavWriter(outFile, config.sampleRateHz)
-        }.getOrElse { err ->
-            Log.e(TAG, "Cannot open WAV output $wavOutPath: ${err.message}")
-            onComplete?.invoke(false, "open wav error: ${err.message}")
-            return
-        }
-
-        val started = startCallBridge(config.sampleRateHz) { frame ->
-            writer.writePcm(frame)
+        val started = startCallBridge(config.sampleRateHz, forPhase0Probe = true) { frame ->
+            writerRef?.writePcm(frame)
             capturedFrames.incrementAndGet()
             val rms = WavPcmToolkit.computeRms(frame)
             if (rms > peakRms) peakRms = rms
         }
 
         if (!started) {
-            runCatching { writer.close() }
+            phase0Active.set(false)
             onComplete?.invoke(false, "failed to start CallAudioTap")
             return
         }
 
         val rate = activeSampleRateHz
-        val preloadedFrames = WavPcmToolkit.readWavFrames(inFile, rate)
+        val writer = runCatching {
+            WavPcmToolkit.StreamingWavWriter(stagedOut, rate)
+        }.getOrElse { err ->
+            Log.e(TAG, "Cannot open staged WAV output: ${err.message}")
+            stopCallBridge()
+            onComplete?.invoke(false, "open wav error: ${err.message}")
+            return
+        }
+        writerRef = writer
+
+        val readableInFile = stageReadableInputWav(File(wavInPath))
+        val preloadedFrames = if (readableInFile != null) {
+            WavPcmToolkit.readWavFrames(readableInFile, rate)
+        } else {
+            emptyList()
+        }
 
         probeJob = scope.launch {
             var idx = 0L
-            val endMs = System.currentTimeMillis() + (durationSec.coerceIn(1, 120) * 1000L)
+            val durationMs = durationSec.coerceIn(1, 120) * 1000L
+            val endMs = System.currentTimeMillis() + durationMs
+            var nextFrameNs = System.nanoTime()
+            val frameStepNs = WavPcmToolkit.FRAME_DURATION_MS * 1_000_000L
             try {
                 while (isActive && System.currentTimeMillis() < endMs && isCallAudioActive) {
                     val txFrame = if (preloadedFrames.isNotEmpty()) {
@@ -131,17 +262,71 @@ class AdaptiveCallAudioEngine(private val context: Context) {
                     }
                     writeUplinkFrame(txFrame)
                     idx++
-                    delay(WavPcmToolkit.FRAME_DURATION_MS.toLong())
+                    nextFrameNs += frameStepNs
+                    val sleepMs = (nextFrameNs - System.nanoTime()) / 1_000_000L
+                    if (sleepMs > 1L) {
+                        delay(sleepMs)
+                    }
                 }
             } finally {
+                writerRef = null
                 runCatching { writer.close() }
                 val strat = activeStrategyName
                 stopCallBridge()
-                val summary = "strategy=$strat frames=${capturedFrames.get()} peakRms=${"%.4f".format(peakRms)} out=$wavOutPath"
+                val exportedPath = exportOutputWav(stagedOut, File(wavOutPath))
+                val exported = exportedPath != null
+                val summary = "strategy=$strat rate=${rate}Hz frames=${capturedFrames.get()} peakRms=${"%.4f".format(peakRms)} out=${exportedPath ?: wavOutPath} exported=$exported"
                 Log.i(TAG, "Phase 0 WAV probe finished: $summary")
-                onComplete?.invoke(true, summary)
+                onComplete?.invoke(exported, summary)
             }
         }
+    }
+
+    private fun stageReadableInputWav(inFile: File): File? {
+        if (inFile.exists() && inFile.canRead()) return inFile
+        val extFallback = context.externalCacheDir?.let { File(it, inFile.name) }
+        if (extFallback != null && extFallback.exists() && extFallback.canRead() && extFallback.length() > 44L) {
+            return extFallback
+        }
+        val staged = File(context.cacheDir, "phase0_input_tone.wav")
+        runCatching { if (staged.exists()) staged.delete() }
+        val qIn = shellQuote(inFile.absolutePath)
+        val qStaged = shellQuote(staged.absolutePath)
+        val copied = execRootShell("if [ -f $qIn ]; then cp $qIn $qStaged && chmod 0644 $qStaged; fi")
+        return if (copied && staged.exists() && staged.length() > 44L) staged else null
+    }
+
+    private fun exportOutputWav(stagedOut: File, targetOut: File): String? {
+        if (!stagedOut.exists()) return null
+        val extMirror = runCatching {
+            context.externalCacheDir?.let { dir ->
+                dir.mkdirs()
+                val f = File(dir, targetOut.name)
+                stagedOut.copyTo(f, overwrite = true)
+                f
+            }
+        }.getOrNull()
+
+        val directOk = runCatching {
+            targetOut.parentFile?.mkdirs()
+            stagedOut.copyTo(targetOut, overwrite = true)
+            true
+        }.getOrDefault(false)
+        if (directOk) return targetOut.absolutePath
+
+        val qStaged = shellQuote(stagedOut.absolutePath)
+        val qTarget = shellQuote(targetOut.absolutePath)
+        if (execRootShell("cp $qStaged $qTarget && chmod 0666 $qTarget")) {
+            return targetOut.absolutePath
+        }
+        return extMirror?.takeIf { it.exists() }?.absolutePath
+    }
+
+    private fun execRootShell(cmd: String): Boolean {
+        return runCatching {
+            val proc = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+            proc.waitFor(10, TimeUnit.SECONDS) && proc.exitValue() == 0
+        }.getOrDefault(false)
     }
 
     /**
@@ -149,26 +334,38 @@ class AdaptiveCallAudioEngine(private val context: Context) {
      */
     fun runDiagnosticSelfTest(): Map<String, String> {
         val t0 = System.nanoTime()
+        CellBridgeApplication.unlockHiddenApis()
         val rate = config.sampleRateHz
         val testFrame = WavPcmToolkit.generateSineFrame(rate, 880.0, 0)
-        val rms = WavPcmToolkit.computeRms(testFrame)
+        val downsampled = WavPcmToolkit.resamplePcm16Mono(testFrame, 48000, 16000)
+        val upsampled = WavPcmToolkit.resamplePcm16Mono(downsampled, 16000, 48000)
+        val rms = WavPcmToolkit.computeRms(upsampled)
         val redirectMethodAvailable = runCatching {
             android.media.AudioAttributes.Builder::class.java.getDeclaredMethod("setForCallRedirection")
             true
         }.getOrDefault(false)
+        val interceptPermGranted = context.checkSelfPermission("android.permission.CALL_AUDIO_INTERCEPTION") ==
+            PackageManager.PERMISSION_GRANTED
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
 
         return mapOf(
+            "device" to DeviceProfile.displayModelLabel(),
+            "soc" to DeviceProfile.socModel.ifBlank { "unknown" },
+            "rom" to DeviceProfile.romFamily,
             "preferred_strategy" to config.preferredAudioStrategy,
+            "active_strategy" to activeStrategyName,
             "sample_rate_hz" to rate.toString(),
             "frame_bytes_20ms" to WavPcmToolkit.frameBytesForRate(rate).toString(),
+            "hidden_api_unlocked" to CellBridgeApplication.hiddenApiUnlocked.toString(),
             "call_redirect_api_ready" to redirectMethodAvailable.toString(),
-            "synth_rms" to "%.4f".format(rms),
+            "call_intercept_perm" to interceptPermGranted.toString(),
+            "resample_loopback_rms" to "%.4f".format(rms),
             "check_latency_ms" to "%.2f".format(elapsedMs)
         )
     }
 
     companion object {
         private const val TAG = "AdaptiveAudioEngine"
+        private fun shellQuote(raw: String): String = "'" + raw.replace("'", "'\"'\"'") + "'"
     }
 }
