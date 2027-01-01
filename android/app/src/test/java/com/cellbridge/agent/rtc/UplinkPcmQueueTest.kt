@@ -124,6 +124,29 @@ class UplinkPcmQueueTest {
         ns += 7_000_000L
         queue.takeWrite().run()
         assertArrayEquals(ByteArray(960) { 2 } + ByteArray(960) { 3 }, tap.writes.single())
-        assertEquals(RealtimePcmQueue.Sample(7, 1, 0), queue.snapshot())
+        assertEquals(RealtimePcmQueue.Sample(7, 1, 0, writeMaxMs = 0, skipped = 0), queue.snapshot())
+    }
+
+    @Test
+    fun noDialingAudioOrHeldFramesCanReachTheModem() {
+        var connected = false
+        val q = UplinkPcmQueue(nowNs = { ns }, canSend = { connected }) { tap }
+        val s = q.attach()
+        repeat(201) { s.half(8) }
+        assertEquals(0, q.queuedFrames)
+        assertEquals(100, q.snapshot().skipped)
+        connected = true
+        repeat(2) { s.half(3) }
+        val old = q.takeWrite()
+        connected = false
+        s.half(4)
+        connected = true
+        old.run()
+        repeat(2) { s.half(7) }
+        q.takeWrite().run()
+        assertArrayEquals(ByteArray(1920) { 7 }, tap.writes.single())
+        assertEquals(0, q.snapshot().dropped)
+        q.detach(endSession = true)
+        assertEquals(0, q.snapshot().skipped)
     }
 }

@@ -138,6 +138,13 @@ message CallQuality {
   optional int32 remote_rtt_ms = 18; // RTCP fallback if no ICE RTT
   optional int32 stream_epoch = 19; // inbound SSRC changes reset receive deltas
   optional int32 outbound_epoch = 20; // independent send stream baseline
+  optional string phase = 21; // dialing, ringing, active, held, ended
+  optional int32 route_switches = 22; // cumulative tap changes/reopens
+  optional int32 route_switch_max_ms = 23; // longest switch so far
+  optional int32 tx_write_max_ms = 24; // peak cellular write time in this window
+  optional int32 rx_gap_ms = 25; // largest gap between captured frames in this window
+  optional int32 rx_fill_frames = 26; // cumulative 10ms digital silence fills
+  optional int32 tx_skipped = 27; // cumulative 20ms frames gated before answer / on hold
 }
 
 message SimCardStatus {

@@ -15,6 +15,7 @@ import android.media.MediaRecorder
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import com.cellbridge.agent.hardware.DeviceProfile
 import java.util.Timer
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -24,9 +25,10 @@ import kotlin.concurrent.timer
  * Strategy B (Fallback): Direct AudioDeviceInfo.TYPE_TELEPHONY device binding for customized ROM builds.
  * Routes uplink PCM frames to TYPE_TELEPHONY output, reads VOICE_DOWNLINK input, and mutes physical handset output.
  */
-class TelephonyDeviceAudioStrategy(
+class TelephonyDeviceAudioStrategy internal constructor(
     private val context: Context,
-    private val allowMixedProbe: Boolean = false
+    private val allowMixedProbe: Boolean = false,
+    private val routes: CallRouteHealth = CallRouteHealth()
 ) : CallAudioTap {
 
     private val audioManager = context.getSystemService(AudioManager::class.java)
@@ -45,7 +47,7 @@ class TelephonyDeviceAudioStrategy(
     private var downlinkRecord: AudioRecord? = null
     override val downlinkSource: Int?
         get() = downlinkRecord?.audioSource
-    private var uplinkTrack: AudioTrack? = null
+    @Volatile private var uplinkTrack: AudioTrack? = null
     private var captureThread: Thread? = null
     private val rxLock = Any()
     private val recovery = TelephonyRxRecovery()
@@ -110,8 +112,13 @@ class TelephonyDeviceAudioStrategy(
 
         val candidateRates = listOf(sampleRateHz, 16000, 48000, 32000, 8000).distinct()
         for (rate in candidateRates) {
-            if (tryStart(rate, onDownlinkFrame)) {
-                return true
+            if (tryStart(rate, onDownlinkFrame, pinnedRecognition = false)) return true
+        }
+        if (CallRoutePolicy.allowPinnedRecognition(DeviceProfile.model)) {
+            // Only after exhausting every VOICE_DOWNLINK format. A failed
+            // preferred sample rate should not cause a microphone permission op.
+            for (rate in candidateRates) {
+                if (tryStart(rate, onDownlinkFrame, pinnedRecognition = true)) return true
             }
         }
         stop()
@@ -119,7 +126,7 @@ class TelephonyDeviceAudioStrategy(
     }
 
     @SuppressLint("MissingPermission")
-    private fun tryStart(rate: Int, onDownlinkFrame: (ByteArray) -> Unit): Boolean {
+    private fun tryStart(rate: Int, onDownlinkFrame: (ByteArray) -> Unit, pinnedRecognition: Boolean): Boolean {
         return runCatching {
             val telephonyOut = audioManager
                 .getDevices(AudioManager.GET_DEVICES_OUTPUTS)
@@ -130,6 +137,9 @@ class TelephonyDeviceAudioStrategy(
                 return false
             }
 
+            // Protect before opening any fallback input or starting playback,
+            // including explicit direct mode where A did not run beforehand.
+            protectHandset()
             val frameBytes = WavPcmToolkit.frameBytesForRate(rate)
             val minPlayBuf = AudioTrack.getMinBufferSize(
                 rate,
@@ -137,7 +147,7 @@ class TelephonyDeviceAudioStrategy(
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(frameBytes * 4)
 
-            val record = openRx(rate, allowMixedProbe) ?: return false
+            val record = openRx(rate, allowMixedProbe, pinnedRecognition) ?: return false
 
             val track = try {
                 AudioTrack.Builder()
@@ -171,7 +181,7 @@ class TelephonyDeviceAudioStrategy(
             }.getOrDefault(false)
             if (!routed) {
                 releaseRx(record)
-                track.release()
+                track.stopAndRelease()
                 return false
             }
 
@@ -180,51 +190,57 @@ class TelephonyDeviceAudioStrategy(
             this.downlinkRecord = record
             this.uplinkTrack = track
             running.set(true)
-            startCapture(rate, onDownlinkFrame)
+            startCapture(rate, onDownlinkFrame, pinnedRecognition)
 
             Log.i(TAG, "Started Strategy B ($strategyName) @ ${rate}Hz src=${record.audioSource}")
             true
         }.getOrElse { err ->
+            if (running.get()) stop()
             Log.w(TAG, "Strategy B start failed @ ${rate}Hz: ${err.message}")
             false
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun openRx(rate: Int, mixedProbe: Boolean): AudioRecord? {
+    private fun openRx(rate: Int, mixedProbe: Boolean, pinnedRecognition: Boolean): AudioRecord? {
         val input = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
             .firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY }
         val bytes = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(WavPcmToolkit.frameBytesForRate(rate) * 4)
         val sources = buildList {
-            add(MediaRecorder.AudioSource.VOICE_DOWNLINK)
-            if (mixedProbe) add(MediaRecorder.AudioSource.VOICE_CALL)
-            if (input != null) add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+            if (pinnedRecognition) {
+                if (input != null) add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+            } else {
+                add(MediaRecorder.AudioSource.VOICE_DOWNLINK)
+                if (mixedProbe) add(MediaRecorder.AudioSource.VOICE_CALL)
+            }
         }
         for (source in sources) {
             val record = runCatching {
                 AudioRecord(source, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bytes)
             }.getOrNull() ?: continue
             val ready = runCatching {
-                check(record.state == AudioRecord.STATE_INITIALIZED)
+                check(record.state == AudioRecord.STATE_INITIALIZED && record.audioSource == source)
                 val pinned = input != null && runCatching { record.setPreferredDevice(input) }.getOrDefault(false)
                 if (source == MediaRecorder.AudioSource.VOICE_RECOGNITION) check(pinned)
                 record.startRecording()
                 record.recordingState == AudioRecord.RECORDSTATE_RECORDING &&
                     record.audioSource == source && record.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY
             }.getOrDefault(false)
-            if (ready) return record
+            if (ready) {
+                routes.observeInput(record.audioSessionId)
+                return record
+            }
             releaseRx(record)
         }
         return null
     }
 
     private fun releaseRx(record: AudioRecord) {
-        runCatching { record.stop() }
-        runCatching { record.release() }
+        record.stopAndRelease()
     }
 
-    private fun startCapture(rate: Int, onFrame: (ByteArray) -> Unit) {
+    private fun startCapture(rate: Int, onFrame: (ByteArray) -> Unit, pinnedRecognition: Boolean) {
         recovery.opened(SystemClock.elapsedRealtime())
         // A blocking read may never return an error. Only stop it here. The capture
         // thread owns the replacement so a read never races release during recovery.
@@ -244,7 +260,12 @@ class TelephonyDeviceAudioStrategy(
                 if (rx == null) {
                     if (!waitForRetry(recovery.nextRetryDelayMs())) break
                     // Keep the live TX, mode and handset protection unchanged.
-                    val next = runCatching { openRx(rate, mixedProbe = false) }.getOrNull() ?: continue
+                    val next = routes.repair {
+                        runCatching { openRx(rate, mixedProbe = false, pinnedRecognition = false) }.getOrNull()
+                            ?: if (pinnedRecognition) {
+                                runCatching { openRx(rate, mixedProbe = false, pinnedRecognition = true) }.getOrNull()
+                            } else null
+                    } ?: continue
                     synchronized(rxLock) {
                         if (running.get()) {
                             recovery.opened(SystemClock.elapsedRealtime())
@@ -258,7 +279,11 @@ class TelephonyDeviceAudioStrategy(
                 }
                 val n = runCatching { rx.read(frame, offset, frame.size - offset) }.getOrDefault(AudioRecord.ERROR)
                 if (!running.get()) break
-                if (n > 0) {
+                // A vendor may move a previously pinned recognition stream
+                // during a route change. Fail closed before forwarding its PCM.
+                val routeLost = pinnedRecognition && rx.audioSource == MediaRecorder.AudioSource.VOICE_RECOGNITION &&
+                    runCatching { rx.routedDevice?.type }.getOrNull() != AudioDeviceInfo.TYPE_TELEPHONY
+                if (n > 0 && !routeLost) {
                     offset += n
                     if (offset == frame.size) {
                         recovery.frameReceived(SystemClock.elapsedRealtime())
@@ -268,7 +293,7 @@ class TelephonyDeviceAudioStrategy(
                     continue
                 }
                 offset = 0
-                if (recovery.shouldReopen(n == AudioRecord.ERROR_DEAD_OBJECT, SystemClock.elapsedRealtime())) {
+                if (recovery.shouldReopen(routeLost || n == AudioRecord.ERROR_DEAD_OBJECT, SystemClock.elapsedRealtime())) {
                     synchronized(rxLock) {
                         if (running.get() && downlinkRecord === rx) {
                             Log.w(TAG, "Strategy B RX stalled (read=$n errors=$consecutiveReadErrors)")

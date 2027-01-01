@@ -1,6 +1,18 @@
 import SwiftUI
 import Charts
 
+private extension CallQualityPhase {
+    var label: String {
+        switch self {
+        case .dialing: "拨号"
+        case .ringing: "振铃"
+        case .active: "接通后"
+        case .held: "保持"
+        case .ended: "结束"
+        }
+    }
+}
+
 private enum QualityMetric: String, CaseIterable {
     case rtt = "往返", loss = "丢包", jitter = "抖动", buffer = "缓冲"
 
@@ -31,8 +43,10 @@ private struct QualityLeg {
     let peakTX: Int?
     let points: [QualityMetric: [QualityPoint]]
 
-    init(_ rows: [CallQuality], origin: Int64) {
-        summary = CallQualitySummary(samples: rows)
+    init(_ samples: [CallQuality], origin: Int64, phase: CallQualityPhase?) {
+        let selection = QualitySeries(samples, phase: phase)
+        let rows = selection.rows
+        summary = CallQualitySummary(series: selection)
         peakQueue = rows.compactMap(\.queue_ms).max()
         peakTX = rows.compactMap(\.tx_queue_ms).max()
         var series: [QualityMetric: [QualityPoint]] = [:]
@@ -42,6 +56,10 @@ private struct QualityLeg {
             var previous: CallQuality?
             var segment = 0
             for (index, row) in rows.enumerated() {
+                if selection.boundaries.contains(index) {
+                    previous = nil
+                    segment += 1
+                }
                 defer { previous = row }
                 guard let time = row.sampled_at_ms, let y = metric.value(row, previous: previous) else {
                     segment += 1
@@ -67,17 +85,20 @@ private struct QualityReport {
     let phone, gateway, fromPhone, fromGateway: QualityLeg
     let start: Int64
     let end: Int64
+    let phases: [CallQualityPhase]
     var crossNode: Bool { fromPhone.summary.latest != nil || fromGateway.summary.latest != nil }
 
-    init(_ rows: [CallQuality]) {
+    init(_ rows: [CallQuality], phase: CallQualityPhase?) {
         let groups = Dictionary(grouping: rows, by: \.source)
-        let origin = rows.first?.sampled_at_ms ?? 0
+        let available = Set(rows.compactMap(\.phase))
+        phases = CallQualityPhase.allCases.filter { available.contains($0.rawValue) }
+        let origin = rows.first { phase == nil || $0.phase == phase?.rawValue }?.sampled_at_ms ?? 0
         start = origin
-        end = rows.last?.sampled_at_ms ?? 0
-        phone = QualityLeg(groups["ios"] ?? [], origin: origin)
-        gateway = QualityLeg(groups["android"] ?? [], origin: origin)
-        fromPhone = QualityLeg(groups["relay_ios"] ?? [], origin: origin)
-        fromGateway = QualityLeg(groups["relay_android"] ?? [], origin: origin)
+        end = rows.last { phase == nil || $0.phase == phase?.rawValue }?.sampled_at_ms ?? 0
+        phone = QualityLeg(groups["ios"] ?? [], origin: origin, phase: phase)
+        gateway = QualityLeg(groups["android"] ?? [], origin: origin, phase: phase)
+        fromPhone = QualityLeg(groups["relay_ios"] ?? [], origin: origin, phase: phase)
+        fromGateway = QualityLeg(groups["relay_android"] ?? [], origin: origin, phase: phase)
     }
 }
 
@@ -88,6 +109,8 @@ struct CallQualityView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var report: QualityReport?
     @State private var metric: QualityMetric = .rtt
+    @State private var phase: CallQualityPhase?
+    @State private var rows: [CallQuality] = []
 
     var body: some View {
         NavigationStack {
@@ -105,7 +128,7 @@ struct CallQualityView: View {
                 } else {
                     ContentUnavailableView(live ? "等待媒体采样" : "暂无质量记录",
                         systemImage: "waveform.path.ecg",
-                        description: Text(live ? "建立音频连接后约每两秒更新一次。" : "仅显示此 iPhone 在通话期间保存的样本。"))
+                        description: Text(live ? "建立音频连接后约每一到两秒更新一次。" : "仅显示此 iPhone 在通话期间保存的样本。"))
                 }
             }
             .navigationTitle(live ? "实时通话质量" : "通话质量")
@@ -116,11 +139,16 @@ struct CallQualityView: View {
                 }
             }
             .task(id: callID) { await loadHistory() }
+            .onChange(of: phase) { _, selection in
+                report = QualityReport(rows, phase: selection)
+            }
         }
     }
 
     private func loadHistory() async {
-        var rows: [CallQuality] = []
+        phase = nil
+        report = nil
+        rows = []
         repeat {
             // Several sources can arrive in the same millisecond. Replace that entire
             // timestamp on the next read instead of skipping one or counting it twice.
@@ -130,7 +158,7 @@ struct CallQualityView: View {
             if !batch.isEmpty || report == nil {
                 while rows.last?.sampled_at_ms == since { rows.removeLast() }
                 rows.append(contentsOf: batch)
-                report = QualityReport(rows)
+                report = QualityReport(rows, phase: phase)
             }
             guard live else { return }
             try? await Task.sleep(for: .seconds(2))
@@ -139,6 +167,15 @@ struct CallQualityView: View {
 
     private func trend(_ report: QualityReport) -> some View {
         Section {
+            if !report.phases.isEmpty {
+                Picker("通话阶段", selection: $phase) {
+                    Text("全程").tag(nil as CallQualityPhase?)
+                    ForEach(report.phases, id: \.self) { item in
+                        Text(item.label).tag(Optional(item))
+                    }
+                }
+                .pickerStyle(.menu)
+            }
             Picker("趋势指标", selection: $metric) {
                 ForEach(QualityMetric.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
@@ -153,9 +190,11 @@ struct CallQualityView: View {
                 Text("采样跨度 \((report.end - report.start) / 1000) 秒")
             }
         } footer: {
-            Text(metric == .loss
-                 ? "曲线按相邻样本的收包与丢包增量计算。下方列出累计丢包率。"
-                 : "横轴为首次采样后的秒数，包含回铃阶段。往返时间分段测量，无法直接代表听到声音的延迟。")
+            Text(phase != nil
+                 ? "横轴从本阶段首个样本起算。首个样本用作计数基线，丢包、缓冲和排队只统计同一阶段的完整采样窗口。"
+                 : metric == .loss
+                    ? "曲线按相邻样本的收包与丢包增量计算。下方列出累计丢包率。"
+                    : "横轴为首次采样后的秒数，可能包含振铃。往返时间分段测量，无法直接代表听到声音的延迟。")
         }
     }
 
@@ -171,6 +210,13 @@ struct CallQualityView: View {
             row("丢失的包", count(a.lost), count(b.lost))
             row("平均抖动", ms(a.avgJitterMs), ms(b.avgJitterMs))
             row("平均缓冲", ms(a.avgBufferMs), ms(b.avgBufferMs))
+            row("最高缓冲", ms(a.maxBufferMs), ms(b.maxBufferMs))
+            if a.avgTargetMs != nil || b.avgTargetMs != nil {
+                row("目标缓冲", ms(a.avgTargetMs), ms(b.avgTargetMs))
+            }
+            if a.avgAcceleratedPct != nil || b.avgAcceleratedPct != nil {
+                row("加速追帧", pct(a.avgAcceleratedPct), pct(b.avgAcceleratedPct))
+            }
             row("音频补偿", pct(a.avgConcealmentPct), pct(b.avgConcealmentPct))
             row("发送端反馈丢包", pct(a.remoteLossPct), pct(b.remoteLossPct))
             path("iPhone", a.latest?.transport)
@@ -178,7 +224,7 @@ struct CallQualityView: View {
         } header: {
             Text("两端音频")
         } footer: {
-            Text("iPhone 接收对方的声音，安卓网关接收你的声音。音频补偿是接收端补齐的采样比例。发送端反馈来自相邻中继的接收报告。横线表示缺少数据。")
+            Text("iPhone 接收对方的声音，安卓网关接收你的声音。最高缓冲取各采样窗口均值中的最大值。加速追帧和音频补偿分别表示移除和补齐的采样比例。横线表示缺少数据。")
         }
     }
 
@@ -200,13 +246,32 @@ struct CallQualityView: View {
         }
     }
 
-    private func gatewayAudio(_ leg: QualityLeg) -> some View {
+    @ViewBuilder private func gatewayAudio(_ leg: QualityLeg) -> some View {
         Section("安卓音频队列") {
             tableHeader("方向", "往 iPhone", "往蜂窝")
             row("最长排队", time(leg.peakQueue), time(leg.peakTX))
             row("丢弃帧数", count(leg.summary.dropped), count(leg.summary.txDropped))
             LabeledContent("蜂窝写入异常", value: count(leg.summary.writeErrors))
                 .font(.subheadline)
+        }
+        if let latest = leg.summary.latest, latest.route_switches != nil || latest.rx_fill_frames != nil ||
+            latest.tx_skipped != nil || latest.tx_write_max_ms != nil || latest.rx_gap_ms != nil {
+            Section {
+                LabeledContent("音源切换次数", value: count(leg.summary.routeSwitches))
+                if phase == nil {
+                    LabeledContent("最长切换耗时", value: time(leg.summary.maxSwitchMs))
+                }
+                LabeledContent("原始音频最长间隔", value: time(leg.summary.maxGapMs))
+                LabeledContent("蜂窝写入最长耗时", value: time(leg.summary.maxWriteMs))
+                LabeledContent("下行补静音帧数", value: count(leg.summary.fillFrames))
+                LabeledContent("主动跳过的上行帧", value: count(leg.summary.skippedFrames))
+            } header: {
+                Text("网关音频切换")
+            } footer: {
+                Text("补静音用于保持下行节奏。接通前或保持时跳过的帧不计入队列丢弃。最长切换耗时只在全程显示。")
+            }
+            .font(.subheadline)
+            .monospacedDigit()
         }
     }
 

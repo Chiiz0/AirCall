@@ -382,6 +382,7 @@ public final class LocalBridgeStore: @unchecked Sendable {
               ["ios", "android", "relay_ios", "relay_android"].contains(sample.source) else { return }
         var safe = sample
         safe.transport = CallQuality.safeTransport(sample.transport)
+        safe.phase = sample.phase.flatMap(CallQualityPhase.init(rawValue:))?.rawValue
         guard let data = try? JSONEncoder().encode(safe) else { return }
         lock.lock()
         defer { lock.unlock() }

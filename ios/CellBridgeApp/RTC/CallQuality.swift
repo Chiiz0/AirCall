@@ -1,5 +1,20 @@
 import Foundation
 
+enum CallQualityPhase: String, CaseIterable, Sendable {
+    case dialing, ringing, active, held, ended
+
+    static func local(_ state: CallStateWire) -> Self? {
+        switch state {
+        case .dialing: .dialing
+        case .alerting, .iosRinging, .parkingForIOS, .answering: .ringing
+        case .active: .active
+        case .holding: .held
+        case .ended: .ended
+        case .idle, .unspecified: nil
+        }
+    }
+}
+
 /// One observation of one direction. The iPhone supplies the arrival time locally.
 public struct CallQuality: Codable, Equatable, Sendable {
     public var call_id: String
@@ -23,6 +38,16 @@ public struct CallQuality: Codable, Equatable, Sendable {
     public var stream_epoch: Int?
     public var outbound_epoch: Int?
     public var sampled_at_ms: Int64?
+    public var phase: String?
+    public var route_switches: Int?
+    public var route_switch_max_ms: Int?
+    public var tx_write_max_ms: Int?
+    public var rx_gap_ms: Int?
+    public var rx_fill_frames: Int?
+    public var tx_skipped: Int?
+    // Local NetEq observations. Target and actual wait can differ during catch-up.
+    public var buffer_target_ms: Int?
+    public var accelerated_pct: Double?
 
     public var effectiveRttMs: Int? { counter(rtt_ms) ?? counter(remote_rtt_ms) }
 
@@ -61,6 +86,50 @@ public struct CallQuality: Codable, Equatable, Sendable {
     }
 }
 
+/// Select one leg at a time. The first point is a baseline: a window ending
+/// just after answer also contains ringback, so it cannot describe speech alone.
+struct QualitySeries {
+    let rows: [CallQuality]
+    let boundaries: Set<Int>
+    let scoped: Bool
+
+    init(_ samples: [CallQuality], phase: CallQualityPhase? = nil) {
+        scoped = phase != nil
+        let leg = samples.filter { $0.call_id == samples.first?.call_id && $0.source == samples.first?.source }
+        guard let phase else {
+            rows = leg
+            boundaries = []
+            return
+        }
+        var selected = [CallQuality]()
+        var starts = Set<Int>()
+        var previous: Int64?
+        for var row in leg {
+            guard row.phase == phase.rawValue, let time = row.sampled_at_ms else {
+                previous = nil
+                continue
+            }
+            if previous.map({ time <= $0 || time - $0 > 5_500 }) ?? true {
+                starts.insert(selected.count)
+                row.buffer_ms = nil
+                row.buffer_target_ms = nil
+                row.accelerated_pct = nil
+                row.concealment_pct = nil
+                row.queue_ms = nil
+                row.tx_queue_ms = nil
+                row.tx_write_max_ms = nil
+                row.rx_gap_ms = nil
+            }
+            // A cumulative maximum cannot be attributed to a particular interval.
+            row.route_switch_max_ms = nil
+            selected.append(row)
+            previous = time
+        }
+        rows = selected
+        boundaries = starts
+    }
+}
+
 private func counter(_ value: Int?) -> Int? {
     guard let value, (0...Int(Int32.max)).contains(value) else { return nil }
     return value
@@ -79,12 +148,18 @@ public struct CallQualitySummary: Sendable {
     public let latest: CallQuality?
     public let lossPct, remoteLossPct: Double?
     public let avgRttMs, maxRttMs, avgJitterMs, maxJitterMs: Double?
-    public let avgBufferMs, avgConcealmentPct: Double?
+    public let avgBufferMs, maxBufferMs, avgConcealmentPct: Double?
+    public let avgTargetMs, avgAcceleratedPct: Double?
     public let received, lost, sent, remoteLost: Int?
     public let dropped, txDropped, writeErrors, rxErrors: Int?
+    public let routeSwitches, maxSwitchMs, maxWriteMs, maxGapMs, fillFrames, skippedFrames: Int?
 
     public init(samples: [CallQuality]) {
-        let rows = samples.filter { $0.call_id == samples.first?.call_id && $0.source == samples.first?.source }
+        self.init(series: QualitySeries(samples))
+    }
+
+    init(series: QualitySeries) {
+        let rows = series.rows
         latest = rows.last
         typealias Field = KeyPath<CallQuality, Int?>
         // packetsLost can decrease when a late packet arrives. Only a changed epoch
@@ -97,22 +172,31 @@ public struct CallQualitySummary: Sendable {
             else if direction == \CallQuality.packets_sent { epochKey = \.outbound_epoch }
             else { epochKey = nil }
             var sum: Int?
-            var previous: Int?
+            var completed = 0
+            var baseline: Int?
             var lastCount: Int?
             var epoch: Int?
-            for row in rows {
+            for (index, row) in rows.enumerated() {
                 let count = counter(row[keyPath: direction])
                 let nextEpoch = epochKey.flatMap { row[keyPath: $0] }
-                if (nextEpoch != nil && epoch != nil && nextEpoch != epoch) || (count.map { $0 < (lastCount ?? 0) } == true) {
-                    previous = nil
+                if series.boundaries.contains(index) || (nextEpoch != nil && epoch != nil && nextEpoch != epoch)
+                    || (count.map { $0 < (lastCount ?? 0) } == true) {
+                    completed = sum ?? 0
+                    baseline = nil
                     lastCount = nil
+                    epoch = nil
                 }
                 if let nextEpoch { epoch = nextEpoch }
                 if let count { lastCount = count }
                 if let other, counter(row[keyPath: other]) == nil { continue }
                 guard let next = counter(row[keyPath: field]) else { continue }
-                sum = (sum ?? 0) + next - (previous ?? 0)
-                previous = next
+                if series.scoped, baseline == nil {
+                    baseline = next
+                    continue
+                }
+                // Late arrivals can reduce loss below this phase's baseline.
+                // Credit them only within that portion of the stream.
+                sum = completed + max(0, next - (baseline ?? 0))
             }
             return sum
         }
@@ -134,13 +218,23 @@ public struct CallQualitySummary: Sendable {
         txDropped = total(\.tx_dropped)
         writeErrors = total(\.write_errors)
         rxErrors = total(\.rx_errors)
+        routeSwitches = total(\.route_switches)
+        fillFrames = total(\.rx_fill_frames)
+        skippedFrames = total(\.tx_skipped)
+        maxSwitchMs = rows.compactMap { counter($0.route_switch_max_ms) }.max()
+        maxWriteMs = rows.compactMap { counter($0.tx_write_max_ms) }.max()
+        maxGapMs = rows.compactMap { counter($0.rx_gap_ms) }.max()
         let rtt = rows.compactMap(\.effectiveRttMs).map(Double.init)
         let jitter = rows.compactMap { counter($0.jitter_ms) }.map(Double.init)
         avgRttMs = average(rtt)
         maxRttMs = rtt.max()
         avgJitterMs = average(jitter)
         maxJitterMs = jitter.max()
-        avgBufferMs = average(rows.compactMap { counter($0.buffer_ms) }.map(Double.init))
+        let buffer = rows.compactMap { counter($0.buffer_ms) }.map(Double.init)
+        avgBufferMs = average(buffer)
+        maxBufferMs = buffer.max()
+        avgTargetMs = average(rows.compactMap { counter($0.buffer_target_ms) }.map(Double.init))
+        avgAcceleratedPct = average(rows.compactMap(\.accelerated_pct).filter { (0...100).contains($0) })
         avgConcealmentPct = average(rows.compactMap(\.concealment_pct).filter { (0...100).contains($0) })
     }
 }
@@ -163,6 +257,8 @@ struct RTCQualityMeter {
         var totalSamples: Double?
         var bufferDelay: Double?
         var emitted: Double?
+        var targetDelay: Double?
+        var removed: Double?
     }
 
     private struct Stream {
@@ -223,6 +319,10 @@ struct RTCQualityMeter {
         result.packets_sent = counter(input.sent)
         result.remote_lost = counter(input.remoteLost)
         result.buffer_ms = milliseconds(window(\.bufferDelay, per: \.emitted))
+        result.buffer_target_ms = milliseconds(window(\.targetDelay, per: \.emitted))
+        if let ratio = window(\.removed, per: \.totalSamples), ratio <= 1 {
+            result.accelerated_pct = ratio * 100
+        }
         if let ratio = window(\.concealed, per: \.totalSamples), ratio <= 1 {
             result.concealment_pct = ratio * 100
         }

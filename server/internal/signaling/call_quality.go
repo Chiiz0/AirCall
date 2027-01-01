@@ -17,6 +17,13 @@ func validQuality(q *bridgev1.CallQuality) bool {
 		(q.Transport != nil && !qualityPath.MatchString(*q.Transport)) {
 		return false
 	}
+	if q.Phase != nil {
+		switch q.GetPhase() {
+		case "dialing", "ringing", "active", "held", "ended":
+		default:
+			return false
+		}
+	}
 	if v := q.GetConcealmentPct(); math.IsNaN(v) || v < 0 || v > 100 {
 		return false
 	}
@@ -24,6 +31,8 @@ func validQuality(q *bridgev1.CallQuality) bool {
 	return q.GetPacketsReceived() >= 0 && q.GetPacketsSent() >= 0 &&
 		q.GetRttMs() >= 0 && q.GetRemoteRttMs() >= 0 && q.GetJitterMs() >= 0 && q.GetBufferMs() >= 0 &&
 		q.GetQueueMs() >= 0 && q.GetTxQueueMs() >= 0 && q.GetDropped() >= 0 && q.GetTxDropped() >= 0 &&
+		q.GetRouteSwitches() >= 0 && q.GetRouteSwitchMaxMs() >= 0 &&
+		q.GetTxWriteMaxMs() >= 0 && q.GetRxGapMs() >= 0 && q.GetRxFillFrames() >= 0 && q.GetTxSkipped() >= 0 &&
 		q.GetWriteErrors() >= 0 && q.GetRxErrors() >= 0
 }
 
@@ -34,13 +43,13 @@ func qualityEnvelope(q *bridgev1.CallQuality) *bridgev1.Envelope {
 
 // A relay's sent counter covers the local -> peer direction. Its received counter
 // covers the reverse direction. Neither is a measurement of end-device packet loss.
-func relayQuality(id string, s peerAudioSnapshot, android bool) *bridgev1.CallQuality {
+func relayQuality(id string, s peerAudioSnapshot, android bool, phase *string) *bridgev1.CallQuality {
 	src, tx, rx := "relay_ios", s.IOSToAndroid, s.AndroidToIOS
 	if android {
 		src, tx, rx = "relay_android", rx, tx
 	}
 	q := &bridgev1.CallQuality{
-		CallId: id, Source: src, Transport: proto.String("tcp"),
+		CallId: id, Source: src, Phase: phase, Transport: proto.String("tcp"),
 		PacketsSent: proto.Int32(int32(tx.Sent)), PacketsReceived: proto.Int32(int32(rx.Received)),
 		Dropped: proto.Int32(int32(tx.Dropped)), WriteErrors: proto.Int32(int32(tx.WriteErrors)),
 		RxErrors: proto.Int32(int32(rx.InjectErrors)),
@@ -63,7 +72,7 @@ func (h *Hub) handleCallQuality(sender *peerConn, q *bridgev1.CallQuality) {
 	h.mu.Lock()
 	c := h.calls[q.CallId]
 	if c == nil || c.remoteAndroidLeg || c.androidDeviceID == "" || c.androidDeviceID != sender.deviceID ||
-		h.androidPeers[sender.id] != sender || time.Since(c.lastQualityAt) < time.Second {
+		h.androidPeers[sender.id] != sender || time.Since(c.lastQualityAt) < 750*time.Millisecond {
 		h.mu.Unlock()
 		return
 	}
@@ -82,7 +91,7 @@ func (h *Hub) handleCallQuality(sender *peerConn, q *bridgev1.CallQuality) {
 	}
 	if peer != nil && len(peer.ctrlCh) < cap(peer.ctrlCh)/2 {
 		h.sendPeerEnvelope(peer, qualityEnvelope(q), false)
-		h.sendPeerEnvelope(peer, qualityEnvelope(relayQuality(q.CallId, snapshot, true)), false)
+		h.sendPeerEnvelope(peer, qualityEnvelope(relayQuality(q.CallId, snapshot, true, q.Phase)), false)
 	}
 }
 
@@ -105,7 +114,7 @@ func (h *Hub) handlePeerQuality(q *bridgev1.CallQuality) {
 	h.mu.RUnlock()
 	h.deliverQuality(target, q)
 	if q.Source == "android" {
-		h.deliverQuality(target, relayQuality(q.CallId, snapshot, false))
+		h.deliverQuality(target, relayQuality(q.CallId, snapshot, false, q.Phase))
 	}
 }
 

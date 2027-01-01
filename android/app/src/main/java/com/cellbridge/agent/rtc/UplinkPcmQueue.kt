@@ -9,6 +9,7 @@ import java.nio.ByteOrder
 /** WebRTC's playout thread must never wait on a blocking cellular AudioTrack.write(). */
 internal class UplinkPcmQueue(
     private val nowNs: () -> Long = System::nanoTime,
+    private val canSend: () -> Boolean = { true },
     private val activeTap: () -> CallAudioTap?
 ) {
     private val ready = RealtimePcmQueue(nowNs)
@@ -16,6 +17,9 @@ internal class UplinkPcmQueue(
     private var stagedBytes = 0
     private var firstSampleNs = 0L
     private var downsampler: UplinkDownsampler? = null
+    private var skipped = 0
+    private var skippedUs = 0L
+    @Volatile private var generation = Any()
     private var stagedFor: CallAudioTap? = null
 
     @Volatile
@@ -41,7 +45,10 @@ internal class UplinkPcmQueue(
     }
 
     private fun reset(tap: CallAudioTap?, endSession: Boolean = false) {
+        generation = Any()
         ready.clear(endSession)
+        skippedUs = 0
+        if (endSession) skipped = 0
         stagedBytes = 0
         downsampler = null
         stagedFor = tap
@@ -53,6 +60,15 @@ internal class UplinkPcmQueue(
         source: AudioTrackSink, audio: ByteBuffer, bits: Int, rate: Int, channels: Int, samples: Int
     ) {
         if (source !== sink) return
+        if (!canSend()) {
+            if (stagedFor != null) reset(null)
+            if (rate > 0 && samples in 1..rate) {
+                skippedUs += samples.toLong() * 1_000_000 / rate
+                skipped += (skippedUs / 20_000).toInt()
+                skippedUs %= 20_000
+            }
+            return
+        }
         val tap = activeTap()?.takeIf { it.isRunning }
         if (tap !== stagedFor) reset(tap)
         if (tap == null || staging.isEmpty()) return
@@ -99,15 +115,20 @@ internal class UplinkPcmQueue(
 
             val frame = staging.copyOf()
             stagedBytes = 0
+            val token = generation
             ready.offer(firstSampleNs) {
                 // A worker can already have dequeued this write when the track or tap is
                 // replaced. Always write through the original tap, never a newly selected one.
-                if (source === sink && activeTap() === tap && tap.isRunning) tap.writeUplinkFrame(frame) else null
+                if (token === generation && source === sink && canSend() && activeTap() === tap && tap.isRunning) tap.writeUplinkFrame(frame) else null
             }
         }
     }
 
+    @Synchronized
+    fun flush() = reset(null)
+
     fun takeWrite(): Runnable = ready.take()
-    fun snapshot(): RealtimePcmQueue.Sample = ready.snapshot()
+    @Synchronized
+    fun snapshot(): RealtimePcmQueue.Sample = ready.snapshot().copy(skipped = skipped)
     val queuedFrames: Int get() = ready.size
 }

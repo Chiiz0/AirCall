@@ -9,8 +9,10 @@ internal class DownlinkHealth {
         // On PHB110 an out-of-band call can have working TX but permanently
         // silent RX in mode 5. Transfer to the system call mode during alerting,
         // well before answer. Preserve any real early media and manual choices.
-        fun needsEarlyDirectRoute(model: String, auto: Boolean, alerting: Boolean, silentFrames: Int): Boolean =
-            auto && model.equals("PHB110", ignoreCase = true) && alerting && silentFrames >= 100
+        fun needsEarlyDirectRoute(
+            model: String, auto: Boolean, alerting: Boolean, silentFrames: Int, hasEarlyMedia: Boolean = false
+        ): Boolean = auto && model.equals("PHB110", ignoreCase = true) &&
+            alerting && !hasEarlyMedia && silentFrames >= 25 // 500 ms without carrier audio
     }
 
     enum class Recovery { NONE, REOPEN_RX, DIRECT_RX, FALLBACK }

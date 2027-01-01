@@ -25,12 +25,12 @@ class RealtimePcmQueueTest {
         }
         repeat(2) { queue.take().run() }
         assertEquals(listOf(20_000_000L, 40_000_000L), delivered)
-        assertEquals(RealtimePcmQueue.Sample(40, 1, 1), queue.snapshot())
+        assertEquals(RealtimePcmQueue.Sample(40, 1, 1, writeMaxMs = 0), queue.snapshot())
         assertEquals(RealtimePcmQueue.Sample(null, 1, 1), queue.snapshot())
         queue.offer(ns) { true }
         ns += 4_000_000L
         queue.take().run()
-        assertEquals(RealtimePcmQueue.Sample(4, 1, 1), queue.snapshot())
+        assertEquals(RealtimePcmQueue.Sample(4, 1, 1, writeMaxMs = 0), queue.snapshot())
     }
 
     @Test
@@ -44,5 +44,14 @@ class RealtimePcmQueueTest {
         queue.take().run()
         held.run()
         assertEquals(RealtimePcmQueue.Sample(null, null, null), queue.snapshot())
+    }
+
+    @Test
+    fun slowWritesAreIndependentOfWaitTime() {
+        queue.offer(ns) { ns += 256_000_000L; true }
+        ns += 3_000_000L
+        queue.take().run()
+        assertEquals(RealtimePcmQueue.Sample(3, 0, 0, writeMaxMs = 256), queue.snapshot())
+        assertEquals(null, queue.snapshot().writeMaxMs)
     }
 }

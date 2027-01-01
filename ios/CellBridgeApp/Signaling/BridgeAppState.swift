@@ -81,6 +81,11 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     private func recordQuality(_ sample: CallQuality) {
         guard let session = callUIManager.session(for: sample.call_id), !session.isOnHold else { return }
         var stamped = sample
+        // Remote metrics carry the capture phase. A delayed packet may arrive
+        // after a transition; do not relabel it using the iPhone's current state.
+        if sample.source == "ios" {
+            stamped.phase = CallQualityPhase.local(session.state)?.rawValue
+        }
         stamped.sampled_at_ms = Int64(Date().timeIntervalSince1970 * 1000)
         qualityQueue.async { [stamped] in
             LocalBridgeStore.shared.saveCallQuality(stamped)

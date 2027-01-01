@@ -41,10 +41,12 @@ import kotlin.concurrent.thread
  * 3. Guards continuously against `Telecom` (`system_server`) re-asserting `MODE_IN_CALL` mid-call
  *    (e.g. during `STATE_DIALING -> STATE_ACTIVE`), immediately restoring `MODE_CALL_REDIRECT`.
  */
-class CallRedirectAudioStrategy(
+class CallRedirectAudioStrategy internal constructor(
     private val appContext: Context,
     private val allowInCallModeCompat: Boolean = false,
-    private val allowMixedProbe: Boolean = false
+    private val allowMixedProbe: Boolean = false,
+    private val deferUplink: Boolean = false,
+    private val routes: CallRouteHealth = CallRouteHealth()
 ) : CallAudioTap {
 
     private val audioManager = appContext.getSystemService(AudioManager::class.java)
@@ -72,6 +74,10 @@ class CallRedirectAudioStrategy(
 
     @Volatile
     private var uplinkTrack: AudioTrack? = null
+    override val isUplinkReady: Boolean
+        get() = running.get() && uplinkTrack != null
+    @Volatile var uplinkFailed = false
+        private set
 
     private var captureThread: Thread? = null
     private var modeGuardListener: AudioManager.OnModeChangedListener? = null
@@ -91,7 +97,8 @@ class CallRedirectAudioStrategy(
     val isRoutedToTelephony: Boolean
         get() = running.get() &&
             downlinkRecord?.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY &&
-            uplinkTrack?.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY
+            ((deferUplink && uplinkTrack == null) ||
+                uplinkTrack?.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY)
 
     val routedSummary: String
         get() {
@@ -225,6 +232,37 @@ class CallRedirectAudioStrategy(
         volumeGuardReceiver = null
     }
 
+    // A PHB110 call with actual carrier early media may still be on A at answer.
+    // Serialize with the mode guard and stop(), but never block Telecom signalling
+    // or restart a working RX just to start TX. A failed open triggers B recovery.
+    fun activateUplink() {
+        if (!deferUplink || uplinkTrack != null) {
+            ensureRedirectModeAndRouting()
+            return
+        }
+        modeListenerExecutor.execute {
+            synchronized(this) {
+                if (!running.get() || uplinkTrack != null) return@execute
+                runCatching {
+                    if (audioManager.mode != MODE_CALL_REDIRECT &&
+                        !commitCallRedirectMode(waitTimeoutMs = 1_000L)
+                    ) return@runCatching
+                    val rate = sampleRateHz
+                    val bytes = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(WavPcmToolkit.frameBytesForRate(rate) * 4)
+                    val tx = buildAndPlayCallRedirectTrack(rate, bytes) ?: return@runCatching
+                    if (runCatching { tx.routedDevice?.type }.getOrNull() != AudioDeviceInfo.TYPE_TELEPHONY) {
+                        tx.stopAndRelease()
+                        return@runCatching
+                    }
+                    uplinkTrack = tx
+                    Log.i(TAG, "Deferred telephony TX ready @ ${rate}Hz")
+                }.onFailure { Log.w(TAG, "Deferred telephony TX unavailable", it) }
+                uplinkFailed = uplinkTrack == null
+            }
+        }
+    }
+
     /**
      * Invoked on `Call.STATE_ACTIVE` or whenever `Telecom` steals `MODE_IN_CALL`, ensuring `MODE_CALL_REDIRECT`
      * remains committed in `audioserver` and streams remain patched to `TYPE_TELEPHONY`.
@@ -241,7 +279,7 @@ class CallRedirectAudioStrategy(
                     ) return@execute
                     if (!isRoutedToTelephony) {
                         Log.i(TAG, "Rebinding CallRedirect streams ($routedSummary)")
-                        rebindStreamsInPlace(sampleRateHz)
+                        routes.repair { rebindStreamsInPlace(sampleRateHz) }
                     }
                 }
             } catch (e: Exception) {
@@ -257,29 +295,32 @@ class CallRedirectAudioStrategy(
     @Synchronized
     fun reopenDownlink(direct: Boolean): Boolean {
         if (!running.get() || !rebuilding.compareAndSet(false, true)) return false
-        try {
-            val old = downlinkRecord
-            downlinkRecord = null
-            runCatching { old?.stop() }
-            runCatching { old?.release() }
-            // Wideband and narrowband modem paths may differ from the pre-dial
-            // 48 kHz stream. Keep the working TX and its clock throughout.
-            val rates = if (direct) listOf(sampleRateHz, 16000, 8000)
-                else listOf(16000, sampleRateHz, 32000, 8000)
-            for (rate in rates.distinct()) {
-                val next = openIsolatedRx(rate, direct) ?: continue
-                downlinkRecord = next
-                break
-            }
-            if (direct && downlinkRecord == null) {
-                downlinkRecord = openIsolatedRx(sampleRateHz, direct = false)
-            }
-            consecutiveReadErrors = 0
-            Log.i(TAG, "Reopened cellular RX (rate=${downlinkRecord?.sampleRate},direct=$direct,$routedSummary)")
-            return downlinkRecord != null
+        return try {
+            routes.repair { replaceDownlink(direct) }
         } finally {
             rebuilding.set(false)
         }
+    }
+
+    private fun replaceDownlink(direct: Boolean): Boolean {
+        val old = downlinkRecord
+        downlinkRecord = null
+        old.stopAndRelease()
+        // Wideband and narrowband modem paths may differ from the pre-dial
+        // 48 kHz stream. Keep the working TX and its clock throughout.
+        val rates = if (direct) listOf(sampleRateHz, 16000, 8000)
+            else listOf(16000, sampleRateHz, 32000, 8000)
+        for (rate in rates.distinct()) {
+            val next = openIsolatedRx(rate, direct) ?: continue
+            downlinkRecord = next
+            break
+        }
+        if (direct && downlinkRecord == null) {
+            downlinkRecord = openIsolatedRx(sampleRateHz, direct = false)
+        }
+        consecutiveReadErrors = 0
+        Log.i(TAG, "Reopened cellular RX (rate=${downlinkRecord?.sampleRate},direct=$direct,$routedSummary)")
+        return downlinkRecord != null
     }
 
     @SuppressLint("MissingPermission")
@@ -301,9 +342,11 @@ class CallRedirectAudioStrategy(
             record.recordingState == AudioRecord.RECORDSTATE_RECORDING &&
                 record.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY
         }.getOrDefault(false)
-        if (ok) return record
-        runCatching { record.stop() }
-        record.release()
+        if (ok) {
+            routes.observeInput(record.audioSessionId)
+            return record
+        }
+        record.stopAndRelease()
         return null
     }
 
@@ -322,11 +365,11 @@ class CallRedirectAudioStrategy(
         ).coerceAtLeast(frameBytes * 4)
 
         val newRec = buildAndStartCallRedirectRecord(rate, minRecBuf) ?: return
-        val newTrack = buildAndPlayCallRedirectTrack(rate, minPlayBuf)
-        if (newTrack == null || newTrack.routedDevice?.type != AudioDeviceInfo.TYPE_TELEPHONY) {
-            runCatching { newTrack?.release() }
-            runCatching { newRec.stop() }
-            newRec.release()
+        val rxOnly = deferUplink && uplinkTrack == null
+        val newTrack = if (rxOnly) null else runCatching { buildAndPlayCallRedirectTrack(rate, minPlayBuf) }.getOrNull()
+        if (!rxOnly && runCatching { newTrack?.routedDevice?.type }.getOrNull() != AudioDeviceInfo.TYPE_TELEPHONY) {
+            newTrack.stopAndRelease()
+            newRec.stopAndRelease()
             return
         }
 
@@ -336,14 +379,8 @@ class CallRedirectAudioStrategy(
         uplinkTrack = newTrack
         consecutiveReadErrors = 0
 
-        runCatching { oldRec?.stop() }
-        runCatching { oldRec?.release() }
-        runCatching {
-            oldTrack?.pause()
-            oldTrack?.flush()
-            oldTrack?.stop()
-            oldTrack?.release()
-        }
+        oldRec.stopAndRelease()
+        oldTrack.stopAndRelease()
         Log.i(TAG, "Rebound CallRedirect streams @ ${rate}Hz ($routedSummary)")
     }
 
@@ -372,47 +409,41 @@ class CallRedirectAudioStrategy(
                     commitCallRedirectMode(waitTimeoutMs = 600L)
                 }
                 val candRec = buildAndStartCallRedirectRecord(rate, minRecBuf)
-                val candTrack = if (candRec != null) buildAndPlayCallRedirectTrack(rate, minPlayBuf) else null
-                if (candRec != null && candTrack != null) {
-                    val rxTelephony = candRec.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY
-                    val txTelephony = candTrack.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY
+                val candTrack = if (candRec != null && !deferUplink) {
+                    runCatching { buildAndPlayCallRedirectTrack(rate, minPlayBuf) }.getOrNull()
+                } else null
+                val valid = runCatching {
+                    val rx = candRec?.routedDevice
+                    val rxReady = rx?.type == AudioDeviceInfo.TYPE_TELEPHONY || (attempt == 3 && rx == null && !deferUplink)
+                    val txReady = deferUplink || candTrack?.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY
+                    candRec != null && rxReady && txReady
+                }.getOrDefault(false)
+                if (valid) {
                     record = candRec
                     track = candTrack
-                    if (txTelephony && (rxTelephony || (attempt == 3 && candRec.routedDevice == null))) {
-                        break
-                    }
-                    // AudioPolicyManager hasn't finished patching TELEPHONY_RX/TX yet; wait 160ms and re-open cleanly!
-                    runCatching { candRec.stop(); candRec.release() }
-                    runCatching { candTrack.pause(); candTrack.flush(); candTrack.stop(); candTrack.release() }
-                    record = null
-                    track = null
-                    Thread.sleep(160L)
-                } else {
-                    runCatching { candRec?.stop(); candRec?.release() }
-                    runCatching { candTrack?.stop(); candTrack?.release() }
-                    if (attempt < 3) Thread.sleep(160L)
+                    break
                 }
+                // Stop errors from an invalidated stream must not prevent release.
+                candRec.stopAndRelease()
+                candTrack.stopAndRelease()
+                if (attempt < 3) Thread.sleep(160L)
             }
 
             val finalRec = record ?: return false
-            val finalTrack = track ?: run {
-                runCatching { finalRec.stop() }
-                finalRec.release()
-                return false
-            }
 
+            this.sampleRateHz = rate
+            this.downlinkRecord = finalRec
+            this.uplinkTrack = track
             if (allowInCallModeCompat) {
-                if (!audioManager.isMicrophoneMute) {
-                    runCatching {
+                runCatching {
+                    if (!audioManager.isMicrophoneMute) {
                         audioManager.isMicrophoneMute = true
                         mutedMicCompat = true
                     }
                 }
             }
 
-            this.sampleRateHz = rate
-            this.downlinkRecord = finalRec
-            this.uplinkTrack = finalTrack
+            this.uplinkFailed = false
             this.consecutiveReadErrors = 0
             this.uplinkFramesWritten.set(0L)
             running.set(true)
@@ -462,6 +493,7 @@ class CallRedirectAudioStrategy(
             Log.i(TAG, "Started Strategy A ($strategyName) @ ${rate}Hz, frameBytes=$frameBytes ($routedSummary)")
             true
         }.getOrElse { err ->
+            if (downlinkRecord != null || uplinkTrack != null) stop()
             Log.w(TAG, "Strategy A start failed @ ${rate}Hz: ${err.message}")
             false
         }
@@ -573,8 +605,9 @@ class CallRedirectAudioStrategy(
                 }.getOrDefault(false)
 
                 if (recordingOk) {
+                    routes.observeInput(record.audioSessionId)
                     if (record.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY) {
-                        runCatching { fallbackInitialized?.stop(); fallbackInitialized?.release() }
+                        fallbackInitialized.stopAndRelease()
                         return record
                     }
                     if (record.routedDevice == null && fallbackInitialized == null) {
@@ -582,9 +615,8 @@ class CallRedirectAudioStrategy(
                         continue
                     }
                 }
-                runCatching { record.stop() }
             }
-            record?.release()
+            record.stopAndRelease()
         }
         return fallbackInitialized
     }
@@ -631,12 +663,7 @@ class CallRedirectAudioStrategy(
 
                 if (playOk) {
                     if (track.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY) {
-                        runCatching {
-                            fallbackTrack?.pause()
-                            fallbackTrack?.flush()
-                            fallbackTrack?.stop()
-                            fallbackTrack?.release()
-                        }
+                        fallbackTrack.stopAndRelease()
                         return track
                     }
                     if (fallbackTrack == null) {
@@ -644,9 +671,8 @@ class CallRedirectAudioStrategy(
                         continue
                     }
                 }
-                runCatching { track.stop() }
             }
-            track?.release()
+            track.stopAndRelease()
         }
         return fallbackTrack
     }

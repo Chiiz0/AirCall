@@ -965,29 +965,36 @@ func (*Envelope_CallQuality) isEnvelope_Payload() {}
 // Per-call observations only. Omitted fields are unavailable, never inferred zeros.
 // Counts accumulate from stream start. Timing and ratios describe the latest sample window.
 type CallQuality struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	CallId          string                 `protobuf:"bytes,1,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
-	Source          string                 `protobuf:"bytes,2,opt,name=source,proto3" json:"source,omitempty"`                   // ios, android, relay_ios or relay_android (sender of that direction)
-	Transport       *string                `protobuf:"bytes,3,opt,name=transport,proto3,oneof" json:"transport,omitempty"`       // candidate types and udp/tcp only, never addresses
-	RttMs           *int32                 `protobuf:"varint,4,opt,name=rtt_ms,json=rttMs,proto3,oneof" json:"rtt_ms,omitempty"` // selected ICE pair, or peer trunk ping for relay
-	JitterMs        *int32                 `protobuf:"varint,5,opt,name=jitter_ms,json=jitterMs,proto3,oneof" json:"jitter_ms,omitempty"`
-	PacketsReceived *int32                 `protobuf:"varint,6,opt,name=packets_received,json=packetsReceived,proto3,oneof" json:"packets_received,omitempty"`
-	PacketsLost     *int32                 `protobuf:"varint,7,opt,name=packets_lost,json=packetsLost,proto3,oneof" json:"packets_lost,omitempty"`
-	PacketsSent     *int32                 `protobuf:"varint,8,opt,name=packets_sent,json=packetsSent,proto3,oneof" json:"packets_sent,omitempty"`
-	RemoteLost      *int32                 `protobuf:"varint,9,opt,name=remote_lost,json=remoteLost,proto3,oneof" json:"remote_lost,omitempty"`
-	BufferMs        *int32                 `protobuf:"varint,10,opt,name=buffer_ms,json=bufferMs,proto3,oneof" json:"buffer_ms,omitempty"` // receiver jitter-buffer delay per emitted sample
-	ConcealmentPct  *float64               `protobuf:"fixed64,11,opt,name=concealment_pct,json=concealmentPct,proto3,oneof" json:"concealment_pct,omitempty"`
-	QueueMs         *int32                 `protobuf:"varint,12,opt,name=queue_ms,json=queueMs,proto3,oneof" json:"queue_ms,omitempty"` // peak local enqueue-to-send wait in this window
-	Dropped         *int32                 `protobuf:"varint,13,opt,name=dropped,proto3,oneof" json:"dropped,omitempty"`                // cumulative local stale/overflow discards
-	WriteErrors     *int32                 `protobuf:"varint,14,opt,name=write_errors,json=writeErrors,proto3,oneof" json:"write_errors,omitempty"`
-	TxQueueMs       *int32                 `protobuf:"varint,15,opt,name=tx_queue_ms,json=txQueueMs,proto3,oneof" json:"tx_queue_ms,omitempty"` // Android WebRTC-to-cellular queue
-	TxDropped       *int32                 `protobuf:"varint,16,opt,name=tx_dropped,json=txDropped,proto3,oneof" json:"tx_dropped,omitempty"`
-	RxErrors        *int32                 `protobuf:"varint,17,opt,name=rx_errors,json=rxErrors,proto3,oneof" json:"rx_errors,omitempty"`                // relay failed peer injections
-	RemoteRttMs     *int32                 `protobuf:"varint,18,opt,name=remote_rtt_ms,json=remoteRttMs,proto3,oneof" json:"remote_rtt_ms,omitempty"`     // RTCP fallback if no ICE RTT
-	StreamEpoch     *int32                 `protobuf:"varint,19,opt,name=stream_epoch,json=streamEpoch,proto3,oneof" json:"stream_epoch,omitempty"`       // inbound SSRC changes reset receive deltas
-	OutboundEpoch   *int32                 `protobuf:"varint,20,opt,name=outbound_epoch,json=outboundEpoch,proto3,oneof" json:"outbound_epoch,omitempty"` // independent send stream baseline
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	CallId           string                 `protobuf:"bytes,1,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
+	Source           string                 `protobuf:"bytes,2,opt,name=source,proto3" json:"source,omitempty"`                   // ios, android, relay_ios or relay_android (sender of that direction)
+	Transport        *string                `protobuf:"bytes,3,opt,name=transport,proto3,oneof" json:"transport,omitempty"`       // candidate types and udp/tcp only, never addresses
+	RttMs            *int32                 `protobuf:"varint,4,opt,name=rtt_ms,json=rttMs,proto3,oneof" json:"rtt_ms,omitempty"` // selected ICE pair, or peer trunk ping for relay
+	JitterMs         *int32                 `protobuf:"varint,5,opt,name=jitter_ms,json=jitterMs,proto3,oneof" json:"jitter_ms,omitempty"`
+	PacketsReceived  *int32                 `protobuf:"varint,6,opt,name=packets_received,json=packetsReceived,proto3,oneof" json:"packets_received,omitempty"`
+	PacketsLost      *int32                 `protobuf:"varint,7,opt,name=packets_lost,json=packetsLost,proto3,oneof" json:"packets_lost,omitempty"`
+	PacketsSent      *int32                 `protobuf:"varint,8,opt,name=packets_sent,json=packetsSent,proto3,oneof" json:"packets_sent,omitempty"`
+	RemoteLost       *int32                 `protobuf:"varint,9,opt,name=remote_lost,json=remoteLost,proto3,oneof" json:"remote_lost,omitempty"`
+	BufferMs         *int32                 `protobuf:"varint,10,opt,name=buffer_ms,json=bufferMs,proto3,oneof" json:"buffer_ms,omitempty"` // receiver jitter-buffer delay per emitted sample
+	ConcealmentPct   *float64               `protobuf:"fixed64,11,opt,name=concealment_pct,json=concealmentPct,proto3,oneof" json:"concealment_pct,omitempty"`
+	QueueMs          *int32                 `protobuf:"varint,12,opt,name=queue_ms,json=queueMs,proto3,oneof" json:"queue_ms,omitempty"` // peak local enqueue-to-send wait in this window
+	Dropped          *int32                 `protobuf:"varint,13,opt,name=dropped,proto3,oneof" json:"dropped,omitempty"`                // cumulative local stale/overflow discards
+	WriteErrors      *int32                 `protobuf:"varint,14,opt,name=write_errors,json=writeErrors,proto3,oneof" json:"write_errors,omitempty"`
+	TxQueueMs        *int32                 `protobuf:"varint,15,opt,name=tx_queue_ms,json=txQueueMs,proto3,oneof" json:"tx_queue_ms,omitempty"` // Android WebRTC-to-cellular queue
+	TxDropped        *int32                 `protobuf:"varint,16,opt,name=tx_dropped,json=txDropped,proto3,oneof" json:"tx_dropped,omitempty"`
+	RxErrors         *int32                 `protobuf:"varint,17,opt,name=rx_errors,json=rxErrors,proto3,oneof" json:"rx_errors,omitempty"`                             // relay failed peer injections
+	RemoteRttMs      *int32                 `protobuf:"varint,18,opt,name=remote_rtt_ms,json=remoteRttMs,proto3,oneof" json:"remote_rtt_ms,omitempty"`                  // RTCP fallback if no ICE RTT
+	StreamEpoch      *int32                 `protobuf:"varint,19,opt,name=stream_epoch,json=streamEpoch,proto3,oneof" json:"stream_epoch,omitempty"`                    // inbound SSRC changes reset receive deltas
+	OutboundEpoch    *int32                 `protobuf:"varint,20,opt,name=outbound_epoch,json=outboundEpoch,proto3,oneof" json:"outbound_epoch,omitempty"`              // independent send stream baseline
+	Phase            *string                `protobuf:"bytes,21,opt,name=phase,proto3,oneof" json:"phase,omitempty"`                                                    // dialing, ringing, active, held, ended
+	RouteSwitches    *int32                 `protobuf:"varint,22,opt,name=route_switches,json=routeSwitches,proto3,oneof" json:"route_switches,omitempty"`              // cumulative tap changes/reopens
+	RouteSwitchMaxMs *int32                 `protobuf:"varint,23,opt,name=route_switch_max_ms,json=routeSwitchMaxMs,proto3,oneof" json:"route_switch_max_ms,omitempty"` // longest switch so far
+	TxWriteMaxMs     *int32                 `protobuf:"varint,24,opt,name=tx_write_max_ms,json=txWriteMaxMs,proto3,oneof" json:"tx_write_max_ms,omitempty"`             // peak cellular write time in this window
+	RxGapMs          *int32                 `protobuf:"varint,25,opt,name=rx_gap_ms,json=rxGapMs,proto3,oneof" json:"rx_gap_ms,omitempty"`                              // largest gap between captured frames in this window
+	RxFillFrames     *int32                 `protobuf:"varint,26,opt,name=rx_fill_frames,json=rxFillFrames,proto3,oneof" json:"rx_fill_frames,omitempty"`               // cumulative 10ms digital silence fills
+	TxSkipped        *int32                 `protobuf:"varint,27,opt,name=tx_skipped,json=txSkipped,proto3,oneof" json:"tx_skipped,omitempty"`                          // cumulative 20ms frames gated before answer / on hold
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *CallQuality) Reset() {
@@ -1156,6 +1163,55 @@ func (x *CallQuality) GetStreamEpoch() int32 {
 func (x *CallQuality) GetOutboundEpoch() int32 {
 	if x != nil && x.OutboundEpoch != nil {
 		return *x.OutboundEpoch
+	}
+	return 0
+}
+
+func (x *CallQuality) GetPhase() string {
+	if x != nil && x.Phase != nil {
+		return *x.Phase
+	}
+	return ""
+}
+
+func (x *CallQuality) GetRouteSwitches() int32 {
+	if x != nil && x.RouteSwitches != nil {
+		return *x.RouteSwitches
+	}
+	return 0
+}
+
+func (x *CallQuality) GetRouteSwitchMaxMs() int32 {
+	if x != nil && x.RouteSwitchMaxMs != nil {
+		return *x.RouteSwitchMaxMs
+	}
+	return 0
+}
+
+func (x *CallQuality) GetTxWriteMaxMs() int32 {
+	if x != nil && x.TxWriteMaxMs != nil {
+		return *x.TxWriteMaxMs
+	}
+	return 0
+}
+
+func (x *CallQuality) GetRxGapMs() int32 {
+	if x != nil && x.RxGapMs != nil {
+		return *x.RxGapMs
+	}
+	return 0
+}
+
+func (x *CallQuality) GetRxFillFrames() int32 {
+	if x != nil && x.RxFillFrames != nil {
+		return *x.RxFillFrames
+	}
+	return 0
+}
+
+func (x *CallQuality) GetTxSkipped() int32 {
+	if x != nil && x.TxSkipped != nil {
+		return *x.TxSkipped
 	}
 	return 0
 }
@@ -3906,7 +3962,7 @@ const file_cellbridge_v1_bridge_proto_rawDesc = "" +
 	"\x16shield_lookup_response\x18$ \x01(\v2#.cellbridge.v1.ShieldLookupResponseH\x00R\x14shieldLookupResponse\x12R\n" +
 	"\x13shield_intel_report\x18% \x01(\v2 .cellbridge.v1.ShieldIntelReportH\x00R\x11shieldIntelReport\x12?\n" +
 	"\fcall_quality\x18& \x01(\v2\x1a.cellbridge.v1.CallQualityH\x00R\vcallQualityB\t\n" +
-	"\apayload\"\x81\b\n" +
+	"\apayload\"\x91\v\n" +
 	"\vCallQuality\x12\x17\n" +
 	"\acall_id\x18\x01 \x01(\tR\x06callId\x12\x16\n" +
 	"\x06source\x18\x02 \x01(\tR\x06source\x12!\n" +
@@ -3931,7 +3987,15 @@ const file_cellbridge_v1_bridge_proto_rawDesc = "" +
 	"\trx_errors\x18\x11 \x01(\x05H\x0eR\brxErrors\x88\x01\x01\x12'\n" +
 	"\rremote_rtt_ms\x18\x12 \x01(\x05H\x0fR\vremoteRttMs\x88\x01\x01\x12&\n" +
 	"\fstream_epoch\x18\x13 \x01(\x05H\x10R\vstreamEpoch\x88\x01\x01\x12*\n" +
-	"\x0eoutbound_epoch\x18\x14 \x01(\x05H\x11R\routboundEpoch\x88\x01\x01B\f\n" +
+	"\x0eoutbound_epoch\x18\x14 \x01(\x05H\x11R\routboundEpoch\x88\x01\x01\x12\x19\n" +
+	"\x05phase\x18\x15 \x01(\tH\x12R\x05phase\x88\x01\x01\x12*\n" +
+	"\x0eroute_switches\x18\x16 \x01(\x05H\x13R\rrouteSwitches\x88\x01\x01\x122\n" +
+	"\x13route_switch_max_ms\x18\x17 \x01(\x05H\x14R\x10routeSwitchMaxMs\x88\x01\x01\x12*\n" +
+	"\x0ftx_write_max_ms\x18\x18 \x01(\x05H\x15R\ftxWriteMaxMs\x88\x01\x01\x12\x1f\n" +
+	"\trx_gap_ms\x18\x19 \x01(\x05H\x16R\arxGapMs\x88\x01\x01\x12)\n" +
+	"\x0erx_fill_frames\x18\x1a \x01(\x05H\x17R\frxFillFrames\x88\x01\x01\x12\"\n" +
+	"\n" +
+	"tx_skipped\x18\x1b \x01(\x05H\x18R\ttxSkipped\x88\x01\x01B\f\n" +
 	"\n" +
 	"_transportB\t\n" +
 	"\a_rtt_msB\f\n" +
@@ -3954,7 +4018,15 @@ const file_cellbridge_v1_bridge_proto_rawDesc = "" +
 	"_rx_errorsB\x10\n" +
 	"\x0e_remote_rtt_msB\x0f\n" +
 	"\r_stream_epochB\x11\n" +
-	"\x0f_outbound_epoch\"\xdd\x02\n" +
+	"\x0f_outbound_epochB\b\n" +
+	"\x06_phaseB\x11\n" +
+	"\x0f_route_switchesB\x16\n" +
+	"\x14_route_switch_max_msB\x12\n" +
+	"\x10_tx_write_max_msB\f\n" +
+	"\n" +
+	"_rx_gap_msB\x11\n" +
+	"\x0f_rx_fill_framesB\r\n" +
+	"\v_tx_skipped\"\xdd\x02\n" +
 	"\rSimCardStatus\x12\x1d\n" +
 	"\n" +
 	"slot_index\x18\x01 \x01(\x05R\tslotIndex\x12\x15\n" +

@@ -15,8 +15,9 @@ class DownlinkHealthTest {
     }
 
     @Test fun earlyHandoffRequiresAffectedHandsetAutoAndSustainedOutOfBandRinging() {
-        assertEquals(false, DownlinkHealth.needsEarlyDirectRoute("PHB110", true, true, 99))
-        assertEquals(true, DownlinkHealth.needsEarlyDirectRoute("PHB110", true, true, 100))
+        assertEquals(false, DownlinkHealth.needsEarlyDirectRoute("PHB110", true, true, 24))
+        assertEquals(true, DownlinkHealth.needsEarlyDirectRoute("PHB110", true, true, 25))
+        assertEquals(false, DownlinkHealth.needsEarlyDirectRoute("PHB110", true, true, 250, hasEarlyMedia = true))
         assertEquals(false, DownlinkHealth.needsEarlyDirectRoute("PHB110", false, true, 150))
         assertEquals(false, DownlinkHealth.needsEarlyDirectRoute("PHB110", true, false, 150))
         assertEquals(false, DownlinkHealth.needsEarlyDirectRoute("Other", true, true, 150))

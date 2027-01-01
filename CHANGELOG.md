@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- Android digital-only WebRTC input and playout clocks, cellular TX gating before answer and on hold, and faster PHB110 route recovery.
+- Opt-in dedicated gateway mode with reversible charging and call vibration preferences, plus a guarded return to sleep after a ColorOS Telecom wake.
+- Phase-specific call quality on iPhone, with gateway write durations, capture gaps, route repairs and silence fill counters.
 - Live and historical call quality on iPhone, with per-leg WebRTC statistics, peer RTT and audio queue diagnostics. See the [measurement guide](docs/outbound-audio.md).
 - **Unified iOS Gateway Tab**: Combined live Android dual-SIM signal/battery/latency telemetry, audio routing diagnostics, CallKit / LiveCommunicationKit selector, and relay node controls into a single streamlined **Gateway (`网关`)** tab.
 - **iOS relay selection** now lists **自动优选**, **国内节点** (CN), and **国际节点** (Global). Both nodes are peers. Choosing one skips latency probes on startup and reconnect. Self-hosted nodes with no known region appear by address.

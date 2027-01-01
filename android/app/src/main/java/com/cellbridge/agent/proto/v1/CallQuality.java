@@ -23,6 +23,7 @@ public  final class CallQuality extends
     callId_ = "";
     source_ = "";
     transport_ = "";
+    phase_ = "";
   }
   private int bitField0_;
   public static final int CALL_ID_FIELD_NUMBER = 1;
@@ -941,6 +942,386 @@ public  final class CallQuality extends
   private void clearOutboundEpoch() {
     bitField0_ = (bitField0_ & ~0x00020000);
     outboundEpoch_ = 0;
+  }
+
+  public static final int PHASE_FIELD_NUMBER = 21;
+  private java.lang.String phase_;
+  /**
+   * <pre>
+   * dialing, ringing, active, held, ended
+   * </pre>
+   *
+   * <code>optional string phase = 21;</code>
+   * @return Whether the phase field is set.
+   */
+  @java.lang.Override
+  public boolean hasPhase() {
+    return ((bitField0_ & 0x00040000) != 0);
+  }
+  /**
+   * <pre>
+   * dialing, ringing, active, held, ended
+   * </pre>
+   *
+   * <code>optional string phase = 21;</code>
+   * @return The phase.
+   */
+  @java.lang.Override
+  public java.lang.String getPhase() {
+    return phase_;
+  }
+  /**
+   * <pre>
+   * dialing, ringing, active, held, ended
+   * </pre>
+   *
+   * <code>optional string phase = 21;</code>
+   * @return The bytes for phase.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString
+      getPhaseBytes() {
+    return com.google.protobuf.ByteString.copyFromUtf8(phase_);
+  }
+  /**
+   * <pre>
+   * dialing, ringing, active, held, ended
+   * </pre>
+   *
+   * <code>optional string phase = 21;</code>
+   * @param value The phase to set.
+   */
+  @java.lang.SuppressWarnings("ReturnValueIgnored")
+  private void setPhase(
+      java.lang.String value) {
+    value.getClass();  // minimal bytecode null check
+    bitField0_ |= 0x00040000;
+    phase_ = value;
+  }
+  /**
+   * <pre>
+   * dialing, ringing, active, held, ended
+   * </pre>
+   *
+   * <code>optional string phase = 21;</code>
+   */
+  private void clearPhase() {
+    bitField0_ = (bitField0_ & ~0x00040000);
+    phase_ = getDefaultInstance().getPhase();
+  }
+  /**
+   * <pre>
+   * dialing, ringing, active, held, ended
+   * </pre>
+   *
+   * <code>optional string phase = 21;</code>
+   * @param value The bytes for phase to set.
+   */
+  private void setPhaseBytes(
+      com.google.protobuf.ByteString value) {
+    checkByteStringIsUtf8(value);
+    phase_ = value.toStringUtf8();
+    bitField0_ |= 0x00040000;
+  }
+
+  public static final int ROUTE_SWITCHES_FIELD_NUMBER = 22;
+  private int routeSwitches_;
+  /**
+   * <pre>
+   * cumulative tap changes/reopens
+   * </pre>
+   *
+   * <code>optional int32 route_switches = 22;</code>
+   * @return Whether the routeSwitches field is set.
+   */
+  @java.lang.Override
+  public boolean hasRouteSwitches() {
+    return ((bitField0_ & 0x00080000) != 0);
+  }
+  /**
+   * <pre>
+   * cumulative tap changes/reopens
+   * </pre>
+   *
+   * <code>optional int32 route_switches = 22;</code>
+   * @return The routeSwitches.
+   */
+  @java.lang.Override
+  public int getRouteSwitches() {
+    return routeSwitches_;
+  }
+  /**
+   * <pre>
+   * cumulative tap changes/reopens
+   * </pre>
+   *
+   * <code>optional int32 route_switches = 22;</code>
+   * @param value The routeSwitches to set.
+   */
+  private void setRouteSwitches(int value) {
+    bitField0_ |= 0x00080000;
+    routeSwitches_ = value;
+  }
+  /**
+   * <pre>
+   * cumulative tap changes/reopens
+   * </pre>
+   *
+   * <code>optional int32 route_switches = 22;</code>
+   */
+  private void clearRouteSwitches() {
+    bitField0_ = (bitField0_ & ~0x00080000);
+    routeSwitches_ = 0;
+  }
+
+  public static final int ROUTE_SWITCH_MAX_MS_FIELD_NUMBER = 23;
+  private int routeSwitchMaxMs_;
+  /**
+   * <pre>
+   * longest switch so far
+   * </pre>
+   *
+   * <code>optional int32 route_switch_max_ms = 23;</code>
+   * @return Whether the routeSwitchMaxMs field is set.
+   */
+  @java.lang.Override
+  public boolean hasRouteSwitchMaxMs() {
+    return ((bitField0_ & 0x00100000) != 0);
+  }
+  /**
+   * <pre>
+   * longest switch so far
+   * </pre>
+   *
+   * <code>optional int32 route_switch_max_ms = 23;</code>
+   * @return The routeSwitchMaxMs.
+   */
+  @java.lang.Override
+  public int getRouteSwitchMaxMs() {
+    return routeSwitchMaxMs_;
+  }
+  /**
+   * <pre>
+   * longest switch so far
+   * </pre>
+   *
+   * <code>optional int32 route_switch_max_ms = 23;</code>
+   * @param value The routeSwitchMaxMs to set.
+   */
+  private void setRouteSwitchMaxMs(int value) {
+    bitField0_ |= 0x00100000;
+    routeSwitchMaxMs_ = value;
+  }
+  /**
+   * <pre>
+   * longest switch so far
+   * </pre>
+   *
+   * <code>optional int32 route_switch_max_ms = 23;</code>
+   */
+  private void clearRouteSwitchMaxMs() {
+    bitField0_ = (bitField0_ & ~0x00100000);
+    routeSwitchMaxMs_ = 0;
+  }
+
+  public static final int TX_WRITE_MAX_MS_FIELD_NUMBER = 24;
+  private int txWriteMaxMs_;
+  /**
+   * <pre>
+   * peak cellular write time in this window
+   * </pre>
+   *
+   * <code>optional int32 tx_write_max_ms = 24;</code>
+   * @return Whether the txWriteMaxMs field is set.
+   */
+  @java.lang.Override
+  public boolean hasTxWriteMaxMs() {
+    return ((bitField0_ & 0x00200000) != 0);
+  }
+  /**
+   * <pre>
+   * peak cellular write time in this window
+   * </pre>
+   *
+   * <code>optional int32 tx_write_max_ms = 24;</code>
+   * @return The txWriteMaxMs.
+   */
+  @java.lang.Override
+  public int getTxWriteMaxMs() {
+    return txWriteMaxMs_;
+  }
+  /**
+   * <pre>
+   * peak cellular write time in this window
+   * </pre>
+   *
+   * <code>optional int32 tx_write_max_ms = 24;</code>
+   * @param value The txWriteMaxMs to set.
+   */
+  private void setTxWriteMaxMs(int value) {
+    bitField0_ |= 0x00200000;
+    txWriteMaxMs_ = value;
+  }
+  /**
+   * <pre>
+   * peak cellular write time in this window
+   * </pre>
+   *
+   * <code>optional int32 tx_write_max_ms = 24;</code>
+   */
+  private void clearTxWriteMaxMs() {
+    bitField0_ = (bitField0_ & ~0x00200000);
+    txWriteMaxMs_ = 0;
+  }
+
+  public static final int RX_GAP_MS_FIELD_NUMBER = 25;
+  private int rxGapMs_;
+  /**
+   * <pre>
+   * largest gap between captured frames in this window
+   * </pre>
+   *
+   * <code>optional int32 rx_gap_ms = 25;</code>
+   * @return Whether the rxGapMs field is set.
+   */
+  @java.lang.Override
+  public boolean hasRxGapMs() {
+    return ((bitField0_ & 0x00400000) != 0);
+  }
+  /**
+   * <pre>
+   * largest gap between captured frames in this window
+   * </pre>
+   *
+   * <code>optional int32 rx_gap_ms = 25;</code>
+   * @return The rxGapMs.
+   */
+  @java.lang.Override
+  public int getRxGapMs() {
+    return rxGapMs_;
+  }
+  /**
+   * <pre>
+   * largest gap between captured frames in this window
+   * </pre>
+   *
+   * <code>optional int32 rx_gap_ms = 25;</code>
+   * @param value The rxGapMs to set.
+   */
+  private void setRxGapMs(int value) {
+    bitField0_ |= 0x00400000;
+    rxGapMs_ = value;
+  }
+  /**
+   * <pre>
+   * largest gap between captured frames in this window
+   * </pre>
+   *
+   * <code>optional int32 rx_gap_ms = 25;</code>
+   */
+  private void clearRxGapMs() {
+    bitField0_ = (bitField0_ & ~0x00400000);
+    rxGapMs_ = 0;
+  }
+
+  public static final int RX_FILL_FRAMES_FIELD_NUMBER = 26;
+  private int rxFillFrames_;
+  /**
+   * <pre>
+   * cumulative 10ms digital silence fills
+   * </pre>
+   *
+   * <code>optional int32 rx_fill_frames = 26;</code>
+   * @return Whether the rxFillFrames field is set.
+   */
+  @java.lang.Override
+  public boolean hasRxFillFrames() {
+    return ((bitField0_ & 0x00800000) != 0);
+  }
+  /**
+   * <pre>
+   * cumulative 10ms digital silence fills
+   * </pre>
+   *
+   * <code>optional int32 rx_fill_frames = 26;</code>
+   * @return The rxFillFrames.
+   */
+  @java.lang.Override
+  public int getRxFillFrames() {
+    return rxFillFrames_;
+  }
+  /**
+   * <pre>
+   * cumulative 10ms digital silence fills
+   * </pre>
+   *
+   * <code>optional int32 rx_fill_frames = 26;</code>
+   * @param value The rxFillFrames to set.
+   */
+  private void setRxFillFrames(int value) {
+    bitField0_ |= 0x00800000;
+    rxFillFrames_ = value;
+  }
+  /**
+   * <pre>
+   * cumulative 10ms digital silence fills
+   * </pre>
+   *
+   * <code>optional int32 rx_fill_frames = 26;</code>
+   */
+  private void clearRxFillFrames() {
+    bitField0_ = (bitField0_ & ~0x00800000);
+    rxFillFrames_ = 0;
+  }
+
+  public static final int TX_SKIPPED_FIELD_NUMBER = 27;
+  private int txSkipped_;
+  /**
+   * <pre>
+   * cumulative 20ms frames gated before answer / on hold
+   * </pre>
+   *
+   * <code>optional int32 tx_skipped = 27;</code>
+   * @return Whether the txSkipped field is set.
+   */
+  @java.lang.Override
+  public boolean hasTxSkipped() {
+    return ((bitField0_ & 0x01000000) != 0);
+  }
+  /**
+   * <pre>
+   * cumulative 20ms frames gated before answer / on hold
+   * </pre>
+   *
+   * <code>optional int32 tx_skipped = 27;</code>
+   * @return The txSkipped.
+   */
+  @java.lang.Override
+  public int getTxSkipped() {
+    return txSkipped_;
+  }
+  /**
+   * <pre>
+   * cumulative 20ms frames gated before answer / on hold
+   * </pre>
+   *
+   * <code>optional int32 tx_skipped = 27;</code>
+   * @param value The txSkipped to set.
+   */
+  private void setTxSkipped(int value) {
+    bitField0_ |= 0x01000000;
+    txSkipped_ = value;
+  }
+  /**
+   * <pre>
+   * cumulative 20ms frames gated before answer / on hold
+   * </pre>
+   *
+   * <code>optional int32 tx_skipped = 27;</code>
+   */
+  private void clearTxSkipped() {
+    bitField0_ = (bitField0_ & ~0x01000000);
+    txSkipped_ = 0;
   }
 
   public static com.cellbridge.agent.proto.v1.CallQuality parseFrom(
@@ -2000,6 +2381,399 @@ public  final class CallQuality extends
       return this;
     }
 
+    /**
+     * <pre>
+     * dialing, ringing, active, held, ended
+     * </pre>
+     *
+     * <code>optional string phase = 21;</code>
+     * @return Whether the phase field is set.
+     */
+    @java.lang.Override
+    public boolean hasPhase() {
+      return instance.hasPhase();
+    }
+    /**
+     * <pre>
+     * dialing, ringing, active, held, ended
+     * </pre>
+     *
+     * <code>optional string phase = 21;</code>
+     * @return The phase.
+     */
+    @java.lang.Override
+    public java.lang.String getPhase() {
+      return instance.getPhase();
+    }
+    /**
+     * <pre>
+     * dialing, ringing, active, held, ended
+     * </pre>
+     *
+     * <code>optional string phase = 21;</code>
+     * @return The bytes for phase.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getPhaseBytes() {
+      return instance.getPhaseBytes();
+    }
+    /**
+     * <pre>
+     * dialing, ringing, active, held, ended
+     * </pre>
+     *
+     * <code>optional string phase = 21;</code>
+     * @param value The phase to set.
+     * @return This builder for chaining.
+     */
+    public Builder setPhase(
+        java.lang.String value) {
+      copyOnWrite();
+      instance.setPhase(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * dialing, ringing, active, held, ended
+     * </pre>
+     *
+     * <code>optional string phase = 21;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearPhase() {
+      copyOnWrite();
+      instance.clearPhase();
+      return this;
+    }
+    /**
+     * <pre>
+     * dialing, ringing, active, held, ended
+     * </pre>
+     *
+     * <code>optional string phase = 21;</code>
+     * @param value The bytes for phase to set.
+     * @return This builder for chaining.
+     */
+    public Builder setPhaseBytes(
+        com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setPhaseBytes(value);
+      return this;
+    }
+
+    /**
+     * <pre>
+     * cumulative tap changes/reopens
+     * </pre>
+     *
+     * <code>optional int32 route_switches = 22;</code>
+     * @return Whether the routeSwitches field is set.
+     */
+    @java.lang.Override
+    public boolean hasRouteSwitches() {
+      return instance.hasRouteSwitches();
+    }
+    /**
+     * <pre>
+     * cumulative tap changes/reopens
+     * </pre>
+     *
+     * <code>optional int32 route_switches = 22;</code>
+     * @return The routeSwitches.
+     */
+    @java.lang.Override
+    public int getRouteSwitches() {
+      return instance.getRouteSwitches();
+    }
+    /**
+     * <pre>
+     * cumulative tap changes/reopens
+     * </pre>
+     *
+     * <code>optional int32 route_switches = 22;</code>
+     * @param value The routeSwitches to set.
+     * @return This builder for chaining.
+     */
+    public Builder setRouteSwitches(int value) {
+      copyOnWrite();
+      instance.setRouteSwitches(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * cumulative tap changes/reopens
+     * </pre>
+     *
+     * <code>optional int32 route_switches = 22;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearRouteSwitches() {
+      copyOnWrite();
+      instance.clearRouteSwitches();
+      return this;
+    }
+
+    /**
+     * <pre>
+     * longest switch so far
+     * </pre>
+     *
+     * <code>optional int32 route_switch_max_ms = 23;</code>
+     * @return Whether the routeSwitchMaxMs field is set.
+     */
+    @java.lang.Override
+    public boolean hasRouteSwitchMaxMs() {
+      return instance.hasRouteSwitchMaxMs();
+    }
+    /**
+     * <pre>
+     * longest switch so far
+     * </pre>
+     *
+     * <code>optional int32 route_switch_max_ms = 23;</code>
+     * @return The routeSwitchMaxMs.
+     */
+    @java.lang.Override
+    public int getRouteSwitchMaxMs() {
+      return instance.getRouteSwitchMaxMs();
+    }
+    /**
+     * <pre>
+     * longest switch so far
+     * </pre>
+     *
+     * <code>optional int32 route_switch_max_ms = 23;</code>
+     * @param value The routeSwitchMaxMs to set.
+     * @return This builder for chaining.
+     */
+    public Builder setRouteSwitchMaxMs(int value) {
+      copyOnWrite();
+      instance.setRouteSwitchMaxMs(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * longest switch so far
+     * </pre>
+     *
+     * <code>optional int32 route_switch_max_ms = 23;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearRouteSwitchMaxMs() {
+      copyOnWrite();
+      instance.clearRouteSwitchMaxMs();
+      return this;
+    }
+
+    /**
+     * <pre>
+     * peak cellular write time in this window
+     * </pre>
+     *
+     * <code>optional int32 tx_write_max_ms = 24;</code>
+     * @return Whether the txWriteMaxMs field is set.
+     */
+    @java.lang.Override
+    public boolean hasTxWriteMaxMs() {
+      return instance.hasTxWriteMaxMs();
+    }
+    /**
+     * <pre>
+     * peak cellular write time in this window
+     * </pre>
+     *
+     * <code>optional int32 tx_write_max_ms = 24;</code>
+     * @return The txWriteMaxMs.
+     */
+    @java.lang.Override
+    public int getTxWriteMaxMs() {
+      return instance.getTxWriteMaxMs();
+    }
+    /**
+     * <pre>
+     * peak cellular write time in this window
+     * </pre>
+     *
+     * <code>optional int32 tx_write_max_ms = 24;</code>
+     * @param value The txWriteMaxMs to set.
+     * @return This builder for chaining.
+     */
+    public Builder setTxWriteMaxMs(int value) {
+      copyOnWrite();
+      instance.setTxWriteMaxMs(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * peak cellular write time in this window
+     * </pre>
+     *
+     * <code>optional int32 tx_write_max_ms = 24;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearTxWriteMaxMs() {
+      copyOnWrite();
+      instance.clearTxWriteMaxMs();
+      return this;
+    }
+
+    /**
+     * <pre>
+     * largest gap between captured frames in this window
+     * </pre>
+     *
+     * <code>optional int32 rx_gap_ms = 25;</code>
+     * @return Whether the rxGapMs field is set.
+     */
+    @java.lang.Override
+    public boolean hasRxGapMs() {
+      return instance.hasRxGapMs();
+    }
+    /**
+     * <pre>
+     * largest gap between captured frames in this window
+     * </pre>
+     *
+     * <code>optional int32 rx_gap_ms = 25;</code>
+     * @return The rxGapMs.
+     */
+    @java.lang.Override
+    public int getRxGapMs() {
+      return instance.getRxGapMs();
+    }
+    /**
+     * <pre>
+     * largest gap between captured frames in this window
+     * </pre>
+     *
+     * <code>optional int32 rx_gap_ms = 25;</code>
+     * @param value The rxGapMs to set.
+     * @return This builder for chaining.
+     */
+    public Builder setRxGapMs(int value) {
+      copyOnWrite();
+      instance.setRxGapMs(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * largest gap between captured frames in this window
+     * </pre>
+     *
+     * <code>optional int32 rx_gap_ms = 25;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearRxGapMs() {
+      copyOnWrite();
+      instance.clearRxGapMs();
+      return this;
+    }
+
+    /**
+     * <pre>
+     * cumulative 10ms digital silence fills
+     * </pre>
+     *
+     * <code>optional int32 rx_fill_frames = 26;</code>
+     * @return Whether the rxFillFrames field is set.
+     */
+    @java.lang.Override
+    public boolean hasRxFillFrames() {
+      return instance.hasRxFillFrames();
+    }
+    /**
+     * <pre>
+     * cumulative 10ms digital silence fills
+     * </pre>
+     *
+     * <code>optional int32 rx_fill_frames = 26;</code>
+     * @return The rxFillFrames.
+     */
+    @java.lang.Override
+    public int getRxFillFrames() {
+      return instance.getRxFillFrames();
+    }
+    /**
+     * <pre>
+     * cumulative 10ms digital silence fills
+     * </pre>
+     *
+     * <code>optional int32 rx_fill_frames = 26;</code>
+     * @param value The rxFillFrames to set.
+     * @return This builder for chaining.
+     */
+    public Builder setRxFillFrames(int value) {
+      copyOnWrite();
+      instance.setRxFillFrames(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * cumulative 10ms digital silence fills
+     * </pre>
+     *
+     * <code>optional int32 rx_fill_frames = 26;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearRxFillFrames() {
+      copyOnWrite();
+      instance.clearRxFillFrames();
+      return this;
+    }
+
+    /**
+     * <pre>
+     * cumulative 20ms frames gated before answer / on hold
+     * </pre>
+     *
+     * <code>optional int32 tx_skipped = 27;</code>
+     * @return Whether the txSkipped field is set.
+     */
+    @java.lang.Override
+    public boolean hasTxSkipped() {
+      return instance.hasTxSkipped();
+    }
+    /**
+     * <pre>
+     * cumulative 20ms frames gated before answer / on hold
+     * </pre>
+     *
+     * <code>optional int32 tx_skipped = 27;</code>
+     * @return The txSkipped.
+     */
+    @java.lang.Override
+    public int getTxSkipped() {
+      return instance.getTxSkipped();
+    }
+    /**
+     * <pre>
+     * cumulative 20ms frames gated before answer / on hold
+     * </pre>
+     *
+     * <code>optional int32 tx_skipped = 27;</code>
+     * @param value The txSkipped to set.
+     * @return This builder for chaining.
+     */
+    public Builder setTxSkipped(int value) {
+      copyOnWrite();
+      instance.setTxSkipped(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * cumulative 20ms frames gated before answer / on hold
+     * </pre>
+     *
+     * <code>optional int32 tx_skipped = 27;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearTxSkipped() {
+      copyOnWrite();
+      instance.clearTxSkipped();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:cellbridge.v1.CallQuality)
   }
   @java.lang.Override
@@ -2037,13 +2811,21 @@ public  final class CallQuality extends
             "remoteRttMs_",
             "streamEpoch_",
             "outboundEpoch_",
+            "phase_",
+            "routeSwitches_",
+            "routeSwitchMaxMs_",
+            "txWriteMaxMs_",
+            "rxGapMs_",
+            "rxFillFrames_",
+            "txSkipped_",
           };
           java.lang.String info =
-              "\u0000\u0014\u0000\u0001\u0001\u0014\u0014\u0000\u0000\u0000\u0001\u0208\u0002\u0208" +
+              "\u0000\u001b\u0000\u0001\u0001\u001b\u001b\u0000\u0000\u0000\u0001\u0208\u0002\u0208" +
               "\u0003\u1208\u0000\u0004\u1004\u0001\u0005\u1004\u0002\u0006\u1004\u0003\u0007\u1004" +
               "\u0004\b\u1004\u0005\t\u1004\u0006\n\u1004\u0007\u000b\u1000\b\f\u1004\t\r\u1004" +
               "\n\u000e\u1004\u000b\u000f\u1004\f\u0010\u1004\r\u0011\u1004\u000e\u0012\u1004\u000f" +
-              "\u0013\u1004\u0010\u0014\u1004\u0011";
+              "\u0013\u1004\u0010\u0014\u1004\u0011\u0015\u1208\u0012\u0016\u1004\u0013\u0017\u1004" +
+              "\u0014\u0018\u1004\u0015\u0019\u1004\u0016\u001a\u1004\u0017\u001b\u1004\u0018";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

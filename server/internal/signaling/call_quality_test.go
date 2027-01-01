@@ -21,6 +21,9 @@ func TestCallQualityIsPrivateAndBestEffort(t *testing.T) {
 	call := &activeCall{callID: "test", iosDeviceID: phone.deviceID, androidDeviceID: android.deviceID}
 	h.calls[call.callID] = call
 	rejected := []*bridgev1.CallQuality{
+		{CallId: "test", Source: "android", Phase: proto.String("extra sensitive text")},
+		{CallId: "test", Source: "android", RxGapMs: proto.Int32(-1)},
+		{CallId: "test", Source: "android", TxSkipped: proto.Int32(-1)},
 		{CallId: "stale", Source: "android"},
 		{CallId: "test", Source: "relay_android"},
 		{CallId: "test", Source: "android", Transport: proto.String("host/udp->192.0.2.1")},
@@ -57,7 +60,7 @@ func TestCallQualityIsPrivateAndBestEffort(t *testing.T) {
 func TestRelayQualityDirections(t *testing.T) {
 	s := peerAudioSnapshot{AndroidToIOS: peerAudioDirectionSnapshot{Sent: 92, Dropped: 3, WindowQueueMs: 4},
 		IOSToAndroid: peerAudioDirectionSnapshot{Received: 101, InjectErrors: 2}}
-	q := relayQuality("test", s, true)
+	q := relayQuality("test", s, true, nil)
 	if q.GetPacketsSent() != 92 || q.GetPacketsReceived() != 101 || q.GetQueueMs() != 4 || q.GetRxErrors() != 2 || q.GetDropped() != 3 || q.RttMs != nil || q.PacketsLost != nil {
 		t.Fatalf("mixed send and receive counters: %v", q)
 	}

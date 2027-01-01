@@ -83,6 +83,10 @@ internal class CallQualitySampler(private val callId: String) {
         txQueue.peakMs?.let(result::setTxQueueMs)
         txQueue.dropped?.let(result::setTxDropped)
         txQueue.writeErrors?.let(result::setWriteErrors)
+        txQueue.writeMaxMs?.let(result::setTxWriteMaxMs)
+        txQueue.skipped?.let(result::setTxSkipped)
+        rxQueue.gapMs?.let(result::setRxGapMs)
+        rxQueue.fillFrames?.let(result::setRxFillFrames)
         if (!result.hasPacketsReceived() && !result.hasPacketsSent() && !result.hasRttMs() &&
             !result.hasRemoteRttMs() && !result.hasJitterMs() && !result.hasTransport() &&
             !result.hasPacketsLost() && !result.hasRemoteLost() &&

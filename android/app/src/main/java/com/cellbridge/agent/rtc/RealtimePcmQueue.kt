@@ -35,7 +35,7 @@ internal class RealtimePcmQueue(private val nowNs: () -> Long = System::nanoTime
                 return@Runnable
             }
             owner.waited(start - enqueuedNs)
-            write(enqueuedNs)?.let { owner.wrote(it) }
+            write(enqueuedNs)?.let { owner.wrote(it, nowNs() - start) }
         }
         if (!ready.offer(frame)) {
             if (ready.poll() != null) owner.discard()
@@ -43,26 +43,34 @@ internal class RealtimePcmQueue(private val nowNs: () -> Long = System::nanoTime
         }
     }
 
-    data class Sample(val peakMs: Int?, val dropped: Int?, val writeErrors: Int?)
+    data class Sample(
+        val peakMs: Int?, val dropped: Int?, val writeErrors: Int?,
+        val writeMaxMs: Int? = null, val skipped: Int? = null,
+        val gapMs: Int? = null, val fillFrames: Int? = null
+    )
 
     // Swapped at teardown so even a blocked write can only update its own call.
     private class Counters {
         private var peakNs = -1L
         private var discarded: Int? = null
         private var errors: Int? = null
+        private var writeMaxNs = -1L
 
         @Synchronized fun discard() { discarded = (discarded ?: 0) + 1 }
         @Synchronized fun waited(ns: Long) {
             peakNs = maxOf(peakNs, ns)
             if (discarded == null) discarded = 0
         }
-        @Synchronized fun wrote(ok: Boolean) {
+        @Synchronized fun wrote(ok: Boolean, durationNs: Long) {
+            writeMaxNs = maxOf(writeMaxNs, durationNs)
             errors = (errors ?: 0) + if (ok) 0 else 1
         }
         @Synchronized fun snapshot(): Sample {
             val ms = peakNs.takeIf { it >= 0 }?.let { ((it + 500_000L) / 1_000_000L).toInt() }
             peakNs = -1L
-            return Sample(ms, discarded, errors)
+            val writeMs = writeMaxNs.takeIf { it >= 0 }?.let { ((it + 500_000L) / 1_000_000L).toInt() }
+            writeMaxNs = -1
+            return Sample(ms, discarded, errors, writeMs)
         }
     }
 }

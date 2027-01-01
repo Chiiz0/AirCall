@@ -13,7 +13,7 @@
 | **3. 服务端零转码中继** | Go 服务端为 iOS 与 Android 两腿分别协商 SDP 与 ICE（跨节点联邦时由网关所在节点生成网关侧 Offer）；`pion/webrtc` 从接收轨读取 `48 kHz` Opus RTP 后直接零拷贝写入对端发送轨，无需等待蜂窝侧接通即可透传早期媒体。 | [handleCallDial](../server/internal/signaling/hub.go) · [handlePeerCallDial](../server/internal/signaling/federation.go) · [pumpRTP](../server/internal/media/bridge.go) |
 | **4. 网关预置路由与拨号** | 安卓网关校验当前无活跃/保持通话且媒体配置有效，建立 WebRTC 会话，**预先启动数字通话音频引擎与系统回铃音虚拟路由**，最后调用 `TelecomManager.placeCall`；指定 SIM 卡不可用时直接报错绝不误拨另一张卡。 | [BridgeForegroundService](../android/app/src/main/java/com/cellbridge/agent/service/BridgeForegroundService.kt) · [DualSimTelecomController](../android/app/src/main/java/com/cellbridge/agent/telecom/DualSimTelecomController.kt) |
 | **5. 振铃与回铃隔离** | Telecom `STATE_DIALING` 映射为 `ALERTING`。有运营商早期媒体（彩铃/语音提示）时直接转发原音；若连续 20 帧（约 400 ms）静音，网关合成标准 `450 Hz`（响 1 秒、停 4 秒）数字回铃音仅送入 WebRTC，同时将安卓系统自身提示音导向不外放的虚拟设备。 | [AdaptiveCallAudioEngine](../android/app/src/main/java/com/cellbridge/agent/audio/AdaptiveCallAudioEngine.kt) · [TelecomRingbackRoute](../android/app/src/main/java/com/cellbridge/agent/audio/TelecomRingbackRoute.kt) |
-| **6. 接通与下行健康巡检** | `STATE_ACTIVE` 立即停止合成回铃音、释放临时提示音策略并复核数字通话路由；仅基于接通后的原始蜂窝下行帧判定信号健康度并执行无感恢复；iOS 端开始计时并保持用户预设的静音/免提状态。 | [CallRedirectAudioStrategy](../android/app/src/main/java/com/cellbridge/agent/audio/CallRedirectAudioStrategy.kt) · [DownlinkHealth](../android/app/src/main/java/com/cellbridge/agent/audio/DownlinkHealth.kt) |
+| **6. 接通与下行健康巡检** | `STATE_ACTIVE` 立即停止合成回铃音并复核数字通话路由，PHB110 将提示音隔离保留到挂断，其他机型接通时释放；仅基于接通后的原始蜂窝下行帧判定信号健康度并执行无感恢复；iOS 端开始计时并保持用户预设的静音/免提状态。 | [CallRedirectAudioStrategy](../android/app/src/main/java/com/cellbridge/agent/audio/CallRedirectAudioStrategy.kt) · [DownlinkHealth](../android/app/src/main/java/com/cellbridge/agent/audio/DownlinkHealth.kt) |
 | **7. 挂断与状态清理** | Telecom 系统回调与远端挂断信令在同一串行队列执行，按 `call_id` 精确回收对应的媒体连接、音频模式与唤醒锁；若远程挂断早于 `onCallAdded` 到达则预先登记取消标记，忽略无归属的残留通话恢复事件。 | [BridgeInCallService](../android/app/src/main/java/com/cellbridge/agent/telecom/BridgeInCallService.kt) · [SignalingClient](../android/app/src/main/java/com/cellbridge/agent/signaling/SignalingClient.kt) |
 
 ### 双向数字媒体流水线
@@ -21,7 +21,7 @@
 - **下行（对方语音 → iPhone）**：
   蜂窝基带 RX → `VOICE_DOWNLINK` 数字捕获 → 单声道 `PCM_16BIT`（每帧 `20 ms`） → 若采样率非 `48 kHz` 自动重采样至 `48 kHz` → 每帧拆分为两个 `10 ms` 块送入 Android WebRTC JNI 录音入口 → Opus RTP（`FEC + DTX`） → Go 中继零拷贝转发 → iPhone 解码输出至系统听筒、扬声器或蓝牙耳机。
 - **上行（iPhone 话筒 → 对方）**：
-  iPhone 麦克风 → Opus RTP → Go 中继零拷贝转发 → Android `AudioTrackSink` → 混成单声道并经**连续低通抗混叠滤波**降采样适配蜂窝采样率（`48 / 32 / 16 / 8 kHz`） → 拼装为 `20 ms` 帧由独立高优先级线程写入蜂窝基带 TX。安卓网关本机的默认 WebRTC 扬声器与实体麦克风全程保持静音与解绑。
+  iPhone 麦克风 → Opus RTP → Go 中继零拷贝转发 → Android `AudioTrackSink` → 混成单声道并经**连续低通抗混叠滤波**降采样适配蜂窝采样率（`48 / 32 / 16 / 8 kHz`） → 拼装为 `20 ms` 帧由独立高优先级线程写入蜂窝基带 TX。WebRTC 数字模块不创建本机麦克风或扬声器。只有接通后才向蜂窝侧写入，保持通话时清空待处理的帧。
 
 核心实现详见 [WebRtcBridgeEngine.kt](../android/app/src/main/java/com/cellbridge/agent/rtc/WebRtcBridgeEngine.kt)、[UplinkDownsampler.kt](../android/app/src/main/java/com/cellbridge/agent/rtc/UplinkDownsampler.kt) 与 [WebRTCClient.swift](../ios/CellBridgeApp/RTC/WebRTCClient.swift)。
 
@@ -36,7 +36,7 @@
 ### 2.2 `MODE_CALL_REDIRECT` 与 `TYPE_TELEPHONY` 的跨通话差异与无感热切
 - **现象**：实测部分 AudioReach 机型（如一加 11 `PHB110`，Android 16）在模式 5（`MODE_CALL_REDIRECT`）下拨打运营商自动语音热线可正常采集 `VOICE_DOWNLINK`，但普通双人语音通话接通后独立下行可能持续返回全零静音帧；且 Telecom 会在拨号过程中将音频模式改回 `MODE_IN_CALL`。
 - **分级热切策略**：
-  - **特定已知机型（如 `PHB110` 自动模式）**：拨号等待期间若连续 100 帧（约 2 秒）无运营商早期媒体音频，提前在接通前先锁定物理听筒与麦克风静音，释放模式 5 并直绑 `MODE_IN_CALL + TYPE_TELEPHONY`；若极速接通，首次有效信号前连续 50 帧近零同样立即触发直连，并在接通后的 `600 ms` 窗口内每 `20 ms` 复核静音状态，消除 Telecom 恢复通话音量带来的短暂声学回声窗口。
+  - **特定已知机型（如 `PHB110` 自动模式）**：拨号等待期间若从未收到运营商早期媒体且连续 25 帧（约 500 ms）静音，提前在接通前先锁定物理听筒与麦克风静音，释放模式 5 并直绑 `MODE_IN_CALL + TYPE_TELEPHONY`；若极速接通，首次有效信号前连续 50 帧近零同样立即触发直连，并在接通后的 `600 ms` 窗口内每 `20 ms` 复核静音状态，消除 Telecom 恢复通话音量带来的短暂声学回声窗口。
   - **通用机型默认策略**：优先保留标准 `MODE_CALL_REDIRECT`；接通后若持续 75 帧静音先尝试按 `16 kHz` 重开独立下行，再过 75 帧尝试单独直绑 RX，连续 200 帧仍无信号则切换整条链路至 `TYPE_TELEPHONY` 直连。出现有效语音后的正常说话停顿绝不误触发切换。
   - **严禁实时混入 `VOICE_CALL` 混合源**：`VOICE_CALL` 音源会混入 iPhone 注入的上行语音，导致用户听到自己的数字回声并误判下行已恢复；实时桥接已严格排除混合源（仅独立 Phase 0 硬件探测允许测试）。
 
@@ -45,7 +45,7 @@
 - **上行低通抗混叠降采样 (`UplinkDownsampler`)**：`48 kHz` 直通不加额外滤波；当蜂窝侧协商为 `32 / 16 / 8 kHz` 时启用连续状态低通滤波器（群延迟 `<= 1.5 ms`，`1 kHz` 幅度误差 `<= 1%`，`3 kHz` 幅度误差 `<= 2%`，奈奎斯特频率以上阻带残余 `< 1%`），消除高频语音折叠混叠失真。
 - **弱网 SDP 重传与通话期断流恢复**：
   - iOS 发起呼叫未收到 Answer 时，按 `4s → 8s → 16s → 32s`（上限 32s）重发当前 `rtc.sdp` 而不重复触发蜂窝拨号。
-  - 通话进行期间暂停后台跨节点择优切换；iOS 每 2 秒采样收包与 `concealedSamples`（丢包隐藏补偿样本），若已收过包但连续约 4 秒无新包且补偿持续增长，自动对当前会话发起无感 ICE Restart（带 8 秒冷却保护）。
+  - 通话进行期间暂停后台跨节点择优切换；iOS 前约 20 秒每秒采样，之后每 2 秒采样收包与 `concealedSamples`（丢包隐藏补偿样本），若已收过包但连续约 4 秒无新包且补偿持续增长，自动对当前会话发起无感 ICE Restart（带 8 秒冷却保护）。
 - **呼叫归属隔离**：服务端在内存保留 120 秒已结束通话墓碑，安卓端保留最近 128 个已结束 `call_id`；已有活跃或保持通话时拒绝并发新呼出，严防迟到的异步回调污染新会话。
 
 ---
@@ -89,8 +89,8 @@ adb pull /data/local/tmp/downlink.wav .
 | 排查观察点 | 正常标准与异常判读 |
 | :--- | :--- |
 | **1. 安卓本机是否响回铃**<br>(`TelecomRingbackRoute` 与 `dumpsys media.metrics`) | 检查外呼时系统信令音轨的输出设备是否指向 `AUDIO_DEVICE_OUT_REMOTE_SUBMIX`。若仍指向物理扬声器，说明该 ROM 修改了系统回铃音的 UID 或 `AudioUsage` 属性。 |
-| **2. 原始蜂窝下行是否有能量**<br>(`Connected raw RX signal`) | **接通后**该计数应持续增长。若仅有 `Bridge rx20ms` 增长而 `Connected raw RX signal` 为 0，说明录音线程在跑但读到的是全零静音（或尚处于接通前的合成回铃阶段），可在 iPhone「网关 → 通话音频」手动切换策略 B (`TYPE_TELEPHONY`) 或策略 C (`INCALL_REDIRECT_COMPAT`) 对照验证。 |
-| **3. 安卓 WebRTC 注入与发包**<br>(`adm=true`、`jni10ms`、`RTP outbound`) | 依次核对自定义 `AudioDeviceModule` 已激活、`10 ms` PCM 块计数持续递增、且 WebRTC `RTP outbound` 字节数增长。切勿仅凭 ICE `connected` 状态判断音频是否正常。 |
+| **2. 原始蜂窝下行是否有能量**<br>(`Connected raw RX signal`) | **接通后**该计数应持续增长。若一直收到帧（`gapMs` 较小且 `fill10ms` 不持续增加）而没有 `Connected raw RX signal`，说明录音线程在跑但读到的是全零静音（或尚处于接通前的合成回铃阶段），可在 iPhone「网关 → 通话音频」手动切换策略 B (`TYPE_TELEPHONY`) 或策略 C (`INCALL_REDIRECT_COMPAT`) 对照验证。 |
+| **3. 安卓 WebRTC 注入与发包**<br>(`gapMs`、`fill10ms`、`RTP outbound`) | 检查下行捕获帧间隔、补静音块数、WebRTC 发包和字节数的变化。切勿仅凭 ICE `connected` 状态判断音频是否正常。 |
 | **4. iPhone 收包与系统音频激活**<br>(`AirCallAudio inbound` 与 `didActivate`) | 核对 iOS 日志中 `didActivate(audioSession:)` 已触发、收包计数增长、`totalAudioEnergy > 0` 且 `concealedSamples` 未持续飙升。若安卓持续发包而 iPhone 收包停滞，检查服务端 `3479/udp` / `8443/tcp` 防火墙及双节点 `/ws/peer` 转发统计。 |
 | **5. 挂断后现场是否干净** | 挂断后双卡均应回到空闲状态，`AudioManager.mode` 恢复 `MODE_NORMAL`，临时回铃路由释放，通话流解除静音，确认无旧通话残留在 `HOLDING` 状态。 |
 
@@ -101,7 +101,7 @@ adb pull /data/local/tmp/downlink.wav .
 
 ## 6. 查看实时质量与历史趋势
 
-在 iPhone 的 App 内通话页点右上角的折线图。挂断后，从「双卡拨号 → 最近通话」点该行的折线图。每约 2 秒采样一次，短通话可能来不及生成样本。图表从首个样本起算，可能包含回铃。长通话按时间段保留峰值，横线表示该指标缺少数据。
+在 iPhone 的 App 内通话页点右上角的折线图。挂断后，从「双卡拨号 → 最近通话」点该行的折线图。初期约每秒采样一次，约 20 次后降至每 2 秒一次，短通话可能来不及生成样本。图表从首个样本起算，可能包含回铃。长通话按时间段保留峰值，横线表示该指标缺少数据。
 
 | 想排查的问题 | 优先对照的指标 |
 | --- | --- |
@@ -113,3 +113,11 @@ adb pull /data/local/tmp/downlink.wav .
 - 安卓向中继发送可选的 `call.quality` 报文，断线不补发。中继仅转给通话所属的 iPhone。跨节点时两个中继还分别上报排队峰值、丢弃、写入与注入错误。两端的包数采样时刻不同，不宜直接相减推算丢包。
 - iPhone 按通话 ID 保存在本机 SQLite，最多 72,000 条采样。清空本地记录会删除样本。采样内容不包含录音、号码、候选 IP、SDP 或凭据。挂断时中继日志中的 `Cross-node audio summary` 记录各方向的累计计数。`/healthz` 的 `peer_rtt_ms` 只在近期有匹配应答时显示，`peer_control_chunks` 表示对端是否支持控制消息分片。
 - 安卓两个方向各保留最多两个待处理的 20 ms 音频帧，超过 60 ms 的旧帧不再写入。中继队列最多 6 包，等待达到 120 ms 即过期，拥塞时先丢旧包。干线断开也会计入丢弃。控制消息按序处理，双方支持时超过 8 KiB 的消息分片发送，片间可传语音。已经进入 TCP 的数据仍可能受网络拥塞和重传影响。
+
+## 7. 接通初期与专用网关模式
+
+- Android 使用固定版本的 WebRTC Java ADM 接口。构建时校验 AAR 并替换两个 Java 端点，升级 SDK 时必须复核 JNI 签名和真机双向环回。输入与输出分别由 10 ms 单调时钟驱动，缺少数字下行时送零，错过的时钟不追发。PHB110 自动外呼先开独立下行，策略 A 的上行推迟到接通，直接路由 B 仍可预热。两端 WebRTC 启用快速追帧及 20 包抖动缓冲上限，实际播放时延取决于网络、解码与设备。
+- iPhone 的通话质量页支持按阶段查看数据。各阶段第一条有效采样建立基线，跨阶段窗口仅计入全程。网关上报应用主动切换或重开次数及最长耗时、单次写入耗时峰值、下行帧最大间隔、累计补零块数（10 ms）和累计主动跳过的上行帧数（20 ms）。与蜂窝写入异常及排队丢弃分开观察。底层自动重建需对照 Android 的 `dumpsys media.metrics`。
+- 在一加上选择「专用网关模式 → 开启」。模式影响整机，关闭充电常亮，并在支持的 ColorOS 16 PHB110 上关闭接通和挂断振动。选「关闭并恢复」可恢复保存的原值。正常停止服务时尝试还原，重启服务会重新应用。强杀或断电时备份留在本机。卸载或清除应用数据前请先关闭该模式。
+- PHB110 远程外呼结束后，只在锁屏、电话空闲、两套时钟均吻合且最近唤醒明确由 OPlus Telecom 触发时，尝试通过 root 恢复睡眠。系统仍可能短暂点亮屏幕。无法确认归因、用户操作或缺少权限时跳过。系统通话隐私提示不受干预。
+- 挂断后检查 `Capture teardown`。活动录音会话、麦克风和系统通话下行 AppOps 分别记录，某些系统的操作记录可能延迟清理。未取得结果时会显示 null。

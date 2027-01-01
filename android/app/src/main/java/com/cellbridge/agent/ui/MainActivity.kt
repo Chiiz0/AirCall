@@ -16,12 +16,15 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.widget.doAfterTextChanged
 import com.cellbridge.agent.CellBridgeApplication
 import com.cellbridge.agent.config.GatewayConfig
+import com.cellbridge.agent.config.QuietGatewaySettings
+import com.cellbridge.agent.config.QuietSetting
 import com.cellbridge.agent.config.RelayNodeDisplay
 import com.cellbridge.agent.hardware.ChargeControlCatalog
 import com.cellbridge.agent.hardware.DeviceProfile
@@ -40,6 +43,10 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var config: GatewayConfig
     private lateinit var statusText: TextView
+    private lateinit var headlessDialerCheck: CheckBox
+    private lateinit var quietSettingsButton: Button
+    private val quietSettings by lazy { QuietGatewaySettings(this) }
+    private val chinese get() = resources.configuration.locales[0].language == "zh"
     private var syncInputsCallback: (() -> Unit)? = null
     private var lastProbeSummary: String = ""
     private var lastHealthSummary: String = ""
@@ -70,6 +77,13 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 6, 0, 0)
         }
         container.addView(subTitle)
+
+        quietSettingsButton = Button(this).apply {
+            text = if (chinese) "专用网关模式" else "Dedicated gateway mode"
+            isAllCaps = false
+            setOnClickListener { showQuietSettings() }
+        }
+        container.addView(quietSettingsButton)
 
         statusText = TextView(this).apply {
             textSize = 13f
@@ -154,10 +168,10 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(chargeCheck)
 
-        val headlessDialerCheck = CheckBox(this).apply {
-            text = "Pure Background Silent Calling (No Foreground Phone UI)"
-            isChecked = HeadlessDialerController.isCellBridgeDefaultDialer(this@MainActivity) || config.headlessBackgroundCallMode
-            setOnCheckedChangeListener { _, enabled ->
+        headlessDialerCheck = CheckBox(this).apply {
+            text = if (chinese) "使用 AirCall 作为默认电话应用，减少通话界面弹出" else "Use AirCall as the background dialer"
+            setOnClickListener {
+                val enabled = isChecked
                 config.headlessBackgroundCallMode = enabled
                 if (enabled) {
                     val cur = HeadlessDialerController.currentDefaultDialer(this@MainActivity)
@@ -419,6 +433,64 @@ class MainActivity : AppCompatActivity() {
         setPadding(0, 16, 0, 4)
     }
 
+    private fun showQuietSettings() {
+        val zh = chinese
+        val active = quietSettings.enabled
+        val restoring = active || quietSettings.needsRestore
+        val state = if (active) (if (zh) "已开启" else "On") else (if (zh) "已关闭" else "Off")
+        fun status(setting: QuietSetting) = when (quietSettings.read(setting)) {
+            null -> if (zh) "请查看系统设置" else "Check system settings"
+            0 -> if (zh) "关" else "Off"
+            else -> if (zh) "开" else "On"
+        }
+        val action = when {
+            active -> if (zh) "关闭并恢复" else "Turn off and restore"
+            restoring -> if (zh) "重试恢复" else "Retry restore"
+            else -> if (zh) "开启" else "Turn on"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("${quietSettingsButton.text} · $state")
+            .setMessage(buildString {
+                if (zh) {
+                    appendLine("充电时保持唤醒  ·  ${status(QuietSetting.STAY_AWAKE)}")
+                    appendLine("对方接通或挂断时振动  ·  ${status(QuietSetting.CALL_VIBRATION)}")
+                    appendLine()
+                    append("开启后会关闭本机支持的上述系统选项，影响整台手机。关闭模式时会恢复原设置，并保留你后续的手动更改。一加 11 锁屏时，若系统电话在远程挂断后唤醒屏幕，将尝试通过 root 恢复熄屏。系统仍可能短暂亮屏并显示通话隐私提示。")
+                } else {
+                    appendLine("Stay awake while charging  ·  ${status(QuietSetting.STAY_AWAKE)}")
+                    appendLine("Vibrate on answer or disconnect  ·  ${status(QuietSetting.CALL_VIBRATION)}")
+                    appendLine()
+                    append("This mode turns off supported settings above for the whole phone. Turning it off restores the previous settings unless you changed them. On a locked OnePlus 11, root may restore sleep after a Telecom wake on disconnect. Brief wakes and privacy indicators may still occur.")
+                }
+            })
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(action) { _, _ -> editQuietSettings(!restoring) }
+            .show()
+    }
+
+    private fun editQuietSettings(enable: Boolean) {
+        quietSettingsButton.isEnabled = false
+        CoroutineScope(Dispatchers.Main).launch {
+            val ok = withContext(Dispatchers.IO) { quietSettings.setEnabled(enable) }
+            if (isFinishing || isDestroyed) return@launch
+            quietSettingsButton.isEnabled = true
+            refreshDiagnostics()
+            if (ok) {
+                Toast.makeText(this@MainActivity, if (chinese) "设置已验证" else "Settings verified", Toast.LENGTH_SHORT).show()
+            } else {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle(quietSettingsButton.text)
+                    .setMessage(if (chinese) "部分设置未能修改。请在开发者选项中查看「充电时保持唤醒」，在系统电话的「接听与挂断」中查看振动。" else
+                        "Some settings could not be changed. Check Stay awake in Developer options and vibration under Answer & end calls.")
+                    .setPositiveButton(android.R.string.ok, null)
+                    .setNeutralButton(if (chinese) "系统设置" else "Settings") { _, _ ->
+                        runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                    }
+                    .show()
+            }
+        }
+    }
+
     private fun refreshDiagnostics() {
         val pm = getSystemService(PowerManager::class.java)
         val dozeWhitelisted = pm.isIgnoringBatteryOptimizations(packageName)
@@ -434,6 +506,7 @@ class MainActivity : AppCompatActivity() {
         val activeNode = BridgeForegroundService.instance?.getActiveRelayNodeSummary().orEmpty()
         val configuredNodeCount = config.configuredWsEndpoints().size
         val headlessActive = HeadlessDialerController.isCellBridgeDefaultDialer(this)
+        headlessDialerCheck.isChecked = headlessActive
         val curDialer = HeadlessDialerController.currentDefaultDialer(this)
         val screeningHeld = CallShieldEngine.isCallScreeningRoleHeld(this)
         val shieldPol = CallShieldEngine.loadPolicy(this)
@@ -446,7 +519,8 @@ class MainActivity : AppCompatActivity() {
             appendLine("Relay WebSocket     : ${if (wsOnline) "CONNECTED" + (wsRtt?.let { " (${it} ms)" } ?: "") else "DISCONNECTED"}")
             appendLine("Connected Node      : ${activeNode.takeIf { wsOnline && it.isNotBlank() } ?: "—"} ($configuredNodeCount configured)")
             appendLine("mTLS Client Cert    : ${config.clientCertPem.isNotBlank()}")
-            appendLine("Background Call Mode: ${if (headlessActive) "HEADLESS SILENT (Zero UI)" else "OEM UI ($curDialer)"}")
+            appendLine("Dedicated Gateway   : ${if (quietSettings.enabled) "ON" else "OFF"}")
+            appendLine("Background Call Mode: ${if (headlessActive) "AirCall (background dialer)" else "OEM UI ($curDialer)"}")
             appendLine("System Call Shield  : ${if (shieldPol.enabled) "ON" else "OFF"} (ROLE_CALL_SCREENING=$screeningHeld)")
             appendLine("OEM Rule Live Sync  : ${if (colorOsSync) "ColorOS BlackListApp 2-Way Live Sync" else "AOSP BlockedNumber Live Sync"}")
             appendLine("HiddenApiBypass     : ${CellBridgeApplication.hiddenApiUnlocked}")

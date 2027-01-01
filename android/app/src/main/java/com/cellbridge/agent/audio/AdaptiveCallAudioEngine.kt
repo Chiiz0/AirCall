@@ -1,7 +1,10 @@
 package com.cellbridge.agent.audio
 
+import android.app.AppOpsManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioManager
+import android.os.Process
 import android.util.Log
 import com.cellbridge.agent.CellBridgeApplication
 import com.cellbridge.agent.config.GatewayConfig
@@ -38,12 +41,17 @@ class AdaptiveCallAudioEngine(private val context: Context) {
     private var watchdogJob: Job? = null
 
     private val phase0Active = AtomicBoolean(false)
-    private val callAlerting = AtomicBoolean(false)
-    private val callConnected = AtomicBoolean(false)
+    @Volatile private var phase = CellularPhase.ENDED
+    @Volatile private var routes = CallRouteHealth()
+    val callPhase: String get() = phase.wire
+    val isCellularConnected: Boolean get() = phase.canSend
+    val routeSwitches: Int get() = routes.switches
+    val routeSwitchMaxMs: Int get() = routes.maxMs
     private val totalFramesDelivered = AtomicLong(0L)
     private val health = DownlinkHealth()
     private val ringbackRoute = TelecomRingbackRoute(context)
     private val connectedSignalFrames = AtomicLong(0L)
+    private val hasEarlyMedia = AtomicBoolean(false)
     private val alertingSilentFrames = AtomicInteger(0)
     private val ringbackSampleCursor = AtomicLong(0L)
 
@@ -58,17 +66,27 @@ class AdaptiveCallAudioEngine(private val context: Context) {
 
     // Pair each queued TX frame with the tap that determined its sample rate.
     internal val uplinkTap: CallAudioTap?
-        get() = activeTap
+        get() = activeTap?.takeIf { isCellularConnected && it.isUplinkReady }
 
     val isCallAudioActive: Boolean
         get() = synchronized(this) { activeTap?.isRunning == true }
 
     fun notifyCallAlerting(alerting: Boolean) {
-        callAlerting.set(alerting)
+        if (alerting) phase = CellularPhase.RINGING
+        else if (!isCellularConnected && phase != CellularPhase.HELD) phase = CellularPhase.DIALING
         if (!alerting) {
+            hasEarlyMedia.set(false)
             alertingSilentFrames.set(0)
             ringbackSampleCursor.set(0L)
         }
+    }
+
+    fun notifyIncomingRinging() {
+        phase = CellularPhase.RINGING
+    }
+
+    fun notifyCallHeld() {
+        phase = CellularPhase.HELD
     }
 
     fun prepareOutgoingRingback() {
@@ -77,16 +95,15 @@ class AdaptiveCallAudioEngine(private val context: Context) {
 
     @Synchronized
     fun notifyCallConnected(connected: Boolean) {
-        val wasConnected = callConnected.get()
+        val wasConnected = isCellularConnected
         if (connected) {
-            callAlerting.set(false)
+            phase = CellularPhase.ACTIVE
             alertingSilentFrames.set(0)
             ringbackSampleCursor.set(0L)
             if (!wasConnected) {
                 health.reset()
                 connectedSignalFrames.set(0L)
             }
-            callConnected.set(true)
             // Telecom restores the call volume asynchronously on ACTIVE. Start
             // protection before the blocking AudioPolicy teardown, not after it.
             (activeTap as? TelephonyDeviceAudioStrategy)?.let { tap ->
@@ -95,16 +112,16 @@ class AdaptiveCallAudioEngine(private val context: Context) {
                     scope.launch {
                         repeat(30) {
                             delay(20L)
-                            if (activeTap !== tap || !callConnected.get()) return@launch
+                            if (activeTap !== tap || !isCellularConnected) return@launch
                             tap.recheckHandsetMute()
                         }
                     }
                 }
             }
-            ringbackRoute.stop()
-            (activeTap as? CallRedirectAudioStrategy)?.ensureRedirectModeAndRouting()
-        } else {
-            callConnected.set(false)
+            (activeTap as? CallRedirectAudioStrategy)?.activateUplink()
+            if (!CallRoutePolicy.retainSignallingRoute(DeviceProfile.model)) ringbackRoute.stop()
+        } else if (phase != CellularPhase.RINGING) {
+            phase = CellularPhase.DIALING
         }
     }
 
@@ -121,8 +138,15 @@ class AdaptiveCallAudioEngine(private val context: Context) {
         stopInternal(preservePhase0Flag = forPhase0Probe)
 
         val preference = config.preferredAudioStrategy
-        fun redirect(compat: Boolean) = CallRedirectAudioStrategy(context, compat, allowMixedProbe = forPhase0Probe)
-        fun direct() = TelephonyDeviceAudioStrategy(context, allowMixedProbe = forPhase0Probe)
+        val sessionRoutes = CallRouteHealth()
+        routes = sessionRoutes
+        val auto = preference == GatewayConfig.STRATEGY_AUTO
+        val deferTx = CallRoutePolicy.deferRedirectTx(DeviceProfile.model, auto, forPhase0Probe, phase)
+        fun redirect(compat: Boolean) = CallRedirectAudioStrategy(
+            context, compat, allowMixedProbe = forPhase0Probe,
+            deferUplink = deferTx && !compat, routes = sessionRoutes
+        )
+        fun direct() = TelephonyDeviceAudioStrategy(context, allowMixedProbe = forPhase0Probe, routes = sessionRoutes)
         val candidates: List<CallAudioTap> = when (preference) {
             GatewayConfig.STRATEGY_CALL_REDIRECT -> listOf(redirect(compat = false))
             GatewayConfig.STRATEGY_TELEPHONY_DEVICE -> listOf(direct())
@@ -135,15 +159,17 @@ class AdaptiveCallAudioEngine(private val context: Context) {
         }
 
         totalFramesDelivered.set(0L)
+        hasEarlyMedia.set(false)
         health.reset()
         connectedSignalFrames.set(0L)
         alertingSilentFrames.set(0)
         ringbackSampleCursor.set(0L)
 
-        val wrappedCallback: (ByteArray) -> Unit = { frame ->
+        val wrappedCallback: (ByteArray) -> Unit = frameReceived@{ frame ->
+            if (routes !== sessionRoutes) return@frameReceived
             totalFramesDelivered.incrementAndGet()
             val rms = WavPcmToolkit.computeRms(frame)
-            if (callConnected.get()) {
+            if (isCellularConnected) {
                 health.observe(rms)
                 if (rms >= 0.00045) {
                     val count = connectedSignalFrames.incrementAndGet()
@@ -152,7 +178,10 @@ class AdaptiveCallAudioEngine(private val context: Context) {
                     }
                 }
                 onDownlinkPcm20ms(frame)
-            } else if (!forPhase0Probe && callAlerting.get()) {
+            } else if (phase == CellularPhase.HELD) {
+                // The digital ADM provides its own clock while no call is active.
+                return@frameReceived
+            } else if (!forPhase0Probe && phase == CellularPhase.RINGING) {
                 // Outgoing SIP 180 Ringing: if carrier sends real early media (CRBT / voice prompt), stream it directly;
                 // if carrier uses out-of-band alerting (pure digital silence on Telephony Rx while Telecom's local
                 // RingbackPlayer is muted on OnePlus 11), synthesize a smooth 450Hz comfort ringback tone (1s ON / 4s OFF)
@@ -160,12 +189,14 @@ class AdaptiveCallAudioEngine(private val context: Context) {
                 if (rms < 0.00045) {
                     val silentCnt = alertingSilentFrames.incrementAndGet()
                     if (silentCnt >= 20) { // >= 400ms without carrier early media
-                        val rate = activeTap?.sampleRateHz ?: preferredRateHz
+                        // A replacement tap can deliver frames before it is published.
+                        val rate = frame.size / 2 * (1000 / WavPcmToolkit.FRAME_DURATION_MS)
                         onDownlinkPcm20ms(synthesizeComfortRingback20ms(rate))
                     } else {
                         onDownlinkPcm20ms(frame)
                     }
                 } else {
+                    hasEarlyMedia.set(true)
                     alertingSilentFrames.set(0)
                     ringbackSampleCursor.set(0L)
                     onDownlinkPcm20ms(frame)
@@ -180,7 +211,7 @@ class AdaptiveCallAudioEngine(private val context: Context) {
                 activeTap = strategy
                 Log.i(TAG, "CallAudioTap active using ${strategy.strategyName} @ ${strategy.sampleRateHz}Hz")
                 if (strategy is CallRedirectAudioStrategy && !forPhase0Probe) {
-                    startLiveFallbackWatchdog(preferredRateHz, wrappedCallback, preference == GatewayConfig.STRATEGY_AUTO)
+                    startLiveFallbackWatchdog(strategy, preferredRateHz, wrappedCallback, auto, sessionRoutes)
                 }
                 return true
             }
@@ -189,15 +220,17 @@ class AdaptiveCallAudioEngine(private val context: Context) {
         return false
     }
 
-    private fun startLiveFallbackWatchdog(preferredRateHz: Int, callback: (ByteArray) -> Unit, auto: Boolean) {
+    private fun startLiveFallbackWatchdog(
+        current: CallRedirectAudioStrategy, preferredRateHz: Int, callback: (ByteArray) -> Unit,
+        auto: Boolean, sessionRoutes: CallRouteHealth
+    ) {
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
             var lastCount = 0L
             var stalledPolls = 0
             while (isActive) {
                 delay(500L)
-                val current = activeTap as? CallRedirectAudioStrategy ?: break
-                if (!current.isRunning) break
+                if (activeTap !== current || !current.isRunning) break
 
                 val countNow = totalFramesDelivered.get()
                 if (countNow == lastCount) {
@@ -209,11 +242,12 @@ class AdaptiveCallAudioEngine(private val context: Context) {
 
                 val readStalled = current.consecutiveReadErrors >= 25 || stalledPolls >= 5 // >= 2.5s zero reads
                 val earlyDirect = DownlinkHealth.needsEarlyDirectRoute(
-                    DeviceProfile.model, auto, callAlerting.get(), alertingSilentFrames.get()
+                    DeviceProfile.model, auto, phase == CellularPhase.RINGING,
+                    alertingSilentFrames.get(), hasEarlyMedia.get()
                 )
                 val action = when {
-                    earlyDirect -> DownlinkHealth.Recovery.FALLBACK
-                    callConnected.get() && !readStalled -> health.recovery(
+                    earlyDirect || (isCellularConnected && current.uplinkFailed) -> DownlinkHealth.Recovery.FALLBACK
+                    isCellularConnected && !readStalled -> health.recovery(
                         current.isRoutedToTelephony, preferDirect = auto && DeviceProfile.model.equals("PHB110", true)
                     )
                     else -> DownlinkHealth.Recovery.NONE
@@ -229,15 +263,20 @@ class AdaptiveCallAudioEngine(private val context: Context) {
                         "Strategy A live anomaly (readErrors=${current.consecutiveReadErrors}, stalledPolls=$stalledPolls, " +
                             "action=$action, alerting=$earlyDirect, route=${current.routedSummary}); probing Strategy B TYPE_TELEPHONY"
                     )
-                    synchronized(this@AdaptiveCallAudioEngine) {
-                        if (activeTap === current) {
-                            val fallbackB = TelephonyDeviceAudioStrategy(context)
+                    val switched = synchronized(this@AdaptiveCallAudioEngine) {
+                        if (activeTap !== current) return@launch
+                        // A new signal or answer while we waited for the engine
+                        // invalidates a decision made only from alerting silence.
+                        if (earlyDirect && !readStalled &&
+                            (phase != CellularPhase.RINGING || hasEarlyMedia.get())) return@synchronized false
+                        sessionRoutes.repair {
+                            val fallbackB = TelephonyDeviceAudioStrategy(context, routes = sessionRoutes)
                             // Closing A releases mode 5 to Telecom. Protect both handset
                             // transducers BEFORE releasing it, including while B opens.
                             fallbackB.protectHandset()
                             current.stop()
-                            val reengageA = CallRedirectAudioStrategy(context, allowInCallModeCompat = false)
-                            val fallbackC = CallRedirectAudioStrategy(context, allowInCallModeCompat = true)
+                            val reengageA = CallRedirectAudioStrategy(context, allowInCallModeCompat = false, routes = sessionRoutes)
+                            val fallbackC = CallRedirectAudioStrategy(context, allowInCallModeCompat = true, routes = sessionRoutes)
                             when {
                                 fallbackB.start(preferredRateHz, callback) -> {
                                     activeTap = fallbackB
@@ -261,8 +300,9 @@ class AdaptiveCallAudioEngine(private val context: Context) {
                                 }
                             }
                         }
+                        true
                     }
-                    break
+                    if (switched) break
                 }
             }
         }
@@ -274,13 +314,42 @@ class AdaptiveCallAudioEngine(private val context: Context) {
 
     @Synchronized
     fun stopCallBridge() {
-        ringbackRoute.stop()
+        phase = CellularPhase.ENDED
+        val previous = routes
+        val idle = CallRouteHealth()
+        routes = idle
         phase0Active.set(false)
-        callAlerting.set(false)
-        callConnected.set(false)
+        hasEarlyMedia.set(false)
         alertingSilentFrames.set(0)
         ringbackSampleCursor.set(0L)
-        stopInternal(preservePhase0Flag = false)
+        try {
+            stopInternal(preservePhase0Flag = false)
+        } finally {
+            ringbackRoute.stop()
+            if (previous.hasInputs()) scope.launch {
+                delay(500L) // allow audioserver to publish the stopped state
+                if (routes === idle && phase == CellularPhase.ENDED) auditCaptureRelease(previous, idle)
+            }
+        }
+    }
+
+    // AppOps accounting may lag actual AudioRecord shutdown on vendor ROMs.
+    // Check only our UID and our own session IDs. This never changes AppOps,
+    // recording permissions, system microphone indicators or other recordings.
+    private fun auditCaptureRelease(previous: CallRouteHealth, idle: CallRouteHealth) {
+        val ops = context.getSystemService(AppOpsManager::class.java)
+        fun active(name: String): Boolean? = runCatching {
+            ops.isOpActive(name, Process.myUid(), context.packageName)
+        }.getOrNull()
+        val open = runCatching {
+            context.getSystemService(AudioManager::class.java).activeRecordingConfigurations
+                .count { previous.ownsInput(it.clientAudioSessionId) }
+        }.getOrNull()
+        val mic = active(AppOpsManager.OPSTR_RECORD_AUDIO)
+        val phone = active("android:record_incoming_phone_audio") // absent on older releases
+        if (routes !== idle || phase != CellularPhase.ENDED) return
+        Log.i(TAG, "Capture teardown: activeInputs=$open micOp=$mic phoneDownlinkOp=$phone " +
+            "routeRepairs=${previous.switches} maxRepairMs=${previous.maxMs}")
     }
 
     /**
@@ -329,8 +398,9 @@ class AdaptiveCallAudioEngine(private val context: Context) {
         watchdogJob = null
         probeJob?.cancel()
         probeJob = null
-        activeTap?.stop()
+        val previous = activeTap
         activeTap = null
+        previous?.stop()
     }
 
     /**
@@ -346,7 +416,7 @@ class AdaptiveCallAudioEngine(private val context: Context) {
         onComplete: ((Boolean, String) -> Unit)? = null
     ) {
         phase0Active.set(true)
-        callConnected.set(true)
+        phase = CellularPhase.ACTIVE
         val stagedOut = File(context.cacheDir, "phase0_downlink.wav")
         val capturedFrames = AtomicLong(0)
         var peakRms = 0.0
@@ -360,7 +430,7 @@ class AdaptiveCallAudioEngine(private val context: Context) {
         }
 
         if (!started) {
-            phase0Active.set(false)
+            stopCallBridge()
             onComplete?.invoke(false, "failed to start CallAudioTap")
             return
         }

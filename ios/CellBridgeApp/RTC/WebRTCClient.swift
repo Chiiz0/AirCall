@@ -79,8 +79,8 @@ struct OfferRecovery {
     }
 }
 
-/// A quiet Opus stream can still be healthy. Require two consecutive 2s intervals of
-/// increasing loss concealment without a single new RTP packet on an established stream.
+/// A quiet Opus stream can still be healthy. Require four seconds of increasing
+/// concealment without a single new RTP packet on an established stream.
 struct InboundAudioWatchdog {
     private var last: (packets: UInt64, concealed: UInt64, time: TimeInterval)?
     private var stalledSince: TimeInterval?
@@ -173,6 +173,24 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         pathMonitor?.cancel()
     }
 
+    #if canImport(WebRTC)
+    // Keep creation and TURN refresh identical. Limit the number of queued
+    // packets, not a fixed playout delay. NetEq remains adaptive to real jitter.
+    private static func voiceConfiguration(_ creds: TurnCredentialsWire?) -> RTCConfiguration {
+        let config = RTCConfiguration()
+        config.sdpSemantics = .unifiedPlan
+        config.enableImplicitRollback = true
+        config.continualGatheringPolicy = .gatherContinually
+        config.audioJitterBufferMaxPackets = 20
+        config.audioJitterBufferFastAccelerate = true
+        if let creds, let urls = creds.urls, !urls.isEmpty {
+            config.iceServers = [RTCIceServer(urlStrings: urls, username: creds.username ?? "",
+                                             credential: creds.credential ?? "")]
+        }
+        return config
+    }
+    #endif
+
     public func updateTurnCredentials(_ creds: TurnCredentialsWire?) {
         lock.lock()
         self.turnCredentials = creds
@@ -183,19 +201,8 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
 
         #if canImport(WebRTC)
         // Never invoke libwebrtc C++ methods while holding `self.lock` (prevents AB-BA deadlock with signaling_thread_).
-        if let pc, let creds, let urls = creds.urls, !urls.isEmpty {
-            let config = RTCConfiguration()
-            config.sdpSemantics = .unifiedPlan
-            config.enableImplicitRollback = true
-            config.continualGatheringPolicy = .gatherContinually
-            config.iceServers = [
-                RTCIceServer(
-                    urlStrings: urls,
-                    username: creds.username ?? "",
-                    credential: creds.credential ?? ""
-                )
-            ]
-            _ = pc.setConfiguration(config)
+        if let pc, creds?.urls?.isEmpty == false {
+            _ = pc.setConfiguration(Self.voiceConfiguration(creds))
         }
         #endif
     }
@@ -508,19 +515,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         disposePeerConnectionAsync(pc: oldPC, track: oldTrack)
 
         // Create RTCPeerConnection & RTCAudioTrack completely outside `self.lock`!
-        let config = RTCConfiguration()
-        config.sdpSemantics = .unifiedPlan
-        config.enableImplicitRollback = true
-        config.continualGatheringPolicy = .gatherContinually
-        if let creds, let urls = creds.urls, !urls.isEmpty {
-            config.iceServers = [
-                RTCIceServer(
-                    urlStrings: urls,
-                    username: creds.username ?? "",
-                    credential: creds.credential ?? ""
-                )
-            ]
-        }
+        let config = Self.voiceConfiguration(creds)
         let constraints = RTCMediaConstraints(
             mandatoryConstraints: nil,
             optionalConstraints: ["DtlsSrtpKeyAgreement": kRTCMediaConstraintsValueTrue]
@@ -543,13 +538,13 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         peerConnection = newPC
         localAudioTrack = newTrack
         lock.unlock()
-        sampleInboundAudio(generation: expectedGen, initialLogs: 12)
+        sampleInboundAudio(generation: expectedGen, initialLogs: 20)
         return newPC
     }
 
     // Keep sampling while the call is active, logging only startup and stalls.
     private func sampleInboundAudio(generation: UInt64, initialLogs: Int) {
-        pathQueue.asyncAfter(deadline: .now() + 2) { [weak self] in
+        pathQueue.asyncAfter(deadline: .now() + (initialLogs > 0 ? 1.0 : 2.0)) { [weak self] in
             guard let self else { return }
             let pc = self.lock.withLock {
                 self.sessionGeneration == generation ? self.peerConnection : nil
@@ -653,7 +648,9 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
             concealed: (inbound?.values["concealedSamples"] as? NSNumber)?.doubleValue,
             totalSamples: (inbound?.values["totalSamplesReceived"] as? NSNumber)?.doubleValue,
             bufferDelay: (inbound?.values["jitterBufferDelay"] as? NSNumber)?.doubleValue,
-            emitted: (inbound?.values["jitterBufferEmittedCount"] as? NSNumber)?.doubleValue
+            emitted: (inbound?.values["jitterBufferEmittedCount"] as? NSNumber)?.doubleValue,
+            targetDelay: (inbound?.values["jitterBufferTargetDelay"] as? NSNumber)?.doubleValue,
+            removed: (inbound?.values["removedSamplesForAcceleration"] as? NSNumber)?.doubleValue
         )
     }
     #endif

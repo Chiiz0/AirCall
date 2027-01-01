@@ -329,4 +329,147 @@ public interface CallQualityOrBuilder extends
    * @return The outboundEpoch.
    */
   int getOutboundEpoch();
+
+  /**
+   * <pre>
+   * dialing, ringing, active, held, ended
+   * </pre>
+   *
+   * <code>optional string phase = 21;</code>
+   * @return Whether the phase field is set.
+   */
+  boolean hasPhase();
+  /**
+   * <pre>
+   * dialing, ringing, active, held, ended
+   * </pre>
+   *
+   * <code>optional string phase = 21;</code>
+   * @return The phase.
+   */
+  java.lang.String getPhase();
+  /**
+   * <pre>
+   * dialing, ringing, active, held, ended
+   * </pre>
+   *
+   * <code>optional string phase = 21;</code>
+   * @return The bytes for phase.
+   */
+  com.google.protobuf.ByteString
+      getPhaseBytes();
+
+  /**
+   * <pre>
+   * cumulative tap changes/reopens
+   * </pre>
+   *
+   * <code>optional int32 route_switches = 22;</code>
+   * @return Whether the routeSwitches field is set.
+   */
+  boolean hasRouteSwitches();
+  /**
+   * <pre>
+   * cumulative tap changes/reopens
+   * </pre>
+   *
+   * <code>optional int32 route_switches = 22;</code>
+   * @return The routeSwitches.
+   */
+  int getRouteSwitches();
+
+  /**
+   * <pre>
+   * longest switch so far
+   * </pre>
+   *
+   * <code>optional int32 route_switch_max_ms = 23;</code>
+   * @return Whether the routeSwitchMaxMs field is set.
+   */
+  boolean hasRouteSwitchMaxMs();
+  /**
+   * <pre>
+   * longest switch so far
+   * </pre>
+   *
+   * <code>optional int32 route_switch_max_ms = 23;</code>
+   * @return The routeSwitchMaxMs.
+   */
+  int getRouteSwitchMaxMs();
+
+  /**
+   * <pre>
+   * peak cellular write time in this window
+   * </pre>
+   *
+   * <code>optional int32 tx_write_max_ms = 24;</code>
+   * @return Whether the txWriteMaxMs field is set.
+   */
+  boolean hasTxWriteMaxMs();
+  /**
+   * <pre>
+   * peak cellular write time in this window
+   * </pre>
+   *
+   * <code>optional int32 tx_write_max_ms = 24;</code>
+   * @return The txWriteMaxMs.
+   */
+  int getTxWriteMaxMs();
+
+  /**
+   * <pre>
+   * largest gap between captured frames in this window
+   * </pre>
+   *
+   * <code>optional int32 rx_gap_ms = 25;</code>
+   * @return Whether the rxGapMs field is set.
+   */
+  boolean hasRxGapMs();
+  /**
+   * <pre>
+   * largest gap between captured frames in this window
+   * </pre>
+   *
+   * <code>optional int32 rx_gap_ms = 25;</code>
+   * @return The rxGapMs.
+   */
+  int getRxGapMs();
+
+  /**
+   * <pre>
+   * cumulative 10ms digital silence fills
+   * </pre>
+   *
+   * <code>optional int32 rx_fill_frames = 26;</code>
+   * @return Whether the rxFillFrames field is set.
+   */
+  boolean hasRxFillFrames();
+  /**
+   * <pre>
+   * cumulative 10ms digital silence fills
+   * </pre>
+   *
+   * <code>optional int32 rx_fill_frames = 26;</code>
+   * @return The rxFillFrames.
+   */
+  int getRxFillFrames();
+
+  /**
+   * <pre>
+   * cumulative 20ms frames gated before answer / on hold
+   * </pre>
+   *
+   * <code>optional int32 tx_skipped = 27;</code>
+   * @return Whether the txSkipped field is set.
+   */
+  boolean hasTxSkipped();
+  /**
+   * <pre>
+   * cumulative 20ms frames gated before answer / on hold
+   * </pre>
+   *
+   * <code>optional int32 tx_skipped = 27;</code>
+   * @return The txSkipped.
+   */
+  int getTxSkipped();
 }

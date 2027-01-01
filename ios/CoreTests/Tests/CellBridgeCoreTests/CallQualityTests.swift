@@ -4,6 +4,102 @@ import Testing
 
 @Suite("Call media quality")
 struct CallQualityTests {
+    @Test("Call stage and gateway transition fields survive protobuf JSON and local storage")
+    func phaseWire() throws {
+        let data = Data(#"{"type":"call.quality","call_quality":{"call_id":"test","source":"android","phase":"ringing","route_switches":2,"route_switch_max_ms":1217,"tx_write_max_ms":256,"rx_gap_ms":1300,"rx_fill_frames":127,"tx_skipped":158}}"#.utf8)
+        let envelope = try JSONDecoder().decode(BridgeEnvelope.self, from: data)
+        var row = try #require(envelope.call_quality)
+        row.sampled_at_ms = 1_000
+        let store = LocalBridgeStore(customPath: ":memory:")
+        store.saveCallQuality(row)
+        row.sampled_at_ms = 2_000
+        row.phase = "unknown-text"
+        store.saveCallQuality(row)
+        let history = store.callQualityHistory(callID: "test")
+        #expect(history.map(\.phase) == ["ringing", nil])
+        let summary = CallQualitySummary(samples: history)
+        #expect(summary.routeSwitches == 2 && summary.maxSwitchMs == 1_217)
+        #expect(summary.maxWriteMs == 256 && summary.maxGapMs == 1_300)
+        #expect(summary.fillFrames == 127 && summary.skippedFrames == 158)
+        #expect(CallQualityPhase.local(.alerting) == .ringing)
+        #expect(CallQualityPhase.local(.active) == .active)
+        #expect(CallQualityPhase.local(.dialing) == .dialing)
+        #expect(CallQualityPhase.local(.ended) == .ended)
+        #expect(CallQualityPhase.local(.unspecified) == nil)
+    }
+
+    @Test("Phase filter discards cross-answer window metrics and rebases cumulative counters")
+    func phaseSelection() {
+        let early = CallQuality(call_id: "a", source: "android", packets_received: 100, packets_lost: 1,
+                                buffer_ms: 380, tx_dropped: 158, sampled_at_ms: 1_000, phase: "ringing")
+        var first = CallQuality(call_id: "a", source: "android", rtt_ms: 30, packets_received: 210,
+                                packets_lost: 3, buffer_ms: 756, tx_dropped: 168, sampled_at_ms: 3_000,
+                                phase: "active", route_switches: 1, route_switch_max_ms: 1_200,
+                                tx_write_max_ms: 256, rx_gap_ms: 440, rx_fill_frames: 120, tx_skipped: 150)
+        let next = CallQuality(call_id: "a", source: "android", rtt_ms: 26, packets_received: 309,
+                               packets_lost: 4, buffer_ms: 200, tx_dropped: 171, sampled_at_ms: 5_000,
+                               phase: "active", route_switches: 1, route_switch_max_ms: 1_200,
+                               tx_write_max_ms: 23, rx_gap_ms: 20, rx_fill_frames: 121, tx_skipped: 150)
+        let items = [early, first, next]
+        let all = CallQualitySummary(samples: items)
+        #expect(all.maxBufferMs == 756 && all.txDropped == 171 && all.maxWriteMs == 256)
+        let speech = CallQualitySummary(series: QualitySeries(items, phase: .active))
+        #expect(speech.avgBufferMs == 200 && speech.maxBufferMs == 200 && speech.avgRttMs == 28)
+        #expect(speech.received == 99 && speech.lost == 1 && speech.lossPct == 1)
+        #expect(speech.routeSwitches == 0 && speech.fillFrames == 1 && speech.skippedFrames == 0)
+        #expect(speech.maxSwitchMs == nil && speech.maxWriteMs == 23 && speech.maxGapMs == 20)
+        #expect(speech.txDropped == 3)
+        let short = CallQualitySummary(series: QualitySeries([early, first], phase: .active))
+        #expect(short.received == nil && short.avgBufferMs == nil && short.txDropped == nil)
+        first.phase = nil
+        let legacy = CallQualitySummary(series: QualitySeries([first], phase: .active))
+        #expect(legacy.latest == nil)
+    }
+
+    @Test("Counter deltas cannot straddle hold, a missing interval or an SSRC switch")
+    func heldCall() {
+        func sample(_ time: Int64, _ count: Int, phase: String = "active", epoch: Int = 1) -> CallQuality {
+            CallQuality(call_id: "call", source: "android", packets_received: count, packets_lost: 0,
+                        buffer_ms: 30, dropped: count, stream_epoch: epoch, sampled_at_ms: time, phase: phase)
+        }
+        let leg = QualitySeries([sample(1, 10), sample(1_000, 20), sample(2_000, 23, phase: "held"),
+                                 sample(3_000, 25), sample(4_000, 27), sample(11_000, 100),
+                                 sample(12_000, 110, epoch: 2), sample(13_000, 115, epoch: 2)], phase: .active)
+        #expect(leg.boundaries == Set([0, 2, 4]))
+        let summary = CallQualitySummary(series: leg)
+        #expect(summary.received == 17)
+        #expect(summary.dropped == 27)
+        #expect(summary.lossPct == 0)
+    }
+
+    @Test("Late arrivals during a phase cannot inflate its loss or erase loss in a previous stream")
+    func lateArrivals() {
+        var rows = [CallQuality]()
+        for (i, loss) in [0, 2, 4, 1, 2].enumerated() {
+            rows.append(CallQuality(call_id: "a", source: "ios", packets_received: i * 10, packets_lost: loss,
+                                    stream_epoch: i < 2 ? 1 : 2, sampled_at_ms: Int64(i + 1), phase: "active"))
+        }
+        let summary = CallQualitySummary(series: QualitySeries(rows, phase: .active))
+        #expect(summary.received == 30 && summary.lost == 2)
+        #expect(summary.lossPct == 6.25)
+    }
+
+    @Test("NetEq target wait and acceleration use window deltas independently of network jitter")
+    func targetAndAcceleration() {
+        var meter = RTCQualityMeter()
+        _ = meter.sample(.init(received: 100, totalSamples: 24_000, emitted: 24_000,
+                               targetDelay: 960, removed: 100), callID: "a")
+        let next = meter.sample(.init(received: 150, totalSamples: 72_000, emitted: 72_000,
+                                      targetDelay: 2_400, removed: 580), callID: "a")
+        #expect(next?.buffer_target_ms == 30)
+        #expect(next?.accelerated_pct == 1)
+        #expect(next?.buffer_ms == nil)
+        meter.pause()
+        let resumed = meter.sample(.init(received: 200, totalSamples: 120_000, emitted: 120_000,
+                                         targetDelay: 3_840, removed: 1_060), callID: "a")
+        #expect(resumed?.buffer_target_ms == nil && resumed?.accelerated_pct == nil)
+    }
+
     @Test("Wire decoding distinguishes missing statistics and a measured zero")
     func wire() throws {
         let frame = Data(#"{"type":"call.quality","call_quality":{"call_id":"a","source":"android","remote_rtt_ms":32,"packets_lost":0,"tx_queue_ms":8,"concealment_pct":0.25}}"#.utf8)

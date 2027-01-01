@@ -413,19 +413,20 @@ func TestDualNodeCNGlobalCrossConnectedFederationAndZeroTranscodeRTP(t *testing.
 	// Diagnostics follow the same authenticated path, preserving optional zeros
 	// through binary Android, federated protobuf and the iPhone JSON codec.
 	zero := int32(0)
+	phase, gap := "active", int32(1250)
 	writeEnv(t, andConn, qualityEnvelope(&bridgev1.CallQuality{
-		CallId: callID, Source: "android", PacketsLost: &zero,
+		CallId: callID, Source: "android", PacketsLost: &zero, Phase: &phase, RxGapMs: &gap, TxSkipped: &zero,
 	}), pb.WireFormatProtobuf)
 	got := make(map[string]*bridgev1.CallQuality)
 	for range 3 {
 		env := readIOSEnv("call.quality")
 		q := env.GetCallQuality()
-		if q.GetCallId() != callID || env.GetSenderRole() != bridgev1.DeviceRole_DEVICE_ROLE_SERVER {
+		if q.GetCallId() != callID || q.GetPhase() != phase || env.GetSenderRole() != bridgev1.DeviceRole_DEVICE_ROLE_SERVER {
 			t.Fatal("misrouted quality report")
 		}
 		got[q.Source] = q
 	}
-	if q := got["android"]; q == nil || q.PacketsLost == nil || q.RttMs != nil {
+	if q := got["android"]; q == nil || q.PacketsLost == nil || q.RttMs != nil || q.TxSkipped == nil || q.GetRxGapMs() != gap {
 		t.Fatal("lost measured zero or invented RTT")
 	}
 	for _, source := range []string{"relay_android", "relay_ios"} {

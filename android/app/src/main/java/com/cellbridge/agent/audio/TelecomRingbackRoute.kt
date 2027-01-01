@@ -76,8 +76,7 @@ internal class TelecomRingbackRoute(private val context: Context) {
     fun stop() {
         val registered = policy ?: return
         policy = null
-        runCatching { sink?.stop() }
-        runCatching { sink?.release() }
+        sink.stopAndRelease()
         sink = null
         runCatching {
             AudioManager::class.java.getMethod("unregisterAudioPolicy", registered.javaClass)

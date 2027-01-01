@@ -14,9 +14,11 @@ import android.os.PowerManager
 import android.telecom.Call
 import android.telecom.DisconnectCause
 import android.util.Log
+import androidx.core.app.NotificationCompat
 import com.cellbridge.agent.R
 import com.cellbridge.agent.audio.AdaptiveCallAudioEngine
 import com.cellbridge.agent.config.GatewayConfig
+import com.cellbridge.agent.config.QuietGatewaySettings
 import com.cellbridge.agent.hardware.DeviceProfile
 import com.cellbridge.agent.hardware.HardwareGuardian
 import com.cellbridge.agent.hardware.SimStateMonitor
@@ -79,15 +81,18 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
     private var callWakeLock: PowerManager.WakeLock? = null
     private val calls = BridgeCallHistory()
     private val activeBridgedCallId: String? get() = calls.activeId
-    @Volatile
-    private var lastNotificationText: String = "Initializing Android Gateway..."
+    private val notificationState = GatewayNotificationState("Initializing ${DeviceProfile.displayModelLabel()} Gateway...")
+    private val quietSettings by lazy { QuietGatewaySettings(this) }
+
+    private val displayGuard by lazy { TelecomDisplayGuard(this, quietSettings) }
 
     override fun onCreate() {
         super.onCreate()
         instance = this
         config = GatewayConfig(this)
         resetIdleAudioStateIfNoActiveCall()
-        startPersistentNotification("Initializing ${DeviceProfile.displayModelLabel()} Gateway...")
+        startPersistentNotification()
+        if (!quietSettings.serviceStarted()) Log.w(TAG, "Some dedicated gateway settings could not be applied")
 
         telecomController = DualSimTelecomController(this)
         audioEngine = AdaptiveCallAudioEngine(this)
@@ -231,6 +236,8 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
     }
 
     override fun onDestroy() {
+        displayGuard.cancel()
+        if (!quietSettings.serviceStopping()) Log.w(TAG, "Some dedicated gateway settings could not be restored")
         if (instance === this) {
             instance = null
         }
@@ -290,6 +297,7 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         }
 
         if (!calls.begin(callId)) return@dispatchCallEvent
+        displayGuard.begin(callId, outbound = false)
         acquireCallWakeLock()
         // Pre-establish muted WebRTC standby offer while handset stays ringing (not yet answered)
         rtcEngine.prepareMutedStandbyOffer(callId) { sdpOffer ->
@@ -354,7 +362,10 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
                 rtcEngine.activateDigitalCallAudio(callConnected = true)
                 CallState.CALL_STATE_ACTIVE
             }
-            Call.STATE_HOLDING -> CallState.CALL_STATE_HOLDING
+            Call.STATE_HOLDING -> {
+                rtcEngine.holdDigitalCallAudio()
+                CallState.CALL_STATE_HOLDING
+            }
             else -> return@dispatchCallEvent
         }
 
@@ -442,6 +453,7 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
                     return
                 }
                 if (!calls.begin(dial.callId)) return
+                displayGuard.begin(dial.callId, outbound = true)
                 // Prepare both the modem and the separate Telecom tone route before placeCall.
                 val prepared = runCatching {
                     acquireCallWakeLock()
@@ -611,6 +623,7 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         // Keep a placed but unmatched request until onCallAdded or TTL. No handset
         // call can be selected merely because its ID was supplied by the peer.
         if (disconnect && BridgeInCallService.isCallAlive(callId)) BridgeInCallService.rejectOrHangup(callId)
+        displayGuard.ended(callId) { activeBridgedCallId == null }
         runCatching { rtcEngine.closeActiveSession() }.onFailure { Log.e(TAG, "Media teardown failed", it) }
         promoteForegroundCallMode(inCall = false)
         releaseCallWakeLock()
@@ -640,8 +653,7 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         callWakeLock = null
     }
 
-    private fun startPersistentNotification(statusText: String) {
-        lastNotificationText = statusText
+    private fun startPersistentNotification() {
         val nm = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -650,37 +662,39 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         ).apply {
             description = "Keeps Dual-SIM WebRTC & SMS Relay active"
             setShowBadge(false)
+            enableVibration(false)
+            enableLights(false)
+            setSound(null, null)
         }
         nm.createNotificationChannel(channel)
-        promoteForegroundCallMode(inCall = false)
+        // The initial foreground promotion is mandatory. Only subsequent transitions are best effort.
+        promoteForegroundCallMode(inCall = false).getOrThrow()
     }
 
-    private fun promoteForegroundCallMode(inCall: Boolean) {
-        val notification = buildNotification(lastNotificationText)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val fgsType = if (inCall) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
+    private fun promoteForegroundCallMode(inCall: Boolean): Result<Unit> {
+        // API 33 uses the same manifest types for the entire service lifetime.
+        val typed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        return notificationState.promote(inCall && typed) { callMode, text ->
+            val notification = buildNotification(text)
+            if (!typed) {
+                startForeground(NOTIFICATION_ID, notification)
+                return@promote
+            }
+            var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            if (callMode) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             }
-            runCatching {
-                startForeground(NOTIFICATION_ID, notification, fgsType)
-            }.onFailure {
-                runCatching {
-                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-                }
-            }
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+            startForeground(NOTIFICATION_ID, notification, types)
+        }.onFailure {
+            Log.w(TAG, "Foreground type update failed (inCall=$inCall)", it)
         }
     }
 
     private fun updateNotificationStatus(statusText: String) {
-        lastNotificationText = statusText
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIFICATION_ID, buildNotification(statusText))
+        notificationState.update(statusText) {
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(it))
+        }.onFailure { Log.w(TAG, "Foreground notification update failed", it) }
     }
 
     private fun resetIdleAudioStateIfNoActiveCall() {
@@ -697,11 +711,14 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
     }
 
     private fun buildNotification(statusText: String): Notification {
-        return Notification.Builder(this, CHANNEL_ID)
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("AirCall (${DeviceProfile.displayModelLabel()})")
             .setContentText(statusText)
             .setSmallIcon(R.drawable.ic_stat_cellbridge)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setShowWhen(false)
             .build()
     }
 

@@ -19,8 +19,8 @@ import java.util.concurrent.TimeUnit
  * When `com.cellbridge.agent` holds `ROLE_DIALER` via [HeadlessInCallService] (`IN_CALL_SERVICE_UI=true`,
  * `IN_CALL_SERVICE_RINGING=true`):
  * 1. `TelecomManager` binds [HeadlessInCallService] INSTEAD of the stock OEM dialer UI.
- * 2. Outbound (`placeCall`) and inbound cellular calls execute 100% silently in the background with
- *    zero foreground Activity popup, zero screen wake-up, and zero local gateway ringtone.
+ * 2. AirCall handles ringing without presenting a full-screen Activity. Telecom and OEM
+ *    policies can still wake the panel and the OS retains its privacy indicators.
  */
 object HeadlessDialerController {
     private const val TAG = "HeadlessDialer"
