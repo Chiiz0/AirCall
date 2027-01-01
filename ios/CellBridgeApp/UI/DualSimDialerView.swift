@@ -239,12 +239,12 @@ public struct DualSimDialerView: View {
                 }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 if state.sims.isEmpty {
                     ForEach([Int32(1), Int32(2)], id: \.self) { fallbackSub in
                         compactSimPill(
-                            title: "SIM\(fallbackSub)",
-                            badge: "待同步",
+                            slotNumber: Int(fallbackSub),
+                            carrierTitle: "待同步",
                             signalLevel: 0,
                             selected: state.selectedDialSubID == fallbackSub
                         ) {
@@ -256,10 +256,14 @@ public struct DualSimDialerView: View {
                         }
                     }
                 } else {
-                    ForEach(state.sims) { sim in
+                    ForEach(Array(state.sims.enumerated()), id: \.element.id) { idx, sim in
+                        let slotNum = Int((sim.slot_index ?? Int32(idx)) + 1)
+                        let carrierOnly = (sim.carrier_name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+                            $0.isEmpty ? nil : $0
+                        } ?? "卡\(slotNum)"
                         compactSimPill(
-                            title: sim.displayLabel,
-                            badge: sim.network_type ?? "5G",
+                            slotNumber: slotNum,
+                            carrierTitle: carrierOnly,
                             signalLevel: Int(sim.signal_level ?? 4),
                             selected: state.selectedDialSubID == sim.sub_id
                         ) {
@@ -274,32 +278,33 @@ public struct DualSimDialerView: View {
             }
             .padding(4)
             .background(Color(.secondarySystemBackground), in: Capsule())
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 14)
         }
     }
 
     private func compactSimPill(
-        title: String,
-        badge: String,
+        slotNumber: Int,
+        carrierTitle: String,
         signalLevel: Int,
         selected: Bool,
         onTap: @escaping () -> Void
     ) -> some View {
         Button(action: onTap) {
             HStack(spacing: 6) {
-                Image(systemName: "simcard.fill")
-                    .font(.caption2)
-                Text(title)
+                Text("\(slotNumber)")
+                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                    .frame(width: 16, height: 15)
+                    .background(
+                        selected ? Color.white : Color.primary.opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                    )
+                    .foregroundStyle(selected ? Color.accentColor : Color.primary.opacity(0.8))
+
+                Text(carrierTitle)
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
-                Text(badge)
-                    .font(.system(size: 10, weight: .medium))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(
-                        selected ? Color.white.opacity(0.22) : Color(.tertiarySystemFill),
-                        in: Capsule()
-                    )
+                    .minimumScaleFactor(0.76)
+
                 SignalBarsMiniView(level: signalLevel, tint: selected ? .white : .secondary)
             }
             .frame(maxWidth: .infinity)
