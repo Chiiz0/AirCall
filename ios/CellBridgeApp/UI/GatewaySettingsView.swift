@@ -2,19 +2,38 @@
 import SwiftUI
 import UIKit
 
+private struct GatewayNodePicker: View {
+    @Binding var selection: SharedKeychain.NodeSelection
+    let hasSecondary: Bool
+
+    var body: some View {
+        Picker("连接方式", selection: Binding(
+            get: { selection.available(hasSecondary: hasSecondary) },
+            set: { selection = $0 }
+        )) {
+            Text("自动优选").tag(SharedKeychain.NodeSelection.automatic)
+            Text("固定主节点").tag(SharedKeychain.NodeSelection.primary)
+            if hasSecondary {
+                Text("固定备用节点").tag(SharedKeychain.NodeSelection.secondary)
+            }
+        }
+    }
+}
+
 public struct GatewaySettingsView: View {
     @Bindable var state: BridgeAppState
 
     @State private var showQRScanner: Bool = false
     @State private var showPairingSheet: Bool = false
     @State private var confirmClearData: Bool = false
-    @State private var isProbingNodes: Bool = false
+    @State private var currentProbe: UUID?
     @State private var nodeReports: [SharedKeychain.HealthNodeProbeReport] = []
     @State private var selectedMode: CallUIModePreference = CallUIModePreference(rawValue: SharedKeychain.callUIModeRaw) ?? .auto
     @State private var bannerMessage: String?
 
     @State private var wssURL: String = SharedKeychain.serverWSSURL
     @State private var secondaryWSSURL: String = SharedKeychain.secondaryServerWSSURL
+    @State private var nodeSelection = SharedKeychain.nodeSelection
     @State private var signedJWT: String = SharedKeychain.iosSignedJWT
     @State private var smsAESKeyB64: String = SharedKeychain.smsAESKeyBase64
     @State private var rootCAPEM: String = SharedKeychain.serverRootCAPEM
@@ -22,6 +41,10 @@ public struct GatewaySettingsView: View {
     private var configuredEndpoints: [String] {
         SharedKeychain.buildDistinctWSSEndpoints(primary: wssURL, secondary: secondaryWSSURL)
     }
+
+    private var isProbingNodes: Bool { currentProbe != nil }
+
+    private var isInCall: Bool { state.activeCall != nil || state.callUIManager.hasActiveCall }
 
     private var isPaired: Bool {
         let hasCustomHost = !wssURL.contains("127.0.0.1") && !wssURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -48,7 +71,7 @@ public struct GatewaySettingsView: View {
             return state.activeServerNodeLabel
         }
         if isPaired {
-            return SharedKeychain.compactHostPort(wssURL)
+            return SharedKeychain.compactHostPort(nodeSelection == .secondary ? secondaryWSSURL : wssURL)
         }
         return "扫码或输入配对码即可接入自建中继"
     }
@@ -67,33 +90,49 @@ public struct GatewaySettingsView: View {
                     connectionOverviewCard
 
                     if isPaired && !state.isDemoMode {
+                        GatewayNodePicker(
+                            selection: Binding(get: { nodeSelection }, set: selectNode),
+                            hasSecondary: configuredEndpoints.count == 2
+                        )
+                        .disabled(isInCall)
+
                         ForEach(displayedNodes) { item in
                             nodeLatencyRow(item)
                         }
 
-                        Button {
-                            DialerFeedbackEngine.shared.playSelectionTick()
-                            Task { await refreshNodeProbe(reconnectIfFaster: true) }
-                        } label: {
-                            HStack(spacing: 8) {
-                                if isProbingNodes {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                } else {
-                                    Image(systemName: "bolt.horizontal.circle.fill")
-                                        .foregroundStyle(.blue)
+                        if nodeSelection == .automatic {
+                            Button {
+                                DialerFeedbackEngine.shared.playSelectionTick()
+                                Task { await refreshNodeProbe(reconnectIfFaster: true) }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if isProbingNodes {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Image(systemName: "bolt.horizontal.circle.fill")
+                                            .foregroundStyle(.blue)
+                                    }
+                                    Text(isProbingNodes ? "正在检测节点延迟…" : "重新测速并优选节点")
+                                        .font(.subheadline.weight(.medium))
                                 }
-                                Text(isProbingNodes ? "正在检测节点延迟…" : "重新测速并优选节点")
-                                    .font(.subheadline.weight(.medium))
                             }
+                            .disabled(isProbingNodes || isInCall)
                         }
-                        .disabled(isProbingNodes)
                     }
                 } header: {
                     Text("当前连接与节点")
                 } footer: {
-                    if configuredEndpoints.count >= 2 {
-                        Text("已启用国内外双节点智能选路：国内网络自动走国内节点，海外网络自动走国际节点，单节点维护无缝切换。")
+                    if isPaired && !state.isDemoMode {
+                        if isInCall {
+                            Text("通话结束后可切换节点。")
+                        } else if nodeSelection != .automatic {
+                            Text("启动和重连时只连接所选节点，跳过测速。节点不可用时，请手动切换。")
+                        } else if configuredEndpoints.count == 2 {
+                            Text("自动测速并选择可用节点。固定节点后，启动和重连时将跳过测速。")
+                        } else {
+                            Text("可在「节点地址与证书密钥」中添加备用节点。")
+                        }
                     }
                 }
 
@@ -137,6 +176,7 @@ public struct GatewaySettingsView: View {
                         }
                     }
                 }
+                .disabled(isInCall)
 
                 // 3. Call Interface Preference (Instant Apply)
                 Section {
@@ -183,6 +223,7 @@ public struct GatewaySettingsView: View {
                         } label: {
                             Label("解除配对并清除本地记录", systemImage: "trash")
                         }
+                        .disabled(isInCall)
                     }
                 }
             }
@@ -190,7 +231,7 @@ public struct GatewaySettingsView: View {
             .navigationTitle("网关配置")
             .onAppear {
                 syncLocalFieldsFromKeychain()
-                if isPaired && !state.isDemoMode && nodeReports.isEmpty {
+                if nodeSelection == .automatic && nodeReports.isEmpty {
                     Task { await refreshNodeProbe(reconnectIfFaster: false) }
                 }
             }
@@ -224,6 +265,7 @@ public struct GatewaySettingsView: View {
                 titleVisibility: .visible
             ) {
                 Button("解除配对并清除数据", role: .destructive) {
+                    guard !isInCall else { return }
                     state.resetAllCredentialsAndLocalHistory()
                     nodeReports = []
                     syncLocalFieldsFromKeychain()
@@ -338,6 +380,10 @@ public struct GatewaySettingsView: View {
 
     private func isActiveHost(_ hostPort: String) -> Bool {
         guard !hostPort.isEmpty else { return false }
+        if nodeSelection != .automatic {
+            let pinned = nodeSelection == .primary ? wssURL : secondaryWSSURL
+            return SharedKeychain.compactHostPort(pinned).caseInsensitiveCompare(hostPort) == .orderedSame
+        }
         if state.activeServerNodeLabel.localizedCaseInsensitiveContains(hostPort) {
             return true
         }
@@ -361,15 +407,26 @@ public struct GatewaySettingsView: View {
 
     private func nodeLatencyRow(_ item: SharedKeychain.HealthNodeProbeReport) -> some View {
         let active = state.serverConnected && isActiveHost(item.hostPort)
+        let isPrimary = item.baseURL.caseInsensitiveCompare(SharedKeychain.normalizeEnrollServerBaseURL(wssURL)) == .orderedSame
+        let role = isPrimary ? "主节点" : "备用节点"
+        let status: (symbol: String, tint: Color) = if active {
+            ("checkmark.circle.fill", .green)
+        } else if item.reachable {
+            ("circle.fill", .green.opacity(0.65))
+        } else if item.errorMessage != nil {
+            ("exclamationmark.circle", .orange)
+        } else {
+            ("circle", .secondary)
+        }
         return HStack(spacing: 10) {
-            Image(systemName: active ? "checkmark.circle.fill" : (item.reachable ? "circle.fill" : "exclamationmark.circle"))
+            Image(systemName: status.symbol)
                 .font(.system(size: active ? 16 : 9, weight: .semibold))
-                .foregroundStyle(active ? .green : (item.reachable ? .green.opacity(0.65) : .orange))
+                .foregroundStyle(status.tint)
                 .frame(width: 18)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(item.regionTitle)
+                    Text(nodeSelection == .automatic ? "\(role) · \(item.regionTitle)" : role)
                         .font(.subheadline.weight(active ? .semibold : .regular))
                     if active {
                         Text("当前使用")
@@ -413,22 +470,41 @@ public struct GatewaySettingsView: View {
         return pinnedCACount > 0 ? "\(nodeText) · 自建 CA" : "\(nodeText) · 公网 TLS"
     }
 
+    private func selectNode(_ selection: SharedKeychain.NodeSelection) {
+        guard !isInCall, selection != nodeSelection else { return }
+        DialerFeedbackEngine.shared.playSelectionTick()
+        state.setNodeSelection(selection)
+        syncLocalFieldsFromKeychain()
+        if nodeSelection == .automatic {
+            Task { await refreshNodeProbe(reconnectIfFaster: false) }
+        }
+    }
+
+    private var canProbeNodes: Bool {
+        isPaired && !state.isDemoMode && !isInCall &&
+            nodeSelection == .automatic && SharedKeychain.nodeSelection == .automatic
+    }
+
     private func refreshNodeProbe(reconnectIfFaster: Bool) async {
-        guard !isProbingNodes else { return }
-        isProbingNodes = true
+        guard canProbeNodes, !isProbingNodes else { return }
+        let probe = UUID()
+        currentProbe = probe
         let reports = await SharedKeychain.probeServerHealthNodes(
             wssOrBaseURL: wssURL,
             secondaryWSSOrBaseURL: secondaryWSSURL,
             rootCAPEM: rootCAPEM
         )
+        // The user may have pinned a node or changed credentials while the requests were in flight.
+        guard currentProbe == probe else { return }
+        currentProbe = nil
+        guard canProbeNodes else { return }
         nodeReports = reports
-        isProbingNodes = false
 
         if reconnectIfFaster {
             if let fastest = reports.first(where: { $0.reachable && $0.rttMs != nil }) {
                 if !state.serverConnected || !isActiveHost(fastest.hostPort) {
                     state.wsClient.reconnectWithUpdatedCredentials()
-                    bannerMessage = "已优选并切换至 \(fastest.regionTitle) (\(fastest.rttMs ?? 0) ms)"
+                    bannerMessage = "\(fastest.regionTitle) 延迟最低，正在重新连接…"
                 } else {
                     bannerMessage = "当前已处于最优节点 \(fastest.regionTitle) (\(fastest.rttMs ?? 0) ms)"
                 }
@@ -439,6 +515,12 @@ public struct GatewaySettingsView: View {
     }
 
     private func syncLocalFieldsFromKeychain() {
+        if nodeSelection != SharedKeychain.nodeSelection || wssURL != SharedKeychain.serverWSSURL ||
+            secondaryWSSURL != SharedKeychain.secondaryServerWSSURL || rootCAPEM != SharedKeychain.serverRootCAPEM {
+            nodeReports = []
+            currentProbe = nil
+        }
+        nodeSelection = SharedKeychain.nodeSelection
         wssURL = SharedKeychain.serverWSSURL
         secondaryWSSURL = SharedKeychain.secondaryServerWSSURL
         signedJWT = SharedKeychain.iosSignedJWT
@@ -516,6 +598,7 @@ private struct ManualPairingSheet: View {
                     }
                 }
             }
+            .disabled(state.activeCall != nil || state.callUIManager.hasActiveCall)
             .navigationTitle("配对接入")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -575,6 +658,7 @@ private struct AdvancedGatewaySettingsView: View {
 
     @State private var primaryHostInput: String = SharedKeychain.compactHostPort(SharedKeychain.serverWSSURL)
     @State private var secondaryHostInput: String = SharedKeychain.compactHostPort(SharedKeychain.secondaryServerWSSURL)
+    @State private var nodeSelection = SharedKeychain.nodeSelection
     @State private var signedJWT: String = SharedKeychain.iosSignedJWT
     @State private var smsAESKeyB64: String = SharedKeychain.smsAESKeyBase64
     @State private var rootCAPEM: String = SharedKeychain.serverRootCAPEM
@@ -601,6 +685,20 @@ private struct AdvancedGatewaySettingsView: View {
         signedJWT.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".").count == 3
     }
 
+    private var primaryEndpoint: String {
+        SharedKeychain.endpointForHostInput(primaryHostInput, stored: SharedKeychain.serverWSSURL)
+    }
+
+    private var secondaryEndpoint: String {
+        SharedKeychain.endpointForHostInput(secondaryHostInput, stored: SharedKeychain.secondaryServerWSSURL)
+    }
+
+    private var hasSecondary: Bool {
+        SharedKeychain.buildDistinctWSSEndpoints(primary: primaryEndpoint, secondary: secondaryEndpoint).count == 2
+    }
+
+    private var isInCall: Bool { state.activeCall != nil || state.callUIManager.hasActiveCall }
+
     var body: some View {
         Form {
             Section {
@@ -619,10 +717,19 @@ private struct AdvancedGatewaySettingsView: View {
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                 }
+
+                GatewayNodePicker(selection: $nodeSelection, hasSecondary: hasSecondary)
+                    .disabled(isInCall)
             } header: {
                 Text("服务器节点地址")
             } footer: {
-                Text("支持直接填写 域名:端口（自动补全安全 WSS 路径），同时填写国内与海外两个互联节点即可自动测速秒切。")
+                if isInCall {
+                    Text("通话结束后可保存节点配置。")
+                } else if nodeSelection == .secondary && !hasSecondary {
+                    Text("当前没有独立的备用节点，保存后将固定主节点。")
+                } else {
+                    Text("填写域名和端口即可自动补全 WSS 地址。固定节点后，启动和重连时只连接该节点，不测速、不自动切换。")
+                }
             }
 
             Section {
@@ -742,6 +849,7 @@ private struct AdvancedGatewaySettingsView: View {
                     saveChanges()
                 }
                 .fontWeight(.semibold)
+                .disabled(isInCall || isFetchingCA)
             }
         }
     }
@@ -749,9 +857,9 @@ private struct AdvancedGatewaySettingsView: View {
     private func fetchCAFromConfiguredNodes() {
         isFetchingCA = true
         localStatus = nil
-        let candidates = [primaryHostInput, secondaryHostInput].filter {
-            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
+        let candidates = SharedKeychain.resolvedWSSURLs(
+            primary: primaryEndpoint, secondary: secondaryEndpoint, selection: nodeSelection
+        )
         Task {
             do {
                 let fetched = try await SharedKeychain.fetchServerRootCAPEM(candidates: candidates)
@@ -765,17 +873,25 @@ private struct AdvancedGatewaySettingsView: View {
     }
 
     private func saveChanges() {
-        let normPrimary = SharedKeychain.normalizeRawWSSEndpoint(primaryHostInput)
-        let normSecondary = SharedKeychain.normalizeRawWSSEndpoint(secondaryHostInput)
+        guard !isInCall else { return }
+        guard !primaryEndpoint.isEmpty else {
+            localStatus = "请输入有效的主节点地址"
+            return
+        }
+        guard secondaryHostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasSecondary else {
+            localStatus = "请填写与主节点不同的有效备用地址，或留空"
+            return
+        }
         let currentMode = CallUIModePreference(rawValue: SharedKeychain.callUIModeRaw) ?? .auto
         state.isDemoMode = false
         state.saveSettingsAndReconnect(
-            wssURL: normPrimary.isEmpty ? SharedKeychain.serverWSSURL : normPrimary,
-            secondaryWSSURL: normSecondary,
+            wssURL: primaryEndpoint,
+            secondaryWSSURL: secondaryEndpoint,
             jwt: signedJWT,
             aesKeyB64: smsAESKeyB64,
             rootCAPEM: rootCAPEM,
-            uiMode: currentMode
+            uiMode: currentMode,
+            nodeSelection: nodeSelection.available(hasSecondary: hasSecondary)
         )
         onSaved("已保存节点配置并重新连接")
         dismiss()

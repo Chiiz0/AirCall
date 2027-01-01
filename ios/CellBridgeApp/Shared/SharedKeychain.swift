@@ -14,6 +14,7 @@ public enum SharedKeychain {
         static let serverRootCAPEM = "server_root_ca_pem"
         static let serverWSSURL = "server_wss_url"
         static let secondaryServerWSSURL = "secondary_server_wss_url"
+        static let nodeSelection = "node_selection"
         static let lastBestWSSEndpoint = "last_best_wss_endpoint"
         static let callUIMode = "call_ui_mode"
         static let deviceID = "ios_device_id"
@@ -114,8 +115,51 @@ public enum SharedKeychain {
         return "\(prefix) · \(hostPort) (\(rttMs)ms)"
     }
 
+    public enum NodeSelection: String, CaseIterable, Sendable {
+        case automatic, primary, secondary
+
+        init(storedValue: String?) {
+            self = storedValue.flatMap(Self.init(rawValue:)) ?? .automatic
+        }
+
+        // Removing a pinned alternate must not silently turn probing back on.
+        func available(hasSecondary: Bool) -> Self {
+            self == .secondary && !hasSecondary ? .primary : self
+        }
+    }
+
+    public static var nodeSelection: NodeSelection {
+        get {
+            let stored = NodeSelection(storedValue: sharedDefaults.string(forKey: Keys.nodeSelection))
+            return stored.available(hasSecondary: hasSecondaryNode)
+        }
+        set {
+            let selection = newValue.available(hasSecondary: hasSecondaryNode)
+            sharedDefaults.set(selection.rawValue, forKey: Keys.nodeSelection)
+        }
+    }
+
+    private static var hasSecondaryNode: Bool {
+        buildDistinctWSSEndpoints(primary: serverWSSURL, secondary: secondaryServerWSSURL).count == 2
+    }
+
     public static func configuredWSSURLs() -> [String] {
-        buildDistinctWSSEndpoints(primary: serverWSSURL, secondary: secondaryServerWSSURL)
+        resolvedWSSURLs(primary: serverWSSURL, secondary: secondaryServerWSSURL, selection: nodeSelection)
+    }
+
+    public static func resolvedWSSURLs(primary: String, secondary: String, selection: NodeSelection) -> [String] {
+        let endpoints = buildDistinctWSSEndpoints(primary: primary, secondary: secondary)
+        switch selection.available(hasSecondary: endpoints.count == 2) {
+        case .automatic: return endpoints
+        case .primary: return buildDistinctWSSEndpoints(primary: primary, secondary: "")
+        case .secondary: return [endpoints[1]]
+        }
+    }
+
+    // Settings displays host:port only. Saving an untouched field must keep its scheme, path and query.
+    static func endpointForHostInput(_ input: String, stored: String) -> String {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == compactHostPort(stored) ? stored : normalizeRawWSSEndpoint(trimmed)
     }
 
     public static func normalizeRawWSSEndpoint(_ raw: String) -> String {
@@ -123,17 +167,19 @@ public enum SharedKeychain {
         guard !trimmed.isEmpty else { return "" }
         let lower = trimmed.lowercased()
         if lower.hasPrefix("wss://") || lower.hasPrefix("ws://") {
-            if lower.contains("/ws") {
-                return trimmed
+            guard var components = URLComponents(string: trimmed), let host = components.host, !host.isEmpty else {
+                return ""
             }
-            let base = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
-            return "\(base)/ws?role=ios&format=json"
+            guard components.path.isEmpty || components.path == "/" else { return trimmed }
+            components.path = "/ws"
+            if components.query == nil { components.query = "role=ios&format=json" }
+            return components.string ?? ""
         }
         let httpsBase = normalizeEnrollServerBaseURL(trimmed)
-        guard !httpsBase.isEmpty else { return "" }
         if httpsBase.lowercased().hasPrefix("http://") {
             return "ws://" + httpsBase.dropFirst(7) + "/ws?role=ios&format=json"
         }
+        guard httpsBase.lowercased().hasPrefix("https://") else { return "" }
         return "wss://" + httpsBase.dropFirst(8) + "/ws?role=ios&format=json"
     }
 
@@ -422,12 +468,27 @@ public enum SharedKeychain {
         return bundle
     }
 
+    static func provisionedEndpoints(
+        _ bundle: ProvisioningBundle, primary: String, secondary: String
+    ) -> (primary: String, secondary: String) {
+        let suppliedPrimary = bundle.wssURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let nextPrimary = suppliedPrimary.isEmpty ? primary : suppliedPrimary
+        // A partial credential refresh keeps local addresses. Never send newly paired credentials
+        // to the previous gateway's alternate when pairing with a different single-node server.
+        let sameServer = normalizeEnrollServerBaseURL(nextPrimary).caseInsensitiveCompare(
+            normalizeEnrollServerBaseURL(primary)
+        ) == .orderedSame
+        return (nextPrimary, bundle.altWSSURL ?? (sameServer ? secondary : ""))
+    }
+
     public static func applyProvisioningBundle(_ bundle: ProvisioningBundle) {
-        if let wss = bundle.wssURL, !wss.isEmpty {
-            serverWSSURL = wss
-        }
-        if let alt = bundle.altWSSURL, !alt.isEmpty {
-            secondaryServerWSSURL = alt
+        let nodes = provisionedEndpoints(bundle, primary: serverWSSURL, secondary: secondaryServerWSSURL)
+        if nodes.primary != serverWSSURL || nodes.secondary != secondaryServerWSSURL {
+            let selection = nodeSelection
+            serverWSSURL = nodes.primary
+            secondaryServerWSSURL = nodes.secondary
+            nodeSelection = selection
+            lastBestWSSEndpoint = ""
         }
         if let jwt = bundle.jwt, !jwt.isEmpty {
             iosSignedJWT = jwt
@@ -447,6 +508,7 @@ public enum SharedKeychain {
         serverRootCAPEM = ""
         sharedDefaults.removeObject(forKey: Keys.serverWSSURL)
         sharedDefaults.removeObject(forKey: Keys.secondaryServerWSSURL)
+        sharedDefaults.removeObject(forKey: Keys.nodeSelection)
         sharedDefaults.removeObject(forKey: Keys.lastBestWSSEndpoint)
     }
 

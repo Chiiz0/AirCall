@@ -494,6 +494,10 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     }
 
     public func handlePairingDeepLink(_ url: URL) {
+        guard !callUIManager.hasActiveCall else {
+            pairingBannerMessage = "请在通话结束后重新打开配对链接"
+            return
+        }
         let raw = url.absoluteString
         if raw.lowercased().hasPrefix("cellbridge://enroll"),
            let desc = SharedKeychain.parseEnrollmentDescriptor(serverOrLink: raw) {
@@ -797,16 +801,27 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         wsClient.send(env, queueIfOffline: true)
     }
 
+    public func setNodeSelection(_ selection: SharedKeychain.NodeSelection) {
+        guard !callUIManager.hasActiveCall, selection != SharedKeychain.nodeSelection else { return }
+        SharedKeychain.nodeSelection = selection
+        activeServerNodeLabel = ""
+        wsClient.reconnectWithUpdatedCredentials()
+    }
+
     public func saveSettingsAndReconnect(
         wssURL: String,
         secondaryWSSURL: String = SharedKeychain.secondaryServerWSSURL,
         jwt: String,
         aesKeyB64: String,
         rootCAPEM: String = SharedKeychain.serverRootCAPEM,
-        uiMode: CallUIModePreference
+        uiMode: CallUIModePreference,
+        nodeSelection: SharedKeychain.NodeSelection = SharedKeychain.nodeSelection
     ) {
+        guard !callUIManager.hasActiveCall else { return }
         SharedKeychain.serverWSSURL = wssURL
         SharedKeychain.secondaryServerWSSURL = secondaryWSSURL
+        SharedKeychain.nodeSelection = nodeSelection
+        activeServerNodeLabel = ""
         SharedKeychain.iosSignedJWT = jwt
         SharedKeychain.smsAESKeyBase64 = aesKeyB64
         SharedKeychain.serverRootCAPEM = rootCAPEM
