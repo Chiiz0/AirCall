@@ -4,15 +4,6 @@ import android.content.Context
 import android.provider.Settings
 import com.cellbridge.agent.hardware.DeviceProfile
 
-internal enum class QuietSetting {
-    STAY_AWAKE, CALL_VIBRATION;
-
-    fun accepts(value: Int): Boolean = when (this) {
-        STAY_AWAKE -> value in 0..15 // AC, USB, wireless and dock bit mask
-        CALL_VIBRATION -> value in 0..1
-    }
-}
-
 internal data class QuietBackup(val original: Int, val released: Boolean = false)
 internal enum class QuietAction { ENABLE, RESUME, SUSPEND, DISABLE }
 
@@ -21,7 +12,7 @@ internal enum class QuietAction { ENABLE, RESUME, SUSPEND, DISABLE }
  * external changes, including changes made between a normal shutdown and the next launch.
  * A killed process may leave the quiet value applied. Keep the durable backup in that case.
  */
-internal fun QuietSetting.transition(
+internal fun transitionCallVibration(
     action: QuietAction,
     backup: QuietBackup?,
     read: () -> Int?,
@@ -29,9 +20,9 @@ internal fun QuietSetting.transition(
     write: (Int) -> Unit
 ): Boolean {
     if (action != QuietAction.ENABLE && backup == null) return true
-    val live = read()?.takeIf(::accepts) ?: return false
+    val live = read()?.takeIf { it in 0..1 } ?: return false
     if (backup != null) {
-        if (backup.original <= 0 || !accepts(backup.original)) return false
+        if (backup.original != 1) return false
         val expected = if (backup.released) backup.original else 0
         if (live != expected) return remember(null)
     }
@@ -66,63 +57,50 @@ internal class QuietGatewaySettings(context: Context) {
     val hasCallVibration = DeviceProfile.model.equals("PHB110", true) &&
         DeviceProfile.romFamily.startsWith("ColorOS V16.")
     val enabled: Boolean get() = saved.getBoolean(ENABLED, false)
-    val needsRestore: Boolean get() = QuietSetting.values().any { saved.contains(it.name) }
+    val needsRestore: Boolean get() = saved.contains(VIBRATION)
 
-    fun read(setting: QuietSetting): Int? = runCatching {
-        when (setting) {
-            QuietSetting.STAY_AWAKE -> Settings.Global.getInt(resolver, Settings.Global.STAY_ON_WHILE_PLUGGED_IN)
-            QuietSetting.CALL_VIBRATION -> if (hasCallVibration) {
-                Settings.System.getInt(resolver, NOTIFICATION_ON_CONNECTED)
-            } else null
-        }
-    }.getOrNull()?.takeIf(setting::accepts)
+    fun vibration(): Int? = runCatching {
+        if (hasCallVibration) Settings.System.getInt(resolver, NOTIFICATION_ON_CONNECTED) else null
+    }.getOrNull()?.takeIf { it in 0..1 }
 
     fun setEnabled(enable: Boolean): Boolean = synchronized(editLock) {
-        if (enable && (enabled || needsRestore)) return false
+        if (enable && (!hasCallVibration || enabled || needsRestore)) return false
         if (!saved.edit().putBoolean(ENABLED, enable).commit()) return false
-        applyAll(if (enable) QuietAction.ENABLE else QuietAction.DISABLE)
+        applyVibration(if (enable) QuietAction.ENABLE else QuietAction.DISABLE)
     }
 
     fun serviceStarted(): Boolean = synchronized(editLock) {
-        if (enabled) applyAll(QuietAction.RESUME) else !needsRestore || applyAll(QuietAction.DISABLE)
+        // Forget the early build's backup without touching Developer options.
+        if (saved.contains("STAY_AWAKE")) {
+            saved.edit().remove("STAY_AWAKE").remove("STAY_AWAKE_released").apply()
+        }
+        if (enabled) applyVibration(QuietAction.RESUME) else !needsRestore || applyVibration(QuietAction.DISABLE)
     }
 
     fun serviceStopping(): Boolean = synchronized(editLock) {
-        !enabled || applyAll(QuietAction.SUSPEND)
+        !enabled || applyVibration(QuietAction.SUSPEND)
     }
 
-    private fun applyAll(action: QuietAction): Boolean {
-        var successful = true
-        for (setting in QuietSetting.values()) {
-            if (setting == QuietSetting.CALL_VIBRATION && !hasCallVibration && !saved.contains(setting.name)) continue
-            val released = setting.name + "_released"
-            val backup = if (saved.contains(setting.name)) {
-                QuietBackup(saved.getInt(setting.name, 0), saved.getBoolean(released, false))
-            } else null
-            val changed = setting.transition(
-                action, backup,
-                read = { read(setting) },
-                remember = { value ->
-                    val edit = saved.edit()
-                    if (value == null) edit.remove(setting.name).remove(released)
-                    else edit.putInt(setting.name, value.original).putBoolean(released, value.released)
-                    edit.commit()
-                },
-                write = { value ->
-                    when (setting) {
-                        QuietSetting.STAY_AWAKE ->
-                            Settings.Global.putInt(resolver, Settings.Global.STAY_ON_WHILE_PLUGGED_IN, value)
-                        QuietSetting.CALL_VIBRATION ->
-                            Settings.System.putInt(resolver, NOTIFICATION_ON_CONNECTED, value)
-                    }
-                }
-            )
-            if (!changed) successful = false
-        }
-        return successful
+    private fun applyVibration(action: QuietAction): Boolean {
+        val backup = if (needsRestore) {
+            QuietBackup(saved.getInt(VIBRATION, 0), saved.getBoolean(RELEASED, false))
+        } else null
+        return transitionCallVibration(
+            action, backup,
+            read = ::vibration,
+            remember = { value ->
+                val edit = saved.edit()
+                if (value == null) edit.remove(VIBRATION).remove(RELEASED)
+                else edit.putInt(VIBRATION, value.original).putBoolean(RELEASED, value.released)
+                edit.commit()
+            },
+            write = { Settings.System.putInt(resolver, NOTIFICATION_ON_CONNECTED, it) }
+        )
     }
 
     companion object {
+        private const val VIBRATION = "CALL_VIBRATION"
+        private const val RELEASED = "CALL_VIBRATION_released"
         private const val ENABLED = "enabled"
         private const val NOTIFICATION_ON_CONNECTED = "notification_on_connected"
         private val editLock = Any()

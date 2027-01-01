@@ -24,7 +24,6 @@ import androidx.core.widget.doAfterTextChanged
 import com.cellbridge.agent.CellBridgeApplication
 import com.cellbridge.agent.config.GatewayConfig
 import com.cellbridge.agent.config.QuietGatewaySettings
-import com.cellbridge.agent.config.QuietSetting
 import com.cellbridge.agent.config.RelayNodeDisplay
 import com.cellbridge.agent.hardware.ChargeControlCatalog
 import com.cellbridge.agent.hardware.DeviceProfile
@@ -83,7 +82,9 @@ class MainActivity : AppCompatActivity() {
             isAllCaps = false
             setOnClickListener { showQuietSettings() }
         }
-        container.addView(quietSettingsButton)
+        if (quietSettings.hasCallVibration || quietSettings.enabled || quietSettings.needsRestore) {
+            container.addView(quietSettingsButton)
+        }
 
         statusText = TextView(this).apply {
             textSize = 13f
@@ -438,7 +439,7 @@ class MainActivity : AppCompatActivity() {
         val active = quietSettings.enabled
         val restoring = active || quietSettings.needsRestore
         val state = if (active) (if (zh) "已开启" else "On") else (if (zh) "已关闭" else "Off")
-        fun status(setting: QuietSetting) = when (quietSettings.read(setting)) {
+        val vibration = when (quietSettings.vibration()) {
             null -> if (zh) "请查看系统设置" else "Check system settings"
             0 -> if (zh) "关" else "Off"
             else -> if (zh) "开" else "On"
@@ -452,15 +453,13 @@ class MainActivity : AppCompatActivity() {
             .setTitle("${quietSettingsButton.text} · $state")
             .setMessage(buildString {
                 if (zh) {
-                    appendLine("充电时保持唤醒  ·  ${status(QuietSetting.STAY_AWAKE)}")
-                    appendLine("对方接通或挂断时振动  ·  ${status(QuietSetting.CALL_VIBRATION)}")
+                    appendLine("对方接通或挂断时振动  ·  $vibration")
                     appendLine()
-                    append("开启后会关闭本机支持的上述系统选项，影响整台手机。关闭模式时会恢复原设置，并保留你后续的手动更改。一加 11 锁屏时，若系统电话在远程挂断后唤醒屏幕，将尝试通过 root 恢复熄屏。系统仍可能短暂亮屏并显示通话隐私提示。")
+                    append("开启后关闭整台手机的接通和挂断振动。关闭模式时恢复原设置，保留你后续的手动更改。一加 11 锁屏时，若系统电话在远程挂断后唤醒屏幕，将尝试通过 root 恢复熄屏。系统仍可能短暂亮屏并显示通话隐私提示。")
                 } else {
-                    appendLine("Stay awake while charging  ·  ${status(QuietSetting.STAY_AWAKE)}")
-                    appendLine("Vibrate on answer or disconnect  ·  ${status(QuietSetting.CALL_VIBRATION)}")
+                    appendLine("Vibrate on answer or disconnect  ·  $vibration")
                     appendLine()
-                    append("This mode turns off supported settings above for the whole phone. Turning it off restores the previous settings unless you changed them. On a locked OnePlus 11, root may restore sleep after a Telecom wake on disconnect. Brief wakes and privacy indicators may still occur.")
+                    append("This mode turns off call connection and disconnect vibration for the entire phone. Turning it off restores the previous settings unless you changed them. On a locked OnePlus 11, root may restore sleep after a Telecom wake on disconnect. Brief wakes and privacy indicators may still occur.")
                 }
             })
             .setNegativeButton(android.R.string.cancel, null)
@@ -480,8 +479,8 @@ class MainActivity : AppCompatActivity() {
             } else {
                 AlertDialog.Builder(this@MainActivity)
                     .setTitle(quietSettingsButton.text)
-                    .setMessage(if (chinese) "部分设置未能修改。请在开发者选项中查看「充电时保持唤醒」，在系统电话的「接听与挂断」中查看振动。" else
-                        "Some settings could not be changed. Check Stay awake in Developer options and vibration under Answer & end calls.")
+                    .setMessage(if (chinese) "未能修改振动设置，请在系统电话的「接听与挂断」中查看。" else
+                        "Could not change vibration. Check Answer & end calls in the Phone settings.")
                     .setPositiveButton(android.R.string.ok, null)
                     .setNeutralButton(if (chinese) "系统设置" else "Settings") { _, _ ->
                         runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
