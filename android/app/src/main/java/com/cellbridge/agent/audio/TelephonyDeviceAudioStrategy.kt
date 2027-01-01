@@ -46,7 +46,7 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
     override fun start(sampleRateHz: Int, onDownlinkFrame: (ByteArray) -> Unit): Boolean {
         if (running.get()) return true
 
-        val candidateRates = listOf(sampleRateHz, 48000, 32000, 16000, 8000).distinct()
+        val candidateRates = listOf(sampleRateHz, 16000, 48000, 32000, 8000).distinct()
         for (rate in candidateRates) {
             if (tryStart(rate, onDownlinkFrame)) {
                 return true
@@ -140,7 +140,7 @@ class TelephonyDeviceAudioStrategy(context: Context) : CallAudioTap {
                 )
                 .setBufferSizeInBytes(minPlayBuf)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
                 .build()
 
             if (track.state != AudioTrack.STATE_INITIALIZED) {

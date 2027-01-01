@@ -68,6 +68,7 @@ public final class ManualAudioSessionController: @unchecked Sendable {
 
         #if canImport(WebRTC)
         let rtcAudioSession = RTCAudioSession.sharedInstance()
+        rtcAudioSession.audioSessionDidActivate(audioSession)
         rtcAudioSession.lockForConfiguration()
         try? rtcAudioSession.setCategory(
             AVAudioSession.Category.playAndRecord,
@@ -78,8 +79,6 @@ public final class ManualAudioSessionController: @unchecked Sendable {
         try? rtcAudioSession.setPreferredSampleRate(48_000)
         try? rtcAudioSession.overrideOutputAudioPort(speakerOn ? .speaker : .none)
         rtcAudioSession.unlockForConfiguration()
-
-        rtcAudioSession.audioSessionDidActivate(audioSession)
         rtcAudioSession.isAudioEnabled = true
         #else
         try? audioSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetoothHFP, .allowBluetoothA2DP])

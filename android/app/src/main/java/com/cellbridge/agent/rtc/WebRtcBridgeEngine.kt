@@ -92,6 +92,7 @@ class WebRtcBridgeEngine(
     private val remoteDescReady = AtomicBoolean(false)
     private val digitalBridgeActive = AtomicBoolean(false)
     private val admRecordingActive = AtomicBoolean(false)
+    private val detachingDefaultMic = AtomicBoolean(false)
 
     // Single persistent high-priority OS thread (`tid`) feeding AudioRecordJni::OnDataIsRecorded so libwebrtc's
     // C++ `RTC_DCHECK_RUN_ON(&race_checker_)` never aborts across strategy hot-swaps or call transitions.
@@ -216,14 +217,23 @@ class WebRtcBridgeEngine(
             .setAudioSource(MediaRecorder.AudioSource.MIC)
             .setAudioRecordStateCallback(object : JavaAudioDeviceModule.AudioRecordStateCallback {
                 override fun onWebRtcAudioRecordStart() {
+                    // Stop WebRtcAudioRecord's physical MIC AudioRecordThread before it ever reads or calls
+                    // nativeDataIsRecorded, so AirCall-WebRtcADM is the sole JNI recording thread!
                     detachDefaultMicCaptureThread()
                     synchronized(admJniLock) {
                         admRecordingActive.set(true)
                     }
-                    Log.i(TAG, "WebRtcAudioRecord JNI recording active")
+                    Log.i(TAG, "WebRtcAudioRecord JNI recording active (physical MIC detached)")
                 }
 
                 override fun onWebRtcAudioRecordStop() {
+                    // When detachDefaultMicCaptureThread() sets keepAlive=false on AudioRecordThread,
+                    // AudioRecordThread stops physical MIC and fires onWebRtcAudioRecordStop() ~9ms later
+                    // while C++ AudioRecordJni remains active for the entire call. Ignore that 1-for-1 stop event!
+                    if (detachingDefaultMic.getAndSet(false) && (digitalBridgeActive.get() || peerConnection != null)) {
+                        Log.i(TAG, "Physical MIC capture thread exited cleanly; keeping digital JNI recording active")
+                        return
+                    }
                     synchronized(admJniLock) {
                         admRecordingActive.set(false)
                     }
@@ -280,11 +290,12 @@ class WebRtcBridgeEngine(
             val threadObj = audioThreadField?.get(wrar) as? Thread
             val onRecordThreadItself = threadObj === Thread.currentThread()
             if (threadObj != null && threadObj.isAlive) {
+                detachingDefaultMic.set(true)
                 val stopMethod = threadObj.javaClass.getDeclaredMethod("stopThread").apply {
                     isAccessible = true
                 }
                 stopMethod.invoke(threadObj)
-                // Never self-join when invoked from AudioRecordJavaThread's onWebRtcAudioRecordStart()!
+                // Never self-join when invoked from AudioRecordThread's onWebRtcAudioRecordStart()!
                 if (!onRecordThreadItself) {
                     threadObj.join(250)
                 }
@@ -325,6 +336,9 @@ class WebRtcBridgeEngine(
             synchronized(admJniLock) {
                 if (!digitalBridgeActive.get() || !admRecordingActive.get()) return@execute
                 val wrar = admAudioInputObj ?: return@execute
+                // WebRtcAudioRecord.stopRecording() nulls out both `audioThread` and `audioRecord` when C++
+                // AudioRecordJni::StopRecording() tears down the native recorder.
+                if (audioThreadField?.get(wrar) == null || rawAudioRecordField?.get(wrar) == null) return@execute
                 val directBuf = byteBufferField?.get(wrar) as? ByteBuffer ?: return@execute
                 val nativePtr = nativeAudioRecordField?.getLong(wrar) ?: 0L
                 val recordMethod = nativeDataIsRecordedMethod ?: return@execute

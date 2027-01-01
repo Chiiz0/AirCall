@@ -58,6 +58,7 @@ class AdaptiveCallAudioEngine(private val context: Context) {
         callConnected.set(connected)
         if (connected) {
             consecutiveZeroEnergyFrames.set(0)
+            (activeTap as? CallRedirectAudioStrategy)?.ensureRedirectModeAndRouting()
         }
     }
 
@@ -133,19 +134,24 @@ class AdaptiveCallAudioEngine(private val context: Context) {
                     lastCount = countNow
                 }
 
-                val readStalled = current.consecutiveReadErrors >= 20 || stalledPolls >= 4 // >= 2.0s zero reads
-                val zeroEnergyStalled = callConnected.get() && consecutiveZeroEnergyFrames.get() >= 175 // >= 3.5s pure 0s
+                val readStalled = current.consecutiveReadErrors >= 25 || stalledPolls >= 5 // >= 2.5s zero reads
+                // Never treat normal human silence as a HAL stall when Strategy A is hardware-routed to TYPE_TELEPHONY!
+                // Even on HALs that omit routedDevice metadata, allow >= 15s (750 frames) of continuous digital 0s before probing Strategy B.
+                val zeroEnergyStalled = callConnected.get() &&
+                    !current.isRoutedToTelephony &&
+                    consecutiveZeroEnergyFrames.get() >= 750
 
                 if (readStalled || zeroEnergyStalled) {
                     Log.w(
                         TAG,
                         "Strategy A live anomaly (readErrors=${current.consecutiveReadErrors}, stalledPolls=$stalledPolls, " +
-                            "zeroFrames=${consecutiveZeroEnergyFrames.get()}); attempting hot-swap to Strategy B TYPE_TELEPHONY"
+                            "zeroFrames=${consecutiveZeroEnergyFrames.get()}, route=${current.routedSummary}); probing Strategy B TYPE_TELEPHONY"
                     )
                     synchronized(this@AdaptiveCallAudioEngine) {
                         if (activeTap === current) {
                             current.stop()
                             val fallbackB = TelephonyDeviceAudioStrategy(context)
+                            val reengageA = CallRedirectAudioStrategy(context, allowInCallModeCompat = false)
                             val fallbackC = CallRedirectAudioStrategy(context, allowInCallModeCompat = true)
                             when {
                                 fallbackB.start(preferredRateHz, callback) -> {
@@ -153,17 +159,20 @@ class AdaptiveCallAudioEngine(private val context: Context) {
                                     consecutiveZeroEnergyFrames.set(0)
                                     Log.i(TAG, "Hot-swapped live call audio to Strategy B @ ${fallbackB.sampleRateHz}Hz")
                                 }
+                                // Prefer re-engaging clean MODE_CALL_REDIRECT (which disconnects physical earpiece!)
+                                // before falling back to MODE_IN_CALL compat where STREAM_VOICE_CALL cannot mute to 0.
+                                reengageA.start(preferredRateHz, callback) -> {
+                                    activeTap = reengageA
+                                    consecutiveZeroEnergyFrames.set(0)
+                                    Log.i(TAG, "Re-engaged Strategy A MODE_CALL_REDIRECT (${reengageA.routedSummary})")
+                                }
                                 fallbackC.start(preferredRateHz, callback) -> {
                                     activeTap = fallbackC
                                     consecutiveZeroEnergyFrames.set(0)
                                     Log.i(TAG, "Hot-swapped live call audio to Strategy C @ ${fallbackC.sampleRateHz}Hz")
                                 }
                                 else -> {
-                                    Log.w(TAG, "Fallback strategies B/C unavailable on ROM; re-engaging Strategy A")
-                                    if (current.start(preferredRateHz, callback)) {
-                                        activeTap = current
-                                        consecutiveZeroEnergyFrames.set(0)
-                                    }
+                                    Log.e(TAG, "All digital call audio recovery attempts failed")
                                 }
                             }
                         }
@@ -354,6 +363,8 @@ class AdaptiveCallAudioEngine(private val context: Context) {
             "rom" to DeviceProfile.romFamily,
             "preferred_strategy" to config.preferredAudioStrategy,
             "active_strategy" to activeStrategyName,
+            "route_summary" to ((activeTap as? CallRedirectAudioStrategy)?.routedSummary ?: "n/a"),
+            "total_dl_frames" to totalFramesDelivered.get().toString(),
             "sample_rate_hz" to rate.toString(),
             "frame_bytes_20ms" to WavPcmToolkit.frameBytesForRate(rate).toString(),
             "hidden_api_unlocked" to CellBridgeApplication.hiddenApiUnlocked.toString(),
