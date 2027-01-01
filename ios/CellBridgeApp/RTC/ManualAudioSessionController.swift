@@ -40,7 +40,7 @@ public final class ManualAudioSessionController: @unchecked Sendable {
         let webRTCConfig = RTCAudioSessionConfiguration.webRTC()
         webRTCConfig.category = AVAudioSession.Category.playAndRecord.rawValue
         webRTCConfig.mode = AVAudioSession.Mode.voiceChat.rawValue
-        webRTCConfig.categoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP]
+        webRTCConfig.categoryOptions = [.allowBluetooth, .allowBluetoothA2DP]
         RTCAudioSessionConfiguration.setWebRTC(webRTCConfig)
 
         let rtcAudioSession = RTCAudioSession.sharedInstance()
@@ -50,12 +50,12 @@ public final class ManualAudioSessionController: @unchecked Sendable {
         try? rtcAudioSession.setCategory(
             AVAudioSession.Category.playAndRecord,
             mode: AVAudioSession.Mode.voiceChat,
-            options: [.allowBluetoothHFP, .allowBluetoothA2DP]
+            options: [.allowBluetooth, .allowBluetoothA2DP]
         )
         rtcAudioSession.unlockForConfiguration()
         #else
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetoothHFP, .allowBluetoothA2DP])
+        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
         #endif
     }
 
@@ -73,7 +73,7 @@ public final class ManualAudioSessionController: @unchecked Sendable {
         try? rtcAudioSession.setCategory(
             AVAudioSession.Category.playAndRecord,
             mode: AVAudioSession.Mode.voiceChat,
-            options: [.allowBluetoothHFP, .allowBluetoothA2DP]
+            options: [.allowBluetooth, .allowBluetoothA2DP]
         )
         try? rtcAudioSession.setPreferredIOBufferDuration(0.02) // 20ms Opus frame alignment
         try? rtcAudioSession.setPreferredSampleRate(48_000)
@@ -81,7 +81,7 @@ public final class ManualAudioSessionController: @unchecked Sendable {
         rtcAudioSession.unlockForConfiguration()
         rtcAudioSession.isAudioEnabled = true
         #else
-        try? audioSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetoothHFP, .allowBluetoothA2DP])
+        try? audioSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
         try? audioSession.setPreferredIOBufferDuration(0.02)
         try? audioSession.setPreferredSampleRate(48_000)
         try? audioSession.overrideOutputAudioPort(speakerOn ? .speaker : .none)
