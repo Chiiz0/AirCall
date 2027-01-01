@@ -15,6 +15,7 @@ public enum SharedKeychain {
         static let serverWSSURL = "server_wss_url"
         static let secondaryServerWSSURL = "secondary_server_wss_url"
         static let nodeSelection = "node_selection"
+        static let nodeRegions = "verified_node_regions"
         static let lastBestWSSEndpoint = "last_best_wss_endpoint"
         static let callUIMode = "call_ui_mode"
         static let deviceID = "ios_device_id"
@@ -97,22 +98,79 @@ public enum SharedKeychain {
         }
     }
 
+    public enum NodeRegion: String, Sendable {
+        case domestic, international
+
+        public var title: String { self == .domestic ? "国内节点" : "国际节点" }
+
+        init?(marker: String) {
+            switch marker.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "cn", "china", "domestic": self = .domestic
+            case "global", "intl", "international", "overseas", "hk", "sg", "my", "us": self = .international
+            default: return nil
+            }
+        }
+    }
+
+    private static let nodeRegionLock = NSLock()
+
+    private static var verifiedNodeRegions: [String: String] {
+        sharedDefaults.dictionary(forKey: Keys.nodeRegions) as? [String: String] ?? [:]
+    }
+
+    /// Resolves labels locally. Storage slots describe pairing order, never geography.
+    public static func nodeRegion(for endpoint: String, nodeRegion: String = "", nodeID: String = "") -> NodeRegion? {
+        if let reported = NodeRegion(marker: nodeRegion) ?? NodeRegion(marker: nodeID) { return reported }
+        return localNodeRegion(for: endpoint, verified: verifiedNodeRegions)
+    }
+
+    static func localNodeRegion(for endpoint: String, verified: [String: String]) -> NodeRegion? {
+        let base = normalizeEnrollServerBaseURL(endpoint).lowercased()
+        if let saved = verified[base], let region = NodeRegion(rawValue: saved) { return region }
+        switch URLComponents(string: base)?.host {
+        case "aircall.infinimesh.cloud", "118.31.119.174": return .domestic
+        case "aircall.ezcnet.com", "47.57.245.116": return .international
+        default: return nil
+        }
+    }
+
+    public static func nodeTitle(for endpoint: String) -> String {
+        if let region = nodeRegion(for: endpoint) { return region.title }
+        let host = compactHostPort(endpoint)
+        return host.isEmpty ? "自建节点" : host
+    }
+
+    /// Only successful health responses can teach a region. Keep at most the configured origins,
+    /// without paths or device queries. Concurrent probes must not overwrite one another's entries.
+    private static func healthRegion(for base: String, response: [String: Any]?) -> NodeRegion? {
+        let region = NodeRegion(marker: response?["node_region"] as? String ?? "")
+            ?? NodeRegion(marker: response?["node_id"] as? String ?? "")
+        guard let region else { return nodeRegion(for: base) }
+        nodeRegionLock.withLock {
+            let origins = [serverWSSURL, secondaryServerWSSURL].map { normalizeEnrollServerBaseURL($0).lowercased() }
+            let key = normalizeEnrollServerBaseURL(base).lowercased()
+            guard !key.isEmpty, origins.contains(key) else { return }
+            let known = verifiedNodeRegions
+            var updated = known.filter { origins.contains($0.key) }
+            updated[key] = region.rawValue
+            if updated != known { sharedDefaults.set(updated, forKey: Keys.nodeRegions) }
+        }
+        return region
+    }
+
     public static func formatRegionalNodeSummary(
         nodeID: String,
         nodeRegion: String,
         hostPort: String,
         rttMs: Int
     ) -> String {
-        let regionKey = (nodeRegion.isEmpty ? nodeID : nodeRegion).lowercased()
-        let prefix: String = switch regionKey {
-        case "cn", "china", "domestic":
-            "国内节点"
-        case "global", "intl", "overseas", "hk", "sg", "my", "us":
-            "国际节点"
-        default:
-            nodeID.isEmpty ? "节点" : nodeID
-        }
-        return "\(prefix) · \(hostPort) (\(rttMs)ms)"
+        let region = Self.nodeRegion(for: hostPort, nodeRegion: nodeRegion, nodeID: nodeID)
+        return regionalSummary(region, hostPort: hostPort, rttMs: rttMs)
+    }
+
+    private static func regionalSummary(_ region: NodeRegion?, hostPort: String, rttMs: Int) -> String {
+        let prefix = region.map { "\($0.title) · " } ?? ""
+        return "\(prefix)\(hostPort) (\(rttMs)ms)"
     }
 
     public enum NodeSelection: String, CaseIterable, Sendable {
@@ -475,10 +533,17 @@ public enum SharedKeychain {
         let nextPrimary = suppliedPrimary.isEmpty ? primary : suppliedPrimary
         // A partial credential refresh keeps local addresses. Never send newly paired credentials
         // to the previous gateway's alternate when pairing with a different single-node server.
-        let sameServer = normalizeEnrollServerBaseURL(nextPrimary).caseInsensitiveCompare(
-            normalizeEnrollServerBaseURL(primary)
-        ) == .orderedSame
-        return (nextPrimary, bundle.altWSSURL ?? (sameServer ? secondary : ""))
+        func sameServer(_ lhs: String, _ rhs: String) -> Bool {
+            let origin = normalizeEnrollServerBaseURL(lhs)
+            return !origin.isEmpty && origin.caseInsensitiveCompare(normalizeEnrollServerBaseURL(rhs)) == .orderedSame
+        }
+        let nextSecondary = bundle.altWSSURL ?? (sameServer(nextPrimary, primary) ? secondary : "")
+        // Re-enrolling through the other relay can return the same pair in reverse order.
+        // Refresh both URLs, preserving which endpoint an existing fixed preference selects.
+        if sameServer(nextPrimary, secondary), sameServer(nextSecondary, primary) {
+            return (nextSecondary, nextPrimary)
+        }
+        return (nextPrimary, nextSecondary)
     }
 
     public static func applyProvisioningBundle(_ bundle: ProvisioningBundle) {
@@ -509,6 +574,7 @@ public enum SharedKeychain {
         sharedDefaults.removeObject(forKey: Keys.serverWSSURL)
         sharedDefaults.removeObject(forKey: Keys.secondaryServerWSSURL)
         sharedDefaults.removeObject(forKey: Keys.nodeSelection)
+        nodeRegionLock.withLock { sharedDefaults.removeObject(forKey: Keys.nodeRegions) }
         sharedDefaults.removeObject(forKey: Keys.lastBestWSSEndpoint)
     }
 
@@ -706,15 +772,9 @@ public enum SharedKeychain {
         let hostPort = base
             .replacingOccurrences(of: "https://", with: "")
             .replacingOccurrences(of: "http://", with: "")
-        var nodeID = ""
-        var nodeRegion = ""
-        if let obj = (try? JSONSerialization.jsonObject(with: resp.body)) as? [String: Any] {
-            nodeID = (obj["node_id"] as? String) ?? ""
-            nodeRegion = (obj["node_region"] as? String) ?? nodeID
-        }
-        let label = formatRegionalNodeSummary(
-            nodeID: nodeID,
-            nodeRegion: nodeRegion,
+        let response = (try? JSONSerialization.jsonObject(with: resp.body)) as? [String: Any]
+        let label = regionalSummary(
+            healthRegion(for: base, response: response),
             hostPort: hostPort,
             rttMs: resp.wireRttMs
         )
@@ -791,25 +851,19 @@ public enum SharedKeychain {
                                 hostPort: hostPort,
                                 reachable: false,
                                 rttMs: nil,
-                                regionTitle: "节点",
+                                regionTitle: nodeTitle(for: base),
                                 peerConnected: false,
                                 androidOnline: false,
                                 pushLabel: "",
                                 errorMessage: "HTTP \(resp.statusCode)"
                             ))
                         }
-                        var regionTitle = "节点"
+                        let response = (try? JSONSerialization.jsonObject(with: resp.body)) as? [String: Any]
+                        let regionTitle = healthRegion(for: base, response: response)?.title ?? hostPort
                         var peerConn = false
                         var androidOn = false
                         var pushLabel = "未启用 APNs"
-                        if let obj = (try? JSONSerialization.jsonObject(with: resp.body)) as? [String: Any] {
-                            let nodeId = (obj["node_id"] as? String) ?? ""
-                            let nodeRegion = ((obj["node_region"] as? String) ?? nodeId).lowercased()
-                            regionTitle = switch nodeRegion {
-                            case "cn", "china", "domestic": "国内节点"
-                            case "global", "intl", "overseas", "hk", "sg", "my", "us": "国际节点"
-                            default: nodeId.isEmpty ? "自建节点" : nodeId
-                            }
+                        if let obj = response {
                             peerConn = (obj["peer_connected"] as? Bool) == true
                             androidOn = (obj["android_online"] as? Bool) == true
                             let rawPush = (obj["push_mode"] as? String) ?? ""
@@ -836,7 +890,7 @@ public enum SharedKeychain {
                             hostPort: hostPort,
                             reachable: false,
                             rttMs: nil,
-                            regionTitle: "节点",
+                            regionTitle: nodeTitle(for: base),
                             peerConnected: false,
                             androidOnline: false,
                             pushLabel: "",
@@ -969,12 +1023,9 @@ public enum SharedKeychain {
             default: "未启用 APNs"
             }
             let rtcPort = (obj["rtc_udp_port"] as? Int) ?? 3479
-            let nodeId = (obj["node_id"] as? String) ?? ""
-            let nodeRegion = (obj["node_region"] as? String) ?? nodeId
             let peerConn = (obj["peer_connected"] as? Bool) == true
-            let regionLabel = formatRegionalNodeSummary(
-                nodeID: nodeId,
-                nodeRegion: nodeRegion,
+            let regionLabel = regionalSummary(
+                healthRegion(for: base, response: obj),
                 hostPort: hostPort,
                 rttMs: rttMs
             )

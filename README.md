@@ -103,7 +103,7 @@ flowchart LR
 - **Global & China `CH/A` Call UI**: Unified adapter supporting both `CallKit` (`CXProvider`) and China-compliant `LiveCommunicationKit` (`ConversationManager`), complete with call hold, mute, speaker/Bluetooth routing, and local contact resolution.
 - **In-Call 1-Tap OTP Auto-DTMF**: Native Phone-style frosted-glass call overlay detects fresh verification codes received within the last 10 minutes and transmits them as sequential DTMF tones in one tap.
 - **Lock-Screen E2EE SMS & OTP Extraction**: `NotificationServiceExt` decrypts `AES-256-GCM` SMS notifications locally in the App Group, persists to SQLite WAL, and extracts 4–8 digit OTP codes for lock-screen copy and per-SIM quick reply.
-- **Flexible Relay Routing**: Supports **Auto Smart Probe** (`自动优选`), **Pin Primary** (`固定主节点`), and **Pin Backup** (`固定备用节点`) over `NWConnection` TLS 1.3.
+- **Relay selection** lets you compare latency automatically or connect directly to either regional node.
 
 ---
 
@@ -186,20 +186,20 @@ docker exec cellbridge-server cellbridge-server devices revoke <device_id> --dat
 For cross-border travelers (e.g., an Android gateway stationed in mainland China paired with an iPhone roaming globally), AirCall supports active-active federation between two self-hosted servers without external databases or message brokers:
 
 ```bash
-# 1. On the Primary (e.g. CN) node, export the shared PKI & E2EE trust bundle:
+# 1. Export the shared PKI and E2EE trust bundle from the CN node.
 cellbridge-server cluster export --data-dir ./data --origin-host cn.example.com:8443 --out cluster-bundle.json
 
-# 2. Copy cluster-bundle.json securely to the Secondary (e.g. Global) node and initialize it:
+# 2. Securely copy cluster-bundle.json to the Global node and initialize it.
 cellbridge-server cluster join --bundle cluster-bundle.json --data-dir ./data --node-id global \
   --public-ip <GLOBAL_IPV4> --public-host global.example.com
 
-# 3. Start the Secondary node connected to the Primary node's mTLS peer trunk:
+# 3. Start the Global node and connect it to its CN peer over mTLS.
 cellbridge-server --data-dir ./data --node-id global --node-region global \
   --public-ip <GLOBAL_IPV4> --public-host global.example.com \
   --peer-url wss://cn.example.com:8443/ws/peer
 ```
 
-Once peered, `cellbridge-server enroll` automatically embeds both endpoints (`alt=...`) into new pairing QR codes, and the iPhone **Gateway → Relay Node (`网关 → 中继节点`)** settings let you choose between **Auto Smart Probe**, **Pin Primary**, or **Pin Backup**. See [`docs/deployment.md`](docs/deployment.md) for full details.
+Both nodes are peers. After they connect, `cellbridge-server enroll` includes both addresses (`alt=...`) in the pairing QR code. On iPhone, open **网关 → 中继节点 → 连接方式** and choose **自动优选** (automatic), **国内节点** (CN), or **国际节点** (Global). If you pick a node, the app connects directly to it at startup and on reconnect, skipping latency probes. Self-hosted nodes with no known region appear by address. See the [deployment guide](docs/deployment.md).
 
 ---
 
@@ -262,6 +262,7 @@ adb shell am broadcast -p com.cellbridge.agent -a com.cellbridge.agent.ACTION_PH
 - **End-to-End Encrypted Push (`AES-256-GCM`)**: Incoming call wakeups (`encrypted_voip`), SMS messages (`encrypted_sms`), and thermal alerts (`encrypted_alert`) are sealed with your server's private 256-bit key (`nonce[12] || ciphertext || tag[16]`). Neither the stateless blind push relay nor Apple APNs can see caller numbers, SMS text, or OTP codes.
 - **Per-Device Credentials & Instant Revocation**: Each paired Android gateway receives a unique ECDSA P-256 mTLS client certificate and each iPhone receives a unique Ed25519-signed JWT, allowing single-device revocation without re-keying other devices.
 - **Zero Plaintext Contact Upload**: Stranger call screening uses salted 16-hex SHA-256 digests (`SHA-256("cb-contact:" + normalizedNumber)`); address book names are resolved strictly locally on iPhone.
+- **Public IP lookup** runs when you open Gateway on a paired iPhone outside a call. A separate HTTPS request to `https://ezip.net.cn/api/ip` retrieves the phone’s public IP and region. You can refresh the result manually. The app uses it only to suggest a node. A failed lookup does not block connections. The request contains no pairing data, and the app does not save the IP.
 
 See [SECURITY.md](SECURITY.md) for the complete threat model and responsible disclosure process.
 

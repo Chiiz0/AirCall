@@ -119,20 +119,22 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    Android["境内安卓网关"] <-->|"就近接入"| CN["境内节点 (node-id: cn)\n:8443/tcp · :3479/udp"]
-    CN <==>|"/ws/peer TLS 1.3 双向 mTLS 专线\nJSON 控制帧 + 0x52 裸 Opus RTP 流"| Global["海外节点 (node-id: global)\n:8443/tcp · :3479/udp"]
+    Android["境内安卓网关"] <-->|"就近接入"| CN["国内节点 (node-id: cn)\n:8443/tcp · :3479/udp"]
+    CN <==>|"/ws/peer TLS 1.3 双向 mTLS 专线\nJSON 控制帧 + 0x52 裸 Opus RTP 流"| Global["国际节点 (node-id: global)\n:8443/tcp · :3479/udp"]
     Global <-->|"就近接入"| iPhone["海外漫游 iPhone"]
     Global -->|"跨境推送自动委派"| APNs["push-relay / Apple APNs"]
 ```
 
 1. **共享信任根与专用 Peer mTLS 专线**：
-   - 通过 `cellbridge-server cluster export` 与 `cluster join`，主备节点共享同一套私有 Root CA、Ed25519 验签公钥与 `AES-256-GCM` 端到端密钥，同时为集群互联单独签发 `Org = CellBridge Cluster Peer` 专用 mTLS 证书。
+   - 通过 `cellbridge-server cluster export` 与 `cluster join`，国内节点与国际节点共享同一套私有 Root CA、Ed25519 验签公钥与 `AES-256-GCM` 端到端密钥，同时为集群互联单独签发 `Org = CellBridge Cluster Peer` 专用 mTLS 证书。
    - 两节点通过 `wss://<peer>:8443/ws/peer` 建立启用了 `TCP_NODELAY` 的持久双向 mTLS 隧道（断线 1s–15s 指数退避重连）。
 2. **无外部数据库的状态最终一致同步**：
    - 隧道握手后自动交换增量/全量 `ClusterSyncSnapshot`，实时同步已配对设备表、已吊销凭证黑名单、离线未读短信、通话记录与双卡防骚扰策略。任一节点执行 `enroll` 或 `devices revoke` 会立即广播至对端节点生效。
 3. **跨节点实时语音桥接与推送委派**：
    - 当 Android 连接在 `cn` 节点而 iPhone 连接在 `global` 节点时，两端各自与就近节点完成 WebRTC SDP/ICE 协商；两节点在 `/ws/peer` 二进制帧（首字节魔数 `0x52 'R'` + 方向位 + `call_id` + 原始 Opus RTP 包）上直接透传语音帧，避免手机直接跨洋跑不可靠的公网 UDP。
    - 若 `cn` 节点未配置推送通道或直连 APNs 受阻，来电与新短信会自动通过联邦专线委派给具备推送能力的 `global` 节点触发唤醒（内置 `PushDelegated` 标记严防循环转发与重复推送）。
+
+在 iPhone 上，**自动优选** 按实测延迟选路。指定 **国内节点** 或 **国际节点** 后，启动和重连跳过测速。节点地区优先采用 `/healthz` 返回的 `node_region` 或 `node_id`，固定连接时可使用已缓存的地区。无法识别地区的自建节点显示地址。
 
 ---
 
@@ -159,5 +161,6 @@ AirCall 将骚扰电话拦截前置到 **iPhone 响铃之前**，由安卓端 `s
 | `3479/udp` (ICE / DTLS / SRTP) | 入站（客户端 → 服务端） | `pion/webrtc/v4` `ICEUDPMux` | 所有并发通话共享的单端口 `48 kHz` Opus RTP 零转码直通转发 |
 | `3478/udp` + `49152-49252/udp` | 入站（客户端 → 服务端） | `pion/turn/v4` | 内置 TURN 穿透服务（动态短期 HMAC-SHA1 凭证，应对 5G 对称 NAT 与严格防火墙） |
 | `443/tcp` (HTTPS / HTTP/2) | 出站（服务端 → 推送网关 / Apple） | `push-relay` / Apple APNs | 发送 `AES-256-GCM` 端到端密封的 VoIP 来电唤醒与短信通知（`POST /v1/push` 或直连 `api.push.apple.com`） |
+| `443/tcp` (HTTPS) | 出站（iPhone → `ezip.net.cn`） | 「网关」页 | 已配对且未通话时独立请求 `https://ezip.net.cn/api/ip`，仅提示出口 IP、地区及节点建议。请求不携带配对信息，App 不持久化出口 IP。 |
 
 关于呼出回铃物理隔离、三层数字通话音频热切策略及真机故障排查细节，请进一步参阅 [通话音频链路、回铃隔离与故障排查指南](outbound-audio.md)。

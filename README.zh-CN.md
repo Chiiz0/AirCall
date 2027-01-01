@@ -103,7 +103,7 @@ flowchart LR
 - **外版 `CallKit` 与国行 `CH/A` `LiveCommunicationKit` 双引擎**：合规支持锁屏全屏/横幅接听、灵动岛驻留、双向通话保持 (`Hold`)、蓝牙路由切换及纯本地通讯录姓名展示。
 - **原生电话级通话页与一键验证码自动按键**：复刻 iOS 原生毛玻璃通话界面与顶部绿条悬浮胶囊；通话接通期间若收到 10 分钟内的新验证码短信，面板自动点亮 **「验证码」** 按钮，一键按序自动发送 DTMF 按键音完成银行/客服语音验证。
 - **锁屏端到端解密与验证码提取**：`NotificationServiceExt` 在通知到达瞬间本地解密 `AES-256-GCM` 短信并落盘共享 SQLite (WAL)，自动提取 4–8 位中英文验证码，支持锁屏下拉一键复制与指定原 SIM 卡快捷回复。
-- **多策略节点路由**：基于 `NWConnection` TLS 1.3 原生网络栈，支持 **自动优选**（测速择优）、**固定主节点** 与 **固定备用节点** 三种连接模式。
+- **中继节点选择**支持按实测延迟自动优选，也可直接指定国内节点或国际节点。
 
 ---
 
@@ -186,20 +186,20 @@ docker exec cellbridge-server cellbridge-server devices revoke <device_id> --dat
 针对「安卓网关常驻境内、持 iPhone 在海外漫游（或双线路容灾）」场景，AirCall 支持两台自托管服务器组成无外部数据库依赖的双活联邦集群：
 
 ```bash
-# 1. 在主节点（如境内 CN 节点）导出共享 PKI 与端到端加密信任包：
+# 1. 在国内节点（cn）导出共享 PKI 与端到端加密信任包
 cellbridge-server cluster export --data-dir ./data --origin-host cn.example.com:8443 --out cluster-bundle.json
 
-# 2. 将 cluster-bundle.json 安全传至备用节点（如海外 Global 节点）并完成集群节点初始化：
+# 2. 将 cluster-bundle.json 安全传至国际节点（global）并完成初始化
 cellbridge-server cluster join --bundle cluster-bundle.json --data-dir ./data --node-id global \
   --public-ip <海外节点公网IPv4> --public-host global.example.com
 
-# 3. 启动备用节点并建立到主节点的 mTLS 联邦专线：
+# 3. 启动国际节点，与国内节点建立 mTLS 对等连接
 cellbridge-server --data-dir ./data --node-id global --node-region global \
   --public-ip <海外节点公网IPv4> --public-host global.example.com \
   --peer-url wss://cn.example.com:8443/ws/peer
 ```
 
-组网完成后，执行 `enroll` 生成的配对二维码会自动携带主备双节点地址；iPhone 端可在 **「网关 → 中继节点 → 连接方式」** 中自由切换 **自动优选**（冷启动与重连测速选路）、**固定主节点**（跳过测速直连主节点）或 **固定备用节点**。完整运维配置详见 [部署与集群运维手册](docs/deployment.md)。
+国内节点与国际节点对等。组网后，`enroll` 生成的配对二维码会携带两个节点的地址。在 iPhone 上打开 **「网关 → 中继节点 → 连接方式」**，可选择 **自动优选**、**国内节点** 或 **国际节点**。指定节点后，启动和重连都跳过测速，只连接所选节点。无法识别地区的自建节点显示地址。详见[部署与集群运维手册](docs/deployment.md)。
 
 ---
 
@@ -262,6 +262,7 @@ adb shell am broadcast -p com.cellbridge.agent -a com.cellbridge.agent.ACTION_PH
 - **端到端加密推送 (`AES-256-GCM`)**：来电唤醒（`encrypted_voip`）、短信通知（`encrypted_sms`）与高温告警（`encrypted_alert`）全部由用户自建服务端使用私有 256 位密钥完成本地加密（`nonce[12] || ciphertext || tag[16]`）。无论是无状态盲转发网关 `push-relay` 还是 Apple APNs 服务器，均无法获知来电号码、短信正文或验证码明文。
 - **设备级独立凭证与秒级吊销**：每台配对安卓手机拥有独立的 ECDSA P-256 mTLS 客户端证书，每台 iPhone 拥有独立的 Ed25519 签名 JWT；单台设备吊销后约 2 秒内即切断在线会话并拉黑指纹，无需重置其他设备密钥。
 - **通讯录零明文上传**：防骚扰陌生人识别采用加盐 16 位 SHA-256 截断摘要（`SHA-256("cb-contact:" + 规范化号码)`），来电与短信联系人姓名完全在 iPhone 本地实时解析。
+- **出口 IP 查询**可在「网关」页手动刷新。已配对且未通话时，打开该页会通过独立的 HTTPS 请求向 `https://ezip.net.cn/api/ip` 查询本机出口 IP 和地区。结果仅供选路参考，不会切换节点，查询失败也不影响连接。请求不携带配对信息，App 不持久化出口 IP。
 
 完整威胁模型与漏洞上报方式请参阅 [SECURITY.md](SECURITY.md)。
 

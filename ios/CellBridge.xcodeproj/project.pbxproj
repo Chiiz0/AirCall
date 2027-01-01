@@ -22,6 +22,7 @@
 		01CAA0DA85E3EBCCE212299C /* ManualAudioSessionController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B6A27294D18CD36CA8D233D; };
 		411489F58B20C8961256D769 /* WebRTCClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E52D7C4F9811DA3BCAA6D31; };
 		9B883DE5583F6013978ECE76 /* BridgeWebSocketClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30497705083DCBA596ADBED2; };
+		E28C1FE59DDB4680C02E5A4A /* EgressIP.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72FD6643B7AE4AD09BF84EDC; };
 		129C2D5C7B360541348DB0E0 /* BridgeAppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25893E1626BC6B069C9EF306; };
 		747B1487F8CF968397554253 /* RootTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6EBB808CCBE2BBCCB29B5C3; };
 		F231B65D82EC8C1DEAB759A1 /* DualSimDialerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D894C40F375D5DEF2C12092; };
@@ -90,6 +91,7 @@
 		54EBE3FD33527B604B9D11A2 /* SmsCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SmsCrypto.swift"; path = "CellBridgeApp/Shared/SmsCrypto.swift"; sourceTree = "<group>"; };
 		25893E1626BC6B069C9EF306 /* BridgeAppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BridgeAppState.swift"; path = "CellBridgeApp/Signaling/BridgeAppState.swift"; sourceTree = "<group>"; };
 		30497705083DCBA596ADBED2 /* BridgeWebSocketClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BridgeWebSocketClient.swift"; path = "CellBridgeApp/Signaling/BridgeWebSocketClient.swift"; sourceTree = "<group>"; };
+		72FD6643B7AE4AD09BF84EDC /* EgressIP.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "EgressIP.swift"; path = "CellBridgeApp/Signaling/EgressIP.swift"; sourceTree = "<group>"; };
 		4D894C40F375D5DEF2C12092 /* DualSimDialerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DualSimDialerView.swift"; path = "CellBridgeApp/UI/DualSimDialerView.swift"; sourceTree = "<group>"; };
 		9D716D0DFC8E5919A6221B25 /* GatewaySettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GatewaySettingsView.swift"; path = "CellBridgeApp/UI/GatewaySettingsView.swift"; sourceTree = "<group>"; };
 		E6DA1CF5DF748CC971A67C00 /* GatewayStatusView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GatewayStatusView.swift"; path = "CellBridgeApp/UI/GatewayStatusView.swift"; sourceTree = "<group>"; };
@@ -150,6 +152,7 @@
 				54EBE3FD33527B604B9D11A2,
 				25893E1626BC6B069C9EF306,
 				30497705083DCBA596ADBED2,
+				72FD6643B7AE4AD09BF84EDC,
 				4D894C40F375D5DEF2C12092,
 				9D716D0DFC8E5919A6221B25,
 				E6DA1CF5DF748CC971A67C00,
@@ -301,6 +304,7 @@
 				01CAA0DA85E3EBCCE212299C,
 				411489F58B20C8961256D769,
 				9B883DE5583F6013978ECE76,
+				E28C1FE59DDB4680C02E5A4A,
 				129C2D5C7B360541348DB0E0,
 				747B1487F8CF968397554253,
 				F231B65D82EC8C1DEAB759A1,

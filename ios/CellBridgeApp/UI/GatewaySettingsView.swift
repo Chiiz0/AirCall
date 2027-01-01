@@ -4,17 +4,87 @@ import UIKit
 
 private struct GatewayNodePicker: View {
     @Binding var selection: SharedKeychain.NodeSelection
-    let hasSecondary: Bool
+    let endpoints: [String]
+
+    private func title(_ index: Int) -> String {
+        guard endpoints.indices.contains(index) else { return "节点 \(index + 1)" }
+        let endpoint = endpoints[index]
+        let title = SharedKeychain.nodeTitle(for: endpoint)
+        if endpoints.count == 2 && title == SharedKeychain.nodeTitle(for: endpoints[1 - index]) {
+            return "\(title) · \(SharedKeychain.compactHostPort(endpoint))"
+        }
+        return title
+    }
 
     var body: some View {
         Picker("连接方式", selection: $selection) {
             Text("自动优选").tag(SharedKeychain.NodeSelection.automatic)
-            Text("固定主节点").tag(SharedKeychain.NodeSelection.primary)
-            if hasSecondary {
-                Text("固定备用节点").tag(SharedKeychain.NodeSelection.secondary)
+            Text(title(0)).tag(SharedKeychain.NodeSelection.primary)
+            if endpoints.count == 2 {
+                Text(title(1)).tag(SharedKeychain.NodeSelection.secondary)
             } else if selection == .secondary {
-                Text("备用节点不可用").tag(SharedKeychain.NodeSelection.secondary).disabled(true)
+                Text("原选节点不可用").tag(SharedKeychain.NodeSelection.secondary).disabled(true)
             }
+        }
+    }
+}
+
+private struct GatewayEgressRow: View {
+    let endpoints: [String]
+    let enabled: Bool
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var exitIP: EgressIP?
+    @State private var isLoading = true
+    @State private var refreshID = 0
+
+    private var isVisible: Bool { enabled && scenePhase == .active }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("本机出口 IP · ezip.net.cn")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let exitIP {
+                    Text(exitIP.address)
+                        .font(.subheadline.monospaced())
+                        .privacySensitive()
+                        .textSelection(.enabled)
+                    if let country = exitIP.countryName {
+                        if let region = exitIP.suggestedRegion(for: endpoints) {
+                            Text("\(country) · 建议使用\(region.title)")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.tint)
+                        } else {
+                            Text(country).font(.subheadline)
+                        }
+                    }
+                } else {
+                    Text(isLoading ? "正在查询…" : "暂时无法查询，可手动选择节点")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+            if isLoading {
+                ProgressView().controlSize(.small)
+            } else {
+                Button { refreshID += 1 } label: {
+                    Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("刷新出口 IP")
+                .buttonStyle(.borderless)
+            }
+        }
+        // This task only exists on the paired gateway screen, never in the connection path.
+        .task(id: isVisible ? refreshID : nil) {
+            exitIP = nil
+            guard isVisible else { return }
+            isLoading = true
+            let result = try? await EgressIP.lookup()
+            guard !Task.isCancelled else { return }
+            exitIP = result
+            isLoading = false
         }
     }
 }
@@ -239,7 +309,7 @@ public struct GatewaySettingsView: View {
 
     private var nodeSection: some View {
         Section {
-            GatewayNodePicker(selection: $nodeSelection, hasSecondary: configuredEndpoints.count == 2)
+            GatewayNodePicker(selection: $nodeSelection, endpoints: configuredEndpoints)
                 .disabled(isInCall)
                 .onChange(of: nodeSelection) {
                     guard nodeSelection != SharedKeychain.nodeSelection else { return }
@@ -249,6 +319,9 @@ public struct GatewaySettingsView: View {
                     state.setNodeSelection(nodeSelection)
                     nodeSelection = SharedKeychain.nodeSelection
                 }
+            if !isInCall {
+                GatewayEgressRow(endpoints: configuredEndpoints, enabled: state.selectedTab == .gateway)
+            }
             DisclosureGroup {
                 ForEach(displayedNodes) { item in
                     nodeLatencyRow(item)
@@ -281,14 +354,19 @@ public struct GatewaySettingsView: View {
             } else if nodeSelection != .automatic {
                 Text("只连接所选节点，启动和重连时跳过测速。")
             } else if configuredEndpoints.count < 2 {
-                Text("可在「节点地址与证书密钥」中添加备用节点。")
+                Text("可在「节点地址与证书密钥」中添加另一个节点。")
+            } else {
+                Text("自动优选按实测延迟选路。选择具体节点后将跳过测速。")
             }
         }
     }
 
     private var currentHost: String {
         let preferred = nodeSelection == .secondary ? secondaryWSSURL : wssURL
-        let current = state.activeServerNodeLabel.isEmpty ? SharedKeychain.compactHostPort(preferred) : state.activeServerNodeLabel
+        var current = state.activeServerNodeLabel.isEmpty ? SharedKeychain.compactHostPort(preferred) : state.activeServerNodeLabel
+        if let region = SharedKeychain.nodeRegion(for: current) {
+            current = "\(region.title) · \(current)"
+        }
         return state.serverConnected ? current : "正在连接 · \(current)"
     }
 
@@ -344,7 +422,7 @@ public struct GatewaySettingsView: View {
                 hostPort: hp,
                 reachable: state.serverConnected && isActiveHost(hp),
                 rttMs: nil,
-                regionTitle: guessRegionLabel(for: hp),
+                regionTitle: SharedKeychain.nodeTitle(for: ep),
                 peerConnected: false,
                 androidOnline: state.androidOnline,
                 pushLabel: "",
@@ -371,21 +449,8 @@ public struct GatewaySettingsView: View {
         return false
     }
 
-    private func guessRegionLabel(for hostPort: String) -> String {
-        let lower = hostPort.lowercased()
-        if lower.contains("ezcnet") || lower.contains("global") || lower.contains("hk") || lower.contains("sg") {
-            return "国际节点"
-        }
-        if lower.contains("infinimesh") || lower.contains("cn") {
-            return "国内节点"
-        }
-        return "自建节点"
-    }
-
     private func nodeLatencyRow(_ item: SharedKeychain.HealthNodeProbeReport) -> some View {
         let active = state.serverConnected && isActiveHost(item.hostPort)
-        let isPrimary = item.baseURL.caseInsensitiveCompare(SharedKeychain.normalizeEnrollServerBaseURL(wssURL)) == .orderedSame
-        let role = isPrimary ? "主节点" : "备用节点"
         let status: (symbol: String, tint: Color) = if active {
             ("checkmark.circle.fill", .green)
         } else if item.reachable {
@@ -403,7 +468,7 @@ public struct GatewaySettingsView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(nodeSelection == .automatic ? "\(role) · \(item.regionTitle)" : role)
+                    Text(item.regionTitle)
                         .font(.subheadline.weight(active ? .semibold : .regular))
                     if active {
                         Text("当前使用")
@@ -418,10 +483,12 @@ public struct GatewaySettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                Text(item.hostPort)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if item.regionTitle != item.hostPort {
+                    Text(item.hostPort)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
 
             Spacer()
@@ -649,32 +716,36 @@ private struct AdvancedGatewaySettingsView: View {
         SharedKeychain.endpointForHostInput(secondaryHostInput, stored: SharedKeychain.secondaryServerWSSURL)
     }
 
-    private var hasSecondary: Bool {
-        SharedKeychain.buildDistinctWSSEndpoints(primary: primaryEndpoint, secondary: secondaryEndpoint).count == 2
+    private var endpoints: [String] {
+        guard !primaryEndpoint.isEmpty else { return [] }
+        return SharedKeychain.buildDistinctWSSEndpoints(primary: primaryEndpoint, secondary: secondaryEndpoint)
     }
 
+    private var hasSecondary: Bool { endpoints.count == 2 }
+
     private var isInCall: Bool { state.activeCall != nil || state.callUIManager.hasActiveCall }
+
+    private func addressField(_ label: String, input: Binding<String>, placeholder: String) -> some View {
+        LabeledContent {
+            TextField(placeholder, text: input)
+                .multilineTextAlignment(.trailing)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+        } label: {
+            Text(label).fixedSize(horizontal: true, vertical: false)
+        }
+    }
 
     var body: some View {
         Form {
             Section {
-                LabeledContent("主节点") {
-                    TextField("如 aircall.infinimesh.cloud:8443", text: $primaryHostInput)
-                        .multilineTextAlignment(.trailing)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                }
+                addressField(SharedKeychain.nodeRegion(for: primaryEndpoint)?.title ?? "节点 1",
+                             input: $primaryHostInput, placeholder: "域名和端口")
+                addressField(SharedKeychain.nodeRegion(for: secondaryEndpoint)?.title ?? "节点 2",
+                             input: $secondaryHostInput, placeholder: "域名和端口（可选）")
 
-                LabeledContent("备用节点") {
-                    TextField("可选，如 aircall.ezcnet.com:9443", text: $secondaryHostInput)
-                        .multilineTextAlignment(.trailing)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                }
-
-                GatewayNodePicker(selection: $nodeSelection, hasSecondary: hasSecondary)
+                GatewayNodePicker(selection: $nodeSelection, endpoints: endpoints)
                     .disabled(isInCall)
             } header: {
                 Text("服务器节点地址")
@@ -682,7 +753,7 @@ private struct AdvancedGatewaySettingsView: View {
                 if isInCall {
                     Text("通话结束后可保存节点配置。")
                 } else if nodeSelection == .secondary && !hasSecondary {
-                    Text("当前没有独立的备用节点，保存后将固定主节点。")
+                    Text("原选节点已移除，保存后将固定连接剩余节点。")
                 } else {
                     Text("填写域名和端口即可自动补全 WSS 地址。固定节点后，启动和重连时只连接该节点，不测速、不自动切换。")
                 }
@@ -832,11 +903,11 @@ private struct AdvancedGatewaySettingsView: View {
     private func saveChanges() {
         guard !isInCall else { return }
         guard !primaryEndpoint.isEmpty else {
-            localStatus = "请输入有效的主节点地址"
+            localStatus = "请在第一栏填写有效的节点地址"
             return
         }
         guard secondaryHostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasSecondary else {
-            localStatus = "请填写与主节点不同的有效备用地址，或留空"
+            localStatus = "请在第二栏填写不同的有效节点地址，或留空"
             return
         }
         let currentMode = CallUIModePreference(rawValue: SharedKeychain.callUIModeRaw) ?? .auto

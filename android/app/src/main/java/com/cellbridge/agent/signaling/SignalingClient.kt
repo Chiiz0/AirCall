@@ -8,6 +8,7 @@ import android.net.NetworkRequest
 import android.util.Base64
 import android.util.Log
 import com.cellbridge.agent.config.GatewayConfig
+import com.cellbridge.agent.config.RelayNodeDisplay
 import com.cellbridge.agent.hardware.DeviceProfile
 import com.cellbridge.agent.proto.v1.DeviceRole
 import com.cellbridge.agent.proto.v1.Envelope
@@ -275,8 +276,6 @@ class SignalingClient(
         if (endpoints.isEmpty()) return null
         val ecs = ExecutorCompletionService<EndpointProbeWinner?>(raceExecutor)
         val inFlightCalls = ConcurrentHashMap.newKeySet<okhttp3.Call>()
-        val nodeIdRegex = Regex(""""node_id"\s*:\s*"([^"]+)"""")
-        val nodeRegionRegex = Regex(""""node_region"\s*:\s*"([^"]+)"""")
 
         for (ep in endpoints) {
             ecs.submit(Callable {
@@ -318,15 +317,7 @@ class SignalingClient(
                     }.getOrDefault(coldMs)
                     inFlightCalls.remove(rttCall)
 
-                    val nodeId = nodeIdRegex.find(body)?.groupValues?.get(1)?.trim().orEmpty()
-                    val nodeRegion = nodeRegionRegex.find(body)?.groupValues?.get(1)?.trim().orEmpty().ifEmpty { nodeId }
-                    val hostPort = baseUrl.substringAfter("://")
-                    val regionTitle = when (nodeRegion.lowercase()) {
-                        "cn", "china" -> "国内节点"
-                        "global", "intl", "overseas" -> "国际节点"
-                        else -> nodeId.ifEmpty { "节点" }
-                    }
-                    val label = "$regionTitle · $hostPort (${pureRtt}ms)"
+                    val label = RelayNodeDisplay(ep, body).summary(pureRtt)
                     EndpointProbeWinner(ep, pureRtt, label)
                 } catch (_: Throwable) {
                     null
@@ -397,8 +388,7 @@ class SignalingClient(
             return
         }
         if (endpoints.size == 1) {
-            val hostPort = GatewayConfig.normalizeEnrollServerBaseUrl(endpoints[0]).substringAfter("://")
-            openWebSocketToUrl(endpoints[0], hostPort)
+            openWebSocketToUrl(endpoints[0], RelayNodeDisplay(endpoints[0]).summary())
             return
         }
 
@@ -406,11 +396,10 @@ class SignalingClient(
         if (winner != null) {
             openWebSocketToUrl(winner.wsUrl, winner.nodeLabel)
         } else {
-            // Both /healthz probes failed or timed out; alternate across nodes for direct WS failover
+            // If probes time out, alternate direct WebSocket attempts across nodes.
             val pickIdx = (rrFallbackIndex.getAndIncrement() % endpoints.size.toLong()).toInt()
             val fallbackEp = endpoints[pickIdx]
-            val hostPort = GatewayConfig.normalizeEnrollServerBaseUrl(fallbackEp).substringAfter("://")
-            openWebSocketToUrl(fallbackEp, "$hostPort (failover)")
+            openWebSocketToUrl(fallbackEp, RelayNodeDisplay(fallbackEp).summary())
         }
     }
 

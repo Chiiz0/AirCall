@@ -115,11 +115,11 @@ sudo journalctl -u cellbridge-server -f
 
 ## 4. 境内外（CN ↔ Global）双节点联邦集群组网
 
-双节点集群适用于「安卓手机放国内插双卡、人在海外用 iPhone」或双机房高可用部署，全程无需部署 Redis / PostgreSQL 等外部组件。
+国内节点（`cn`）和国际节点（`global`）对等，均可接受客户端连接。下面以从国内节点导出信任包、在国际节点导入为例，无需外部数据库。
 
-### 步骤 1：部署主节点（例如境内节点 `cn`）并导出集群信任包
+### 步骤 1　在国内节点导出集群信任包
 
-在主节点正常启动服务后，导出包含共享 Root CA、Ed25519 密钥与 `AES-256-GCM` 推送密钥的信任包：
+国内节点启动后，导出包含共享 Root CA、Ed25519 密钥与 `AES-256-GCM` 推送密钥的信任包。
 
 ```bash
 docker exec cellbridge-server cellbridge-server cluster export \
@@ -129,11 +129,11 @@ docker exec cellbridge-server cellbridge-server cluster export \
 chmod 0600 cluster-bundle.json
 ```
 
-> **安全警告**：`cluster-bundle.json` 内含集群根私钥与端到端加密密钥，请通过 `scp` 等加密通道传输至备用节点并在完成初始化后及时删除临时文件。
+> `cluster-bundle.json` **含集群根私钥与端到端加密密钥**。请通过 `scp` 等加密通道传输至国际节点，完成初始化后及时删除临时文件。
 
-### 步骤 2：在备用节点（例如海外节点 `global`）导入信任包
+### 步骤 2　在国际节点导入信任包
 
-在海外服务器上执行 `cluster join`，自动基于同一 Root CA 签发海外节点自身的 TLS 服务端证书与集群互联专用 `peer-node.crt`：
+在国际节点执行 `cluster join`，基于同一 Root CA 签发该节点的 TLS 服务端证书与集群互联专用 `peer-node.crt`。
 
 ```bash
 # 若使用宿主机二进制：
@@ -159,9 +159,9 @@ docker run --rm \
 shred -u cluster-bundle.json 2>/dev/null || rm -f cluster-bundle.json
 ```
 
-### 步骤 3：配置双向互联环境变量并启动两节点
+### 步骤 3　配置互联环境变量并启动两个节点
 
-- **主节点（境内 `cn`）环境变量**：
+- **国内节点（`cn`）环境变量**
   ```env
   CELLBRIDGE_NODE_ID=cn
   CELLBRIDGE_NODE_REGION=cn
@@ -169,7 +169,7 @@ shred -u cluster-bundle.json 2>/dev/null || rm -f cluster-bundle.json
   CELLBRIDGE_PUBLIC_HOST=cn.example.com
   CELLBRIDGE_ALT_PUBLIC_HOST=global.example.com:8443
   ```
-- **备用节点（海外 `global`）环境变量**：
+- **国际节点（`global`）环境变量**
   ```env
   CELLBRIDGE_NODE_ID=global
   CELLBRIDGE_NODE_REGION=global
@@ -179,9 +179,9 @@ shred -u cluster-bundle.json 2>/dev/null || rm -f cluster-bundle.json
   CELLBRIDGE_PEER_URL=wss://cn.example.com:8443/ws/peer
   CELLBRIDGE_PUSH_RELAY_URL=https://push.cellbridge.app
   ```
-  > 只需其中一端配置 `CELLBRIDGE_PEER_URL` 主动发起连接（也可两端互指，内部具备连接去重机制）。海外节点配置 `CELLBRIDGE_PUSH_RELAY_URL`（或 `.p8` 直连）后，境内节点收到来电与短信时会自动通过联邦专线委派海外节点极速下发 APNs 推送。
+  > 任一节点配置 `CELLBRIDGE_PEER_URL` 即可发起连接。两端互指时会自动去重。国际节点配置 `CELLBRIDGE_PUSH_RELAY_URL` 或 `.p8` 直连后，国内节点可委托它发送来电与短信的 APNs 推送。
 
-### 步骤 4：签发携带双节点地址的配对码与客户端选路
+### 步骤 4　签发双节点配对码并在 iPhone 上选择连接方式
 
 ```bash
 docker exec cellbridge-server cellbridge-server enroll \
@@ -190,13 +190,15 @@ docker exec cellbridge-server cellbridge-server enroll \
   --alt-host global.example.com:8443
 ```
 
-扫码配对后，iPhone 会同时保存主、备节点地址，并可在 **「网关 → 中继节点 → 连接方式」** 中切换策略（通话进行中锁定当前媒体节点不切换）：
+扫码配对后，在 iPhone 的 **「网关 → 中继节点 → 连接方式」** 中选择节点。通话期间不能手动切换。自建节点无法识别地区时显示地址。
 
 | 选路策略 | 冷启动与断线重连行为 |
 | :--- | :--- |
-| **自动优选（默认）** | 配置了两个不同节点时并发探测 `/healthz` RTT 择优接入；通话中断线重连优先重试持有当前媒体会话的节点。 |
-| **固定主节点** | 仅连接主节点，完全跳过启动测速探测、后台周期复测与自动切换，适合确定性的单线网络。 |
-| **固定备用节点** | 仅连接备用节点（如常驻海外期间固定直连海外节点），同样跳过启动探测降低握手延迟。 |
+| **自动优选（默认）** | 配置两个不同节点时，并发探测 `/healthz` 并按延迟选路。通话中断线后优先重试持有媒体会话的节点。 |
+| **国内节点** | 只连接国内节点，跳过测速和自动切换。 |
+| **国际节点** | 只连接国际节点，跳过测速和自动切换。 |
+
+已配对且未通话时，打开「网关」页会通过独立的 HTTPS 请求向 `https://ezip.net.cn/api/ip` 查询 iPhone 的出口 IP 和地区，可手动刷新。即使固定了节点，页面也会查询。结果仅供参考，不会切换节点，查询失败不影响连接。请求不携带配对信息，App 不持久化出口 IP。
 
 ---
 
@@ -258,7 +260,7 @@ CELLBRIDGE_APNS_BUNDLE_ID=com.yourname.aircall
 | `cellbridge-server [flags]` | 启动核心信令、WebRTC 媒体转发、内置 TURN 与推送服务 |
 | `cellbridge-server enroll` | 生成一次性 OTA 配对码、`cellbridge://enroll` 链接与终端 UTF-8 二维码 |
 | `cellbridge-server devices <list\|revoke\|unrevoke>` | 审计、即时吊销或恢复已配对的 Android / iOS 设备 |
-| `cellbridge-server cluster <export\|join>` | 导出主节点共享信任包或初始化联邦集群对端节点 |
+| `cellbridge-server cluster <export\|join>` | 导出共享信任包或初始化对端节点 |
 | `cellbridge-server push-relay` | 以 100% 无状态零知识盲签代理模式运行 App Store APNs 转发服务 |
 | `cellbridge-server healthcheck` | 供 Docker `HEALTHCHECK` 与安装脚本调用的本机 `/healthz` 探针 |
 | `cellbridge-server keygen` | 离线预生成静态 PKI 证书、ADB 配对包 `android-provision.json` 与 iOS 配对链接 |

@@ -10,7 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - **Unified iOS Gateway Tab**: Combined live Android dual-SIM signal/battery/latency telemetry, audio routing diagnostics, CallKit / LiveCommunicationKit selector, and relay node controls into a single streamlined **Gateway (`网关`)** tab.
-- **Deterministic Relay Node Pinning**: Added **Pin Primary (`固定主节点`)** and **Pin Backup (`固定备用节点`)** connection policies alongside **Auto Smart Probe (`自动优选`)**, bypassing startup probing when pinned.
+- **iOS relay selection** now lists **自动优选**, **国内节点** (CN), and **国际节点** (Global). Both nodes are peers. Choosing one skips latency probes on startup and reconnect. Self-hosted nodes with no known region appear by address.
+- **Gateway IP lookup** shows the iPhone’s public IP and region while paired and outside a call. The separate HTTPS lookup at `https://ezip.net.cn/api/ip` supports manual refresh. It never switches nodes or blocks connections. The app sends no pairing information and does not persist the IP.
 - **Let's Encrypt Dual-CA & `NWConnection` TLS 1.3 Routing**: Native `NWConnection` WebSocket transport on iOS supporting both public ACME / Let's Encrypt server certificates and pinned private Root CAs simultaneously, plus automatic 45-day Apple SC-081v3 leaf certificate renewal on `cellbridge-server`.
 - **Native iOS Phone Keypad & In-Call Auto-DTMF OTP**: Full-screen frosted-glass in-call UI with collapsible status pill, Taptic haptics, smart number formatting, dual-SIM `1`/`2` carrier badges, and 1-tap sequential DTMF transmission for fresh OTP codes received during a call.
 

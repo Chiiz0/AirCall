@@ -19,8 +19,10 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.widget.doAfterTextChanged
 import com.cellbridge.agent.CellBridgeApplication
 import com.cellbridge.agent.config.GatewayConfig
+import com.cellbridge.agent.config.RelayNodeDisplay
 import com.cellbridge.agent.hardware.ChargeControlCatalog
 import com.cellbridge.agent.hardware.DeviceProfile
 import com.cellbridge.agent.service.BridgeForegroundService
@@ -97,21 +99,22 @@ class MainActivity : AppCompatActivity() {
         container.addView(enrollBtn)
         container.addView(testHealthBtn)
 
-        val wsInput = EditText(this).apply {
-            hint = "wss://cn-server:8443/ws?role=android&device_id=${DeviceProfile.defaultDeviceId()}"
-            setText(config.serverWsUrl)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        fun addNodeInput(index: Int, endpoint: String): EditText {
+            val title = label("")
+            container.addView(title)
+            val input = EditText(this).apply {
+                hint = "wss://server.example:8443/ws?role=android" + if (index == 2) " (optional)" else ""
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                doAfterTextChanged { value ->
+                    title.text = RelayNodeDisplay(value.toString()).inputLabel(index)
+                }
+                setText(endpoint)
+            }
+            container.addView(input)
+            return input
         }
-        container.addView(label("Primary Server WebSocket URL (e.g. Domestic CN Node)"))
-        container.addView(wsInput)
-
-        val secondaryWsInput = EditText(this).apply {
-            hint = "Optional: wss://global-server:8443/ws?role=android (Auto RTT Race & Failover)"
-            setText(config.secondaryServerWsUrl)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        }
-        container.addView(label("Secondary Server WebSocket URL (e.g. Overseas Global Node)"))
-        container.addView(secondaryWsInput)
+        val wsInput = addNodeInput(1, config.serverWsUrl)
+        val secondaryWsInput = addNodeInput(2, config.secondaryServerWsUrl)
 
         val tokenInput = EditText(this).apply {
             hint = "Optional Bearer Token (when over WireGuard)"
@@ -240,7 +243,7 @@ class MainActivity : AppCompatActivity() {
                     syncInputsFromConfig()
                     BridgeForegroundService.ensureRunning(this@MainActivity, reloadConfig = true)
                     refreshDiagnostics()
-                    Toast.makeText(this@MainActivity, "Paired! Connecting to $wsUrl", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, "Paired with ${RelayNodeDisplay(wsUrl).summary()}", Toast.LENGTH_LONG).show()
                 }.onFailure { err ->
                     Toast.makeText(this@MainActivity, err.message ?: "Pairing failed", Toast.LENGTH_LONG).show()
                 }
@@ -298,7 +301,7 @@ class MainActivity : AppCompatActivity() {
                             syncInputsFromConfig()
                             BridgeForegroundService.ensureRunning(this@MainActivity, reloadConfig = true)
                             refreshDiagnostics()
-                            Toast.makeText(this@MainActivity, "Paired from clipboard! Connecting to $wsUrl", Toast.LENGTH_LONG).show()
+                            Toast.makeText(this@MainActivity, "Paired with ${RelayNodeDisplay(wsUrl).summary()}", Toast.LENGTH_LONG).show()
                         }.onFailure { err ->
                             Toast.makeText(this@MainActivity, err.message ?: "Clipboard pairing failed", Toast.LENGTH_LONG).show()
                         }
@@ -441,7 +444,7 @@ class MainActivity : AppCompatActivity() {
             appendLine("Device ID           : ${DeviceProfile.defaultDeviceId()}")
             appendLine("ROM Family          : ${DeviceProfile.romFamily}")
             appendLine("Relay WebSocket     : ${if (wsOnline) "CONNECTED" + (wsRtt?.let { " (${it} ms)" } ?: "") else "DISCONNECTED"}")
-            appendLine("Active Cluster Node : ${activeNode.ifBlank { "Single-Node" }} ($configuredNodeCount configured)")
+            appendLine("Connected Node      : ${activeNode.takeIf { wsOnline && it.isNotBlank() } ?: "—"} ($configuredNodeCount configured)")
             appendLine("mTLS Client Cert    : ${config.clientCertPem.isNotBlank()}")
             appendLine("Background Call Mode: ${if (headlessActive) "HEADLESS SILENT (Zero UI)" else "OEM UI ($curDialer)"}")
             appendLine("System Call Shield  : ${if (shieldPol.enabled) "ON" else "OFF"} (ROLE_CALL_SCREENING=$screeningHeld)")
