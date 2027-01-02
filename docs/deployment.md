@@ -16,6 +16,7 @@ AirCall 服务端可部署在云服务器或家庭主机上。两台手机都需
 | `3479` | `UDP` | **强烈推荐** | WebRTC `ICEUDPMux` 单端口 UDP 语音媒体面（最低延迟首选路径） |
 | `3478` | `UDP` | **推荐** | 内置 `pion/turn` STUN/TURN 控制端口 |
 | `49152-49252` | `UDP` | **推荐** | 内置 `pion/turn` 对称 NAT 穿透中继端口段（可通过环境变量收窄范围） |
+| `3480` | `UDP` | **双节点推荐** | [QUIC DATAGRAM 节点间语音](#quic-节点间语音)，默认首选，仅向对端节点的 IPv4 地址放行。单节点无需开放 |
 
 > **提示**：务必将 `CELLBRIDGE_PUBLIC_IP`（或 `--public-ip`）设置为服务器真实的**公网 IPv4 地址**，否则下发给手机的 WebRTC ICE 候选地址将变为 `127.0.0.1`，导致外网通话无法建立媒体流。
 
@@ -195,6 +196,36 @@ docker exec cellbridge-server /usr/local/bin/cellbridge-server enroll \
 
 已配对且未通话时，打开「网关」页会通过独立的 HTTPS 请求向 `https://ezip.net.cn/api/ip` 查询 iPhone 的出口 IP 和地区，可手动刷新。即使固定了节点，页面也会查询。结果仅供参考，不会切换节点，查询失败不影响连接。请求不携带配对信息，App 不持久化出口 IP。
 
+### QUIC 节点间语音
+
+双节点默认优先使用 QUIC DATAGRAM。服务端仅在建立双向认证的 `wss://…/ws/peer` 连接后才尝试监听 `0.0.0.0:3480`。单节点不占用此端口。WSS 继续承载信令和状态同步，并在 QUIC 未就绪或路径异常时承载语音。手机无需修改配置或重新配对。
+
+1. 在两个节点的安全组和主机防火墙分别放行 UDP `3480`，入站来源仅限另一节点的 IPv4 地址。按上例，国内允许 `198.51.100.20/32`，国际允许 `203.0.113.10/32`。若出站受限，也需允许发往对端该端口的流量。
+2. 使用默认端口无需设置变量。若默认端口与本机 WebRTC、TURN 监听或 TURN 中继端口段冲突，服务会记录告警并保留 WSS 语音。可改用独立端口，例如设置 `CELLBRIDGE_PEER_QUIC_LISTEN=0.0.0.0:3481` 或 `--peer-quic-listen 0.0.0.0:3481`，并相应调整防火墙和端口映射。显式指定的端口与上述配置冲突时启动会报错。`127.0.0.1:0` 仅适合本地测试。
+3. Compose 模板默认不发布节点间 UDP 端口。限制入站来源后，在两端 `cellbridge-server` 服务的 `ports` 列表中取消 `- "3480:3480/udp"` 的注释，保留原有端口。也可将以下内容保存为 `compose.quic.yaml`，使用覆盖文件添加映射。
+
+   ```yaml
+   services:
+     cellbridge-server:
+       ports:
+         - "3480:3480/udp"
+   ```
+
+4. 在没有通话时逐台执行 `docker compose up -d` 或 `sudo systemctl restart cellbridge-server`。若使用上面的覆盖文件，执行 `docker compose -f docker-compose.yml -f compose.quic.yaml up -d`。两端重新互联后，检查各自的 `/healthz`。
+
+   ```bash
+   curl -fsSk https://127.0.0.1:8443/healthz | jq \
+     '{peer_connected, peer_audio_transport, peer_quic_state, peer_quic_reason, peer_quic_rtt_ms, peer_quic_fallbacks, peer_rtt_ms}'
+   ```
+
+先确认两端 `peer_connected` 均为 `true`。`peer_audio_transport` 为 `quic` 时，节点已选用 QUIC DATAGRAM。为 `wss` 时，语音仍通过 WebSocket 传输。`peer_quic_state` 和 `peer_quic_fallbacks` 分别表示 QUIC 状态和本次节点连接中的回退次数。`peer_quic_rtt_ms` 是 QUIC 探测往返时间，`peer_rtt_ms` 仍测量 WSS。没有有效采样时，对应的延迟字段可能缺失。
+
+若始终使用 WSS，请查看 `peer_quic_reason` 提供的原因，并确认两端均支持并已启用 QUIC。UDP 目标使用 WSS 直连对端的 IPv4 地址和对端声明的监听端口。使用 NAT 或容器时，请确保该地址可达，入站映射与出站源端口都保留本机配置的 UDP 端口号。仅转发 TCP 的代理无法代为转发 QUIC。
+
+如需仅用 WSS，在两端设置 `CELLBRIDGE_PEER_QUIC_LISTEN=off` 或 `--peer-quic-listen off`，删除该 UDP 端口映射并逐台重启，随后撤销该端口的防火墙规则。清空变量或移除该参数会恢复默认的 QUIC 优先策略。
+
+在 systemd 部署的节点上，可从仓库根目录运行 `sudo install -m 0755 server/deploy/peer-audio-report.py /usr/local/bin/cellbridge-peer-audio-report`，然后通过 `sudo cellbridge-peer-audio-report --since '7 days ago'` 汇总本机的切换原因、QUIC 就绪时长、探测延迟和语音序号缺口。统计口径、时间范围及管道用法见[跨节点音频周期评估](peer-audio-report.md)。
+
 ---
 
 ## 5. 设备生命周期运维
@@ -313,6 +344,7 @@ docker compose -f docker-compose.yml -f compose.apns.yaml up -d --build
 | `CELLBRIDGE_NODE_ID` | `--node-id` | `primary` | 联邦集群节点唯一标识（如 `cn`、`global`） |
 | `CELLBRIDGE_NODE_REGION` | `--node-region` | `auto` | 节点区域标签（`cn`、`global` 或 `auto`） |
 | `CELLBRIDGE_PEER_URL` | `--peer-url` | 空 | 对端集群节点 mTLS 专线地址（如 `wss://cn.example.com:8443/ws/peer`） |
+| `CELLBRIDGE_PEER_QUIC_LISTEN` | `--peer-quic-listen` | `0.0.0.0:3480` | 双节点 WSS 认证后才绑定的 QUIC DATAGRAM 语音端口，设为 `off` 可禁用 |
 | `CELLBRIDGE_ALT_PUBLIC_HOST` | `--alt-public-host` | 空 | 对端集群节点静态公网 `host[:port]`（对等握手后亦会自动动态学习） |
 
 ---

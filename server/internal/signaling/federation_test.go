@@ -23,6 +23,21 @@ import (
 )
 
 func TestDualNodeCNGlobalCrossConnectedFederationAndZeroTranscodeRTP(t *testing.T) {
+	testDualNodeFederation(t, "", "")
+}
+
+func TestDualNodeCNGlobalHybridQUICFallback(t *testing.T) {
+	testDualNodeFederation(t, "127.0.0.1:0", "127.0.0.1:0")
+}
+
+func TestDualNodeCNGlobalQUICWithWSSOnlyPeer(t *testing.T) {
+	// A rolling upgrade must keep using legacy WSS frames until both sides opt in.
+	testDualNodeFederation(t, "127.0.0.1:0", "")
+}
+
+func testDualNodeFederation(t *testing.T, cnQUICListen, glQUICListen string) {
+	hybrid := cnQUICListen != "" && glQUICListen != ""
+
 	// 1. Mint shared Cluster Root CA, node TLS certs, peer mTLS certs, Android mTLS cert & iOS Ed25519 JWT
 	secBundle, err := GenerateSecurityBundle([]string{"127.0.0.1", "localhost"})
 	if err != nil {
@@ -73,6 +88,7 @@ func TestDualNodeCNGlobalCrossConnectedFederationAndZeroTranscodeRTP(t *testing.
 			NodeID:             "global",
 			Region:             "global",
 			AdvertisedHostPort: "global.bridge.test:8443",
+			PeerQUICListen:     glQUICListen,
 			CAPEM:              secBundle.CAPEM,
 			PeerCertPEM:        glPeerCert,
 			PeerKeyPEM:         glPeerKey,
@@ -152,6 +168,7 @@ func TestDualNodeCNGlobalCrossConnectedFederationAndZeroTranscodeRTP(t *testing.
 			Region:             "cn",
 			AdvertisedHostPort: "cn.bridge.test:8443",
 			PeerURL:            glPeerWSURL,
+			PeerQUICListen:     cnQUICListen,
 			CAPEM:              secBundle.CAPEM,
 			PeerCertPEM:        cnPeerCert,
 			PeerKeyPEM:         cnPeerKey,
@@ -183,6 +200,42 @@ func TestDualNodeCNGlobalCrossConnectedFederationAndZeroTranscodeRTP(t *testing.
 		glHub.AlternatePublicHostPort() != "cn.bridge.test:8443" {
 		t.Fatalf("peer handshake host discovery failed: cnAlt=%q glAlt=%q",
 			cnHub.AlternatePublicHostPort(), glHub.AlternatePublicHostPort())
+	}
+
+	waitForAudioTransport := func(want string) {
+		t.Helper()
+		until := time.Now().Add(6 * time.Second)
+		for {
+			cn, gl := cnHub.RuntimeStatus(), glHub.RuntimeStatus()
+			if cn["peer_connected"] == true && gl["peer_connected"] == true &&
+				cn["peer_audio_transport"] == want && gl["peer_audio_transport"] == want {
+				return
+			}
+			if time.Now().After(until) {
+				t.Fatalf("expected both peer audio transports to be %s, CN=%v Global=%v", want, cn, gl)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	probeReplies := func(h *Hub) uint64 {
+		n, _ := h.RuntimeStatus()["peer_quic_probes_received"].(uint64)
+		return n
+	}
+	if hybrid {
+		waitForAudioTransport("quic")
+		// Let both nodes complete another probe at the slower idle cadence
+		// before the call begins. The path must stay ready in the meantime.
+		cnIdle, glIdle := probeReplies(cnHub), probeReplies(glHub)
+		until := time.Now().Add(4 * time.Second)
+		for probeReplies(cnHub) <= cnIdle || probeReplies(glHub) <= glIdle {
+			if time.Now().After(until) || cnHub.RuntimeStatus()["peer_audio_transport"] != "quic" ||
+				glHub.RuntimeStatus()["peer_audio_transport"] != "quic" {
+				t.Fatalf("QUIC did not stay ready during idle probes, CN=%v Global=%v", cnHub.RuntimeStatus(), glHub.RuntimeStatus())
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	} else {
+		waitForAudioTransport("wss")
 	}
 
 	// 2. Connect Android Gateway to CN Node, and iPhone Client to Global Node!
@@ -409,7 +462,59 @@ func TestDualNodeCNGlobalCrossConnectedFederationAndZeroTranscodeRTP(t *testing.
 		t.Fatal("iOS did not receive ACTIVE for the dialed call")
 	}
 	// Exercise both directions past the first second (50 packets) after answer.
+	cnProbes, glProbes := probeReplies(cnHub), probeReplies(glHub)
 	pump("ACTIVE", 80)
+
+	cn, gl := cnHub.peerAudioSnapshot(callID), glHub.peerAudioSnapshot(callID)
+	if hybrid {
+		// A 1.6 s media window should see many more than one idle probe.
+		if probeReplies(cnHub) < cnProbes+4 || probeReplies(glHub) < glProbes+4 {
+			t.Fatalf("active call did not resume fast QUIC probes, CN=%v Global=%v", cnHub.RuntimeStatus(), glHub.RuntimeStatus())
+		}
+		if cn.AndroidToIOS.QUICSent < 15 || gl.AndroidToIOS.QUICReceived < 15 ||
+			gl.IOSToAndroid.QUICSent < 15 || cn.IOSToAndroid.QUICReceived < 15 {
+			t.Fatalf("expected bidirectional QUIC RTP, CN=%+v Global=%+v", cn, gl)
+		}
+
+		// Disable QUIC on just one end. Neither the authenticated WSS connection
+		// nor the two WebRTC client connections should need to be replaced.
+		currentPeer := func(h *Hub) *clusterPeerConn {
+			h.mu.RLock()
+			defer h.mu.RUnlock()
+			return h.clusterPeer
+		}
+		waitForAudioTransport("quic")
+		cnPeer, glPeer := currentPeer(cnHub), currentPeer(glHub)
+		if cnPeer == nil || glPeer == nil {
+			t.Fatal("lost WSS connection before QUIC shutdown")
+		}
+		cnPeer.quic.stop()
+		waitForAudioTransport("wss")
+		cn, gl = cnHub.peerAudioSnapshot(callID), glHub.peerAudioSnapshot(callID)
+		pump("ACTIVE after QUIC shutdown", 20)
+		if currentPeer(cnHub) != cnPeer || currentPeer(glHub) != glPeer {
+			t.Fatal("WSS peer connection changed during audio fallback")
+		}
+		// Only count new WSS frames. The pump verifies fresh RTP sequence
+		// numbers and payloads at the other end of each WebRTC connection.
+		sentOverWSS := func(before, after peerAudioDirectionSnapshot) bool {
+			return after.Sent > before.Sent && after.Sent > after.QUICSent && after.QUICSent == before.QUICSent
+		}
+		afterCN, afterGL := cnHub.peerAudioSnapshot(callID), glHub.peerAudioSnapshot(callID)
+		if !sentOverWSS(cn.AndroidToIOS, afterCN.AndroidToIOS) || !sentOverWSS(gl.IOSToAndroid, afterGL.IOSToAndroid) {
+			t.Fatalf("expected WSS RTP after fallback, CN=%+v -> %+v Global=%+v -> %+v",
+				cn.AndroidToIOS, afterCN.AndroidToIOS, gl.IOSToAndroid, afterGL.IOSToAndroid)
+		}
+	} else {
+		if cn.AndroidToIOS.QUICSent != 0 || gl.AndroidToIOS.QUICReceived != 0 ||
+			gl.IOSToAndroid.QUICSent != 0 || cn.IOSToAndroid.QUICReceived != 0 {
+			t.Fatalf("unexpected QUIC traffic without mutual support, CN=%+v Global=%+v", cn, gl)
+		}
+		if cnQUICListen != "" && cnHub.RuntimeStatus()["peer_quic_state"] != "unsupported" {
+			t.Fatalf("CN did not recognize the WSS-only peer: %v", cnHub.RuntimeStatus())
+		}
+	}
+
 	// Diagnostics follow the same authenticated path, preserving optional zeros
 	// through binary Android, federated protobuf and the iPhone JSON codec.
 	zero := int32(0)

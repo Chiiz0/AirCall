@@ -28,6 +28,8 @@ cat > "$INSTALL_DIR/.env" <<EOF
 CELLBRIDGE_PUBLIC_IP=${PUBLIC_IP}
 CELLBRIDGE_PUBLIC_HOST=${PUBLIC_HOST}
 CELLBRIDGE_PUSH_RELAY_URL=${PUSH_RELAY_URL}
+# Empty prefers QUIC on UDP 3480 after WSS authentication. Set off for WSS only.
+CELLBRIDGE_PEER_QUIC_LISTEN=${CELLBRIDGE_PEER_QUIC_LISTEN:-}
 EOF
 chmod 0600 "$INSTALL_DIR/.env"
 
@@ -51,6 +53,9 @@ services:
       - "8443:8443/tcp"
       - "3478:3478/udp"
       - "3479:3479/udp"
+      # Peers prefer QUIC after WSS authentication. Single nodes need no mapping.
+      # Allow only the other node's IPv4 address before publishing on both hosts.
+      # - "3480:3480/udp"
       - "49152-49252:49152-49252/udp"
     volumes:
       - cellbridge_data:/data

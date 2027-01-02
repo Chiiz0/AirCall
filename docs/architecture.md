@@ -120,7 +120,8 @@ flowchart LR
 ```mermaid
 flowchart LR
     Android["境内安卓网关"] <-->|"就近接入"| CN["国内节点 (node-id: cn)\n:8443/tcp · :3479/udp"]
-    CN <==>|"/ws/peer TLS 1.3 双向 mTLS 专线\nJSON 控制帧 + 0x52 裸 Opus RTP 流"| Global["国际节点 (node-id: global)\n:8443/tcp · :3479/udp"]
+    CN <==>|"/ws/peer · WSS 双向认证\n控制消息与语音回退"| Global["国际节点 (node-id: global)\n:8443/tcp · :3479/udp"]
+    CN <-->|"首选 QUIC DATAGRAM · UDP 3480\nOpus RTP"| Global
     Global <-->|"就近接入"| iPhone["海外漫游 iPhone"]
     Global -->|"跨境推送自动委派"| APNs["push-relay / Apple APNs"]
 ```
@@ -131,7 +132,12 @@ flowchart LR
 2. **无外部数据库的状态最终一致同步**：
    - 隧道握手后自动交换增量/全量 `ClusterSyncSnapshot`，实时同步已配对设备表、已吊销凭证黑名单、离线未读短信、通话记录与双卡防骚扰策略。任一节点执行 `enroll` 或 `devices revoke` 会立即广播至对端节点生效。
 3. **跨节点实时语音桥接与推送委派**：
-   - 当 Android 连接在 `cn` 节点而 iPhone 连接在 `global` 节点时，两端各自与就近节点完成 WebRTC SDP/ICE 协商；两节点在 `/ws/peer` 二进制帧（首字节魔数 `0x52 'R'` + 方向位 + `call_id` + 原始 Opus RTP 包）上直接透传语音帧，避免手机直接跨洋跑不可靠的公网 UDP。
+   - 当 Android 和 iPhone 连接不同节点时，两端各自与所连节点完成 WebRTC SDP/ICE 协商。节点间语音默认优先使用 [QUIC DATAGRAM](deployment.md#quic-节点间语音)，在路径就绪前通过 `/ws/peer` 的二进制帧转发 Opus RTP，控制消息和状态同步始终走 WSS。
+   - 节点建立双向认证的 WSS 连接后才绑定独立 UDP 端口（默认 `3480`），通过 WSS 交换会话专用的临时 TLS 证书和 UDP 监听端口。发起 WSS 连接的节点担任 QUIC 客户端，连接到 WSS 直连对端的 IPv4 地址及对端声明的 UDP 端口。双方只信任本次会话中对端提供的证书。
+   - 预热和跨节点通话期间每 100 毫秒发送探测包。连续收到 3 个 RTT 不超过 150 毫秒的应答后，节点才会选用 QUIC。就绪后，空闲期降至每秒一个小包。
+   - 通话期 300 毫秒未收到及时应答，或约 1 秒内 QUIC 新增估计丢包至少 3 个且达到发包量的 10% 时，发送端会退回 WSS。回退后至少等待 2 秒，再根据连续成功应答恢复。两端独立判断，切换期间两个方向可能使用不同通道。
+   - 协商成功后，两条通道共用每通电话、每个方向的 64 位序号。接收端去重，允许最近 5 个缺口在发现后 120 毫秒内补齐。接收端不主动等待，后续包可先交给 WebRTC。详见[跨节点音频周期评估](peer-audio-report.md)。
+   - QUIC 路径健康后，每个数据报承载一个 RTP 包，过大的包仍通过 WSS 转发。QUIC 数据报丢失时不会重传，后续语音包可继续交付。对端版本不支持、仅一端启用或 QUIC 路径不可用时，语音沿用或回退到 WSS。手机与节点间的 WebRTC、TURN 和同节点通话路径保持不变。
    - 若 `cn` 节点未配置推送通道或直连 APNs 受阻，来电与新短信会自动通过联邦专线委派给具备推送能力的 `global` 节点触发唤醒（内置 `PushDelegated` 标记严防循环转发与重复推送）。
 
 在 iPhone 上，**自动优选** 按实测延迟选路。指定 **国内节点** 或 **国际节点** 后，启动和重连跳过测速。节点地区优先采用 `/healthz` 返回的 `node_region` 或 `node_id`，固定连接时可使用已缓存的地区。无法识别地区的自建节点显示地址。
@@ -160,6 +166,7 @@ AirCall 将骚扰电话拦截前置到 **iPhone 响铃之前**，由安卓端 `s
 | `8443/tcp` (TLS 1.3 + ICE-TCP) | 入站（客户端 / 对端集群节点 → 服务端） | `cellbridge-server` | `/ws` 双端控制面信令、`/ws/peer` 双节点联邦 mTLS 专线、`/api/v1/enroll` OTA 配对、`/healthz` 健康检查、以及 RFC 4571 WebRTC ICE-TCP 语音兜底 |
 | `3479/udp` (ICE / DTLS / SRTP) | 入站（客户端 → 服务端） | `pion/webrtc/v4` `ICEUDPMux` | 所有并发通话共享的单端口 `48 kHz` Opus RTP 零转码直通转发 |
 | `3478/udp` + `49152-49252/udp` | 入站（客户端 → 服务端） | `pion/turn/v4` | 内置 TURN 穿透服务（动态短期 HMAC-SHA1 凭证，应对 5G 对称 NAT 与严格防火墙） |
+| `3480/udp` | 节点间双向，仅允许对端 IPv4 | QUIC DATAGRAM | 跨节点语音默认首选，单节点不监听，可设置 `--peer-quic-listen off` 关闭 |
 | `443/tcp` (HTTPS / HTTP/2) | 出站（服务端 → 推送网关 / Apple） | `push-relay` / Apple APNs | 发送 `AES-256-GCM` 端到端密封的 VoIP 来电唤醒与短信通知（`POST /v1/push` 或直连 `api.push.apple.com`） |
 | `443/tcp` (HTTPS) | 出站（iPhone → `ezip.net.cn`） | 「网关」页 | 已配对且未通话时独立请求 `https://ezip.net.cn/api/ip`，仅提示出口 IP、地区及节点建议。请求不携带配对信息，App 不持久化出口 IP。 |
 

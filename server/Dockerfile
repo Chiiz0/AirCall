@@ -20,6 +20,8 @@ VOLUME ["/data"]
 # 8443/tcp: TLS 1.3 WebSocket Control Plane & OTA Enrollment
 # 3479/udp: Pion WebRTC Single-Port ICEUDPMux Media Plane
 # 3478/udp + 49152-49252/udp: Embedded pion/turn Relay Plane
+# Inter-node audio prefers QUIC after WSS authentication. Publish -p 3480:3480/udp
+# manually on both peers after restricting access to the opposite IPv4 address.
 EXPOSE 8443/tcp 3478/udp 3479/udp 49152-49252/udp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

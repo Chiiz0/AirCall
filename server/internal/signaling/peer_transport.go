@@ -160,7 +160,7 @@ func (h *Hub) readClusterPeerPump(ctx context.Context, peer *clusterPeerConn, ha
 		}
 		if kind == websocket.BinaryMessage {
 			if len(data) == 0 || data[0] != peerChunkMagic {
-				h.handlePeerBinaryRTP(data)
+				h.handlePeerAudio(peer, data, false)
 				continue
 			}
 			var ok bool

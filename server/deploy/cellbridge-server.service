@@ -15,6 +15,8 @@ Environment="CELLBRIDGE_TURN_LISTEN=0.0.0.0:3478"
 Environment="CELLBRIDGE_RTC_UDP_LISTEN=0.0.0.0:3479"
 Environment="CELLBRIDGE_TURN_MIN_PORT=49152"
 Environment="CELLBRIDGE_TURN_MAX_PORT=49252"
+# Peers prefer QUIC on UDP 3480 after WSS authentication. Restrict it to the peer.
+# Environment="CELLBRIDGE_PEER_QUIC_LISTEN=off"
 EnvironmentFile=-/opt/cellbridge/.env
 EnvironmentFile=-/opt/cellbridge/certs/credentials.env
 ExecStart=/usr/local/bin/cellbridge-server

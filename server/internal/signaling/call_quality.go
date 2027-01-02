@@ -54,6 +54,16 @@ func relayQuality(id string, s peerAudioSnapshot, android bool, phase *string) *
 		Dropped: proto.Int32(int32(tx.Dropped)), WriteErrors: proto.Int32(int32(tx.WriteErrors)),
 		RxErrors: proto.Int32(int32(rx.InjectErrors)),
 	}
+	if s.QUIC {
+		// Existing iOS clients allow "udp" and "tcp"; expose QUIC details
+		// on the server without changing the signed client wire contract.
+		q.Transport = proto.String("udp")
+	}
+	// Gaps on this hop are measurable only after the first v1 frame.
+	// They include sender queue drops and can shrink after reordering.
+	if rx.Sequenced != 0 {
+		q.PacketsLost = proto.Int32(int32(min(rx.Sequence.Lost, math.MaxInt32)))
+	}
 	if tx.Sent > 0 {
 		q.QueueMs = proto.Int32(int32(tx.WindowQueueMs))
 	}

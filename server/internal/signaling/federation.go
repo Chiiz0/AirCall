@@ -30,13 +30,14 @@ const (
 	peerReconnectMaxBackoff          = 15 * time.Second
 )
 
-// ClusterConfig configures Active-Active CN <-> Global server federation over a single TLS 1.3 mTLS `:8443` trunk.
+// ClusterConfig configures the reliable mTLS trunk and optional audio datagrams.
 type ClusterConfig struct {
 	NodeID             string // Unique node identifier, e.g. "cn" or "global"
 	Region             string // "cn" | "global" | "auto"
 	AdvertisedHostPort string // Public host:port of this node for client WSS/HTTPS URLs
 	AltPublicHostPort  string // Static fallback host:port of the peer node (auto-learned on peer handshake too)
 	PeerURL            string // Optional outbound peer trunk URL, e.g. "wss://global.example.com:8443/ws/peer"
+	PeerQUICListen     string // Optional local UDP address for peer audio. Empty keeps WSS only.
 	CAPEM              []byte // Shared Cluster Root CA PEM
 	PeerCertPEM        []byte // Dedicated Cluster Peer mTLS certificate PEM (`Org = CellBridge Cluster Peer`)
 	PeerKeyPEM         []byte // Dedicated Cluster Peer mTLS private key PEM
@@ -55,6 +56,7 @@ type peerWireFrame struct {
 	EnvelopeProto      []byte                     `json:"envelope_proto,omitempty"`
 	PushDelegated      bool                       `json:"push_delegated,omitempty"`
 	ControlChunks      bool                       `json:"control_chunks,omitempty"`
+	QUIC               *peerQUICOffer             `json:"quic_audio_v1,omitempty"`
 }
 
 type clusterPeerConn struct {
@@ -62,6 +64,7 @@ type clusterPeerConn struct {
 	ws                 *websocket.Conn
 	ctrlCh             chan []byte
 	audio              peerAudioQueue
+	quic               *peerQUIC
 	ping               peerPing
 	controlChunks      atomic.Bool
 	largeControlBytes  atomic.Int64
@@ -81,6 +84,7 @@ func (p *clusterPeerConn) close() {
 		close(p.closedCh)
 		p.audio.close()
 		_ = p.ws.Close()
+		p.quic.stop()
 	})
 }
 
@@ -244,7 +248,7 @@ func (h *Hub) startOutboundPeerLoop(ctx context.Context) {
 			backoff = peerReconnectInitialBackoff
 			setWebSocketTCPNoDelay(ws)
 			h.log.Info("Connected outbound cluster peer mTLS trunk", "peer_url", peerURL)
-			h.runClusterPeerSession(ctx, ws)
+			h.runPeerSession(ctx, ws, true)
 		}
 	}()
 }
@@ -278,6 +282,10 @@ func (h *Hub) dialClusterPeer(ctx context.Context, peerURL string) (*websocket.C
 }
 
 func (h *Hub) runClusterPeerSession(ctx context.Context, ws *websocket.Conn) {
+	h.runPeerSession(ctx, ws, false)
+}
+
+func (h *Hub) runPeerSession(ctx context.Context, ws *websocket.Conn, dialer bool) {
 	peer := &clusterPeerConn{
 		id:       "peer-" + time.Now().UTC().Format("150405.000"),
 		ws:       ws,
@@ -286,23 +294,43 @@ func (h *Hub) runClusterPeerSession(ctx context.Context, ws *websocket.Conn) {
 		closedCh: make(chan struct{}),
 	}
 
-	h.mu.Lock()
+	// Release the old session's UDP socket before binding the new one.
+	// Never wait on network shutdown while holding the hub state lock.
+	h.peerInit.Lock()
+	h.mu.RLock()
 	prev := h.clusterPeer
-	h.clusterPeer = peer
-	h.mu.Unlock()
+	h.mu.RUnlock()
 	if prev != nil {
 		prev.close()
+	}
+	peer.quic = h.newPeerQUIC(peer, dialer)
+	h.mu.Lock()
+	if h.closed.Load() {
+		h.mu.Unlock()
+		h.peerInit.Unlock()
+		peer.close()
+		return
+	}
+	h.clusterPeer = peer
+	h.mu.Unlock()
+	h.peerInit.Unlock()
+	if peer.quic != nil {
+		go h.monitorPeerAudio(peer)
 	}
 
 	defer func() {
 		peer.close()
 		var notifyIOSOffline bool
+		// A live replacement holds peerInit until its UDP socket is bound
+		// and the new WSS peer is published. Do not announce a false outage.
+		h.peerInit.Lock()
 		h.mu.Lock()
 		if h.clusterPeer == peer {
 			h.clusterPeer = nil
 			notifyIOSOffline = len(h.androidPeers) == 0 && len(h.iosPeers) > 0
 		}
 		h.mu.Unlock()
+		h.peerInit.Unlock()
 		if notifyIOSOffline {
 			// Push updated SyncSnapshot so local iOS clients reflect Android offline if peer dropped
 			h.pushPresenceSnapshotToLocalIOS(context.Background())
@@ -322,6 +350,9 @@ func (h *Hub) runClusterPeerSession(ctx context.Context, ws *websocket.Conn) {
 		}
 		if frame.Kind == "hello" && !sentSnapshot {
 			peer.controlChunks.Store(frame.ControlChunks)
+			if peer.quic != nil {
+				peer.quic.negotiate(frame.QUIC)
+			}
 			sentSnapshot = true
 			h.sendPeerClusterSnapshot(ctx, peer)
 		}
@@ -359,6 +390,7 @@ func (h *Hub) sendPeerHello(peer *clusterPeerConn) {
 
 	h.sendPeerControl(peer, &peerWireFrame{
 		Kind:               "hello",
+		QUIC:               peer.quic.offer(),
 		ControlChunks:      true,
 		NodeID:             h.nodeID(),
 		Region:             h.cfg.Cluster.Region,

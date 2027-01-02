@@ -856,6 +856,8 @@ func ensureAutoBootstrap(dataDir string, hosts []string, log *slog.Logger) (*aut
 	return creds, certsDir, nil
 }
 
+const defaultPeerQUICListen = "0.0.0.0:3480"
+
 func runServer(args []string) error {
 	fs := flag.NewFlagSet("cellbridge-server", flag.ExitOnError)
 
@@ -895,6 +897,7 @@ func runServer(args []string) error {
 	nodeID := fs.String("node-id", envOr("CELLBRIDGE_NODE_ID", "primary"), "Cluster node identifier (e.g. 'cn' or 'global')")
 	nodeRegion := fs.String("node-region", envOr("CELLBRIDGE_NODE_REGION", "auto"), "Cluster node region ('cn', 'global', or 'auto')")
 	peerURL := fs.String("peer-url", os.Getenv("CELLBRIDGE_PEER_URL"), "Optional sibling cluster node mTLS trunk URL (e.g. wss://global.example.com:8443/ws/peer)")
+	peerQUICAddr := fs.String("peer-quic-listen", envOr("CELLBRIDGE_PEER_QUIC_LISTEN", ""), "IPv4 UDP address for inter-node QUIC DATAGRAM audio (default "+defaultPeerQUICListen+" after WSS peer authentication, off for WSS only)")
 	altPublicHost := fs.String("alt-public-host", os.Getenv("CELLBRIDGE_ALT_PUBLIC_HOST"), "Optional static fallback host[:port] of sibling cluster node")
 	peerCertPath := fs.String("peer-cert", os.Getenv("CELLBRIDGE_PEER_CERT"), "Optional cluster peer mTLS certificate PEM (defaults to <certs>/peer-node.crt)")
 	peerKeyPath := fs.String("peer-key", os.Getenv("CELLBRIDGE_PEER_KEY"), "Optional cluster peer mTLS private key PEM (defaults to <certs>/peer-node.key)")
@@ -902,8 +905,11 @@ func runServer(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	peerQUICListen, err := resolvePeerQUICListen(log, *peerQUICAddr, *turnListen, *rtcUDPListen, *turnMinPort, *turnMaxPort)
+	if err != nil {
+		return err
+	}
 
 	if *dbPath == "" {
 		*dbPath = filepath.Join(*dataDir, "cellbridge.sqlite")
@@ -1122,6 +1128,7 @@ func runServer(args []string) error {
 			AdvertisedHostPort: advertisedHostPort,
 			AltPublicHostPort:  *altPublicHost,
 			PeerURL:            *peerURL,
+			PeerQUICListen:     peerQUICListen,
 			CAPEM:              caPEMBytes,
 			PeerCertPEM:        peerCertBytes,
 			PeerKeyPEM:         peerKeyBytes,
@@ -1265,6 +1272,85 @@ func runServer(args []string) error {
 		}
 		return err
 	}
+}
+
+// Leave existing WebRTC and TURN settings intact on upgrade. An explicit
+// address is a configuration contract, even if it matches the default.
+func resolvePeerQUICListen(log *slog.Logger, requested, turn, rtc string, minPort, maxPort int) (string, error) {
+	requested = strings.TrimSpace(requested)
+	if strings.EqualFold(requested, "off") {
+		return "", nil
+	}
+	listen := requested
+	if listen == "" {
+		listen = defaultPeerQUICListen
+	}
+	if err := validatePeerQUICListen(listen, turn, rtc, minPort, maxPort); err != nil {
+		if requested != "" {
+			return "", err
+		}
+		log.Warn("Default peer QUIC port unavailable, keeping inter-node audio on WSS", "listen", listen, "reason", err)
+		return "", nil
+	}
+	return listen, nil
+}
+
+// The peer socket is independent of the WebRTC mux and TURN allocations.
+// Check even the currently unused relay ports before touching persistent state.
+func validatePeerQUICListen(listen, turn, rtc string, minPort, maxPort int) error {
+	if listen == "" {
+		return nil
+	}
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return fmt.Errorf("--peer-quic-listen: %w", err)
+	}
+	// ResolveUDPAddr("udp4", "[::]:port") silently binds all IPv4 interfaces.
+	if strings.Contains(host, ":") {
+		return errors.New("--peer-quic-listen requires an IPv4 address")
+	}
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		return fmt.Errorf("--peer-quic-listen requires a numeric UDP port in 0..65535, got %q", port)
+	}
+	addr, err := net.ResolveUDPAddr("udp4", listen)
+	if err != nil {
+		return fmt.Errorf("--peer-quic-listen: %w", err)
+	}
+	if addr.Port == 0 { // Allow ephemeral ports for local integration tests.
+		return nil
+	}
+	if turn == "" {
+		turn = "0.0.0.0:3478"
+	}
+	for _, other := range []struct{ flag, listen string }{{"turn-listen", turn}, {"rtc-udp-listen", rtc}} {
+		if other.listen == "" {
+			continue
+		}
+		udp, err := net.ResolveUDPAddr("udp4", other.listen)
+		if err != nil {
+			return fmt.Errorf("--%s: %w", other.flag, err)
+		}
+		if addr.Port == udp.Port {
+			return fmt.Errorf("--peer-quic-listen UDP port %d conflicts with --%s", addr.Port, other.flag)
+		}
+	}
+	// Match the defaults applied by media.StartEmbeddedTURN.
+	if minPort == 0 {
+		minPort = 49152
+	}
+	if minPort < 1 || minPort > 65535 || maxPort < 0 {
+		return errors.New("TURN relay ports must be in 0..65535")
+	}
+	if maxPort < minPort {
+		maxPort = minPort + 100
+	}
+	if maxPort > 65535 {
+		return errors.New("TURN relay range exceeds 65535")
+	}
+	if addr.Port >= minPort && addr.Port <= maxPort {
+		return fmt.Errorf("--peer-quic-listen UDP port %d overlaps the TURN relay range %d-%d", addr.Port, minPort, maxPort)
+	}
+	return nil
 }
 
 // resolveAndroidMTLS decides whether Android must present a client certificate. An explicit operator choice wins;

@@ -99,6 +99,8 @@ docker compose logs --no-log-prefix cellbridge-server
 
 The first run prints a QR code, link and pairing code. The code lasts 24 hours and can be redeemed once by Android and once by iOS. The link and QR code include the certificate fingerprint. Keep them and the logs private. Save `CELLBRIDGE_PUBLIC_IP` in the repository’s local `.env` file before restarting Compose from another shell.
 
+Two relays prefer [QUIC DATAGRAM for inter-node audio](docs/deployment.md#quic-节点间语音) by default. After the relays authenticate over WSS, each listens on UDP `3480`. Restrict access to the other node’s IPv4 address and publish that port manually in Compose. WSS carries signaling and audio fallback. Set `CELLBRIDGE_PEER_QUIC_LISTEN=off` for WSS only. A standalone relay leaves this port unused.
+
 ### 2. Pair Android
 
 Get `CellBridge-Magisk-*.zip` from [Releases](https://github.com/Chiiz0/AirCall/releases) or run `make release-android` in the repository root to build `android/build/cellbridge-android-magisk.zip`. Install the module with Magisk, KernelSU or APatch and reboot. Open AirCall and paste the pairing link or enter the server address and code.

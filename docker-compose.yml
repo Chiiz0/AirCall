@@ -17,6 +17,11 @@ services:
       # REQUIRED for remote cellular/Wi-Fi WebRTC & TURN: set your server's public IPv4 address
       CELLBRIDGE_PUBLIC_IP: "${CELLBRIDGE_PUBLIC_IP:-127.0.0.1}"
       CELLBRIDGE_PUBLIC_HOST: "${CELLBRIDGE_PUBLIC_HOST:-}"
+      CELLBRIDGE_NODE_ID: "${CELLBRIDGE_NODE_ID:-primary}"
+      CELLBRIDGE_NODE_REGION: "${CELLBRIDGE_NODE_REGION:-auto}"
+      CELLBRIDGE_PEER_URL: "${CELLBRIDGE_PEER_URL:-}"
+      CELLBRIDGE_ALT_PUBLIC_HOST: "${CELLBRIDGE_ALT_PUBLIC_HOST:-}"
+      CELLBRIDGE_PEER_QUIC_LISTEN: "${CELLBRIDGE_PEER_QUIC_LISTEN:-}"
       # Optional: Zero-Knowledge App Store Push Relay URL (no Apple Developer .p8 account needed!)
       CELLBRIDGE_PUSH_RELAY_URL: "${CELLBRIDGE_PUSH_RELAY_URL:-}"
       CELLBRIDGE_TRUSTED_PROXIES: "${CELLBRIDGE_TRUSTED_PROXIES:-}"
@@ -24,6 +29,9 @@ services:
       - "8443:8443/tcp"
       - "3478:3478/udp"
       - "3479:3479/udp"
+      # Peers prefer QUIC after WSS authentication. Single nodes need no mapping.
+      # Allow only the other node's IPv4 address before publishing on both hosts.
+      # - "3480:3480/udp"
       - "49152-49252:49152-49252/udp"
     volumes:
       - cellbridge_data:/data

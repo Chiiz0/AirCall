@@ -99,6 +99,8 @@ docker compose logs --no-log-prefix cellbridge-server
 
 首次启动会生成配对二维码、链接和配对码。有效期为 24 小时，安卓和 iPhone 各可使用一次。请私下传递带证书指纹的链接或二维码，避免公开日志。建议将 `CELLBRIDGE_PUBLIC_IP` 写入本地仓库根目录的 `.env`，换终端后再部署也能沿用。
 
+双节点之间的语音默认优先使用 [QUIC DATAGRAM](docs/deployment.md#quic-节点间语音)。两端通过 WSS 认证后才监听 UDP `3480`，单节点无需开放。仅向对端 IPv4 地址放行该端口，使用 Compose 时还需手动添加端口映射。信令和语音回退继续使用 WSS。如需仅使用 WSS，设置 `CELLBRIDGE_PEER_QUIC_LISTEN=off`。
+
 ### 2. 配对安卓网关
 
 从 [Releases](https://github.com/Chiiz0/AirCall/releases) 获取对应版本的 `CellBridge-Magisk-*.zip`，或在仓库根目录运行 `make release-android` 生成 `android/build/cellbridge-android-magisk.zip`。用 Magisk、KernelSU 或 APatch 安装模块并重启。打开 AirCall，粘贴配对链接或输入服务器地址和配对码。

@@ -151,6 +151,7 @@ type Hub struct {
 	pushWG   sync.WaitGroup
 
 	mu                    sync.RWMutex
+	peerInit              sync.Mutex
 	clusterPeer           *clusterPeerConn
 	androidPeers          map[string]*peerConn
 	iosPeers              map[string]*peerConn
@@ -311,6 +312,7 @@ func (h *Hub) RuntimeStatus() map[string]any {
 	}
 	if peer != nil {
 		status["peer_control_chunks"] = peer.controlChunks.Load()
+		peer.quic.addStatus(status)
 		if rtt := peer.ping.rtt(time.Now()); rtt > 0 {
 			status["peer_rtt_ms"] = rtt
 		}
