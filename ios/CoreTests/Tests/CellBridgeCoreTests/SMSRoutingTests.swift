@@ -4,6 +4,16 @@ import Testing
 
 @Suite("SMS addressing and line selection")
 struct SMSRoutingTests {
+    @Test("Chat titles group mainland mobile numbers and preserve other sender IDs")
+    func chatNumberDisplay() {
+        #expect(SMSRouting.displayNumber("13800138000") == "138 0013 8000")
+        #expect(SMSRouting.displayNumber("+8619900010002") == "+86 199 0001 0002")
+        for address in ["", "+86", "10086", "10690000889", "138****8000", "Bank13800138000",
+                        "+14155552671", "+86 138-0013-8000", "138001380001"] {
+            #expect(SMSRouting.displayNumber(address) == address)
+        }
+    }
+
     @Test("SMS titles lead with the contact or the original number and omit empty fields")
     func notificationTitles() {
         let sender = "+86 138-0013-8000"

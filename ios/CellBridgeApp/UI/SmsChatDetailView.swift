@@ -6,6 +6,7 @@ public struct SmsChatDetailView: View {
     let target: SMSDestination
     @State private var draft: SMSDraft
     @FocusState private var focused: Bool
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     public init(state: BridgeAppState, peerNumber: String, initialSubID: Int32) {
         self.init(state: state, target: SMSDestination(peer: peerNumber, subID: initialSubID))
@@ -50,7 +51,9 @@ public struct SmsChatDetailView: View {
         }
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            timeline.safeAreaBar(edge: .bottom, spacing: 0) { composer }
+            timeline
+                .scrollEdgeEffectStyle(.hard, for: .top)
+                .safeAreaBar(edge: .bottom, spacing: 0) { composer }
         } else {
             VStack(spacing: 0) { timeline; composer }
         }
@@ -60,33 +63,61 @@ public struct SmsChatDetailView: View {
     }
 
     @ToolbarContentBuilder private var contactTitle: some ToolbarContent {
-        let title = ToolbarItem(placement: .principal) {
+        let title = ToolbarItem(placement: .topBarLeading) {
             let name = state.displayName(for: target.peer)
-            let region = PhoneRegion.label(for: target.peer)
+            let number = SMSRouting.displayNumber(target.peer)
+            let region = name == nil ? PhoneRegion.label(for: target.peer) : nil
+            let compact = verticalSizeClass == .compact
+            let layout = name != nil || compact
+                ? AnyLayout(HStackLayout(spacing: 10))
+                : AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
             Menu {
-                Button("复制号码", systemImage: "doc.on.doc") {
-                    UIPasteboard.general.string = target.peer
+                Section {
+                    Button("复制号码", systemImage: "doc.on.doc") {
+                        UIPasteboard.general.string = target.peer
+                    }
+                } header: {
+                    if name != nil { Text(verbatim: number) }
                 }
             } label: {
-                HStack(spacing: 6) {
-                    SMSAvatar(name: name, size: 32)
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(name ?? target.peer).font(.subheadline.weight(.semibold))
-                        SMSPeerMetadata(primary: name == nil ? nil : target.peer, region: region)
-                            .font(.caption2)
+                layout {
+                    if let name {
+                        SMSAvatar(name: name, size: compact ? 30 : 36)
+                    }
+                    Text(name ?? number)
+                        .font(.headline)
+                        .truncationMode(name == nil ? .middle : .tail)
+                    if let region {
+                        SMSPeerMetadata(primary: nil, region: region)
+                            .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    Image(systemName: "chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
                 }
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
+                .dynamicTypeSize(...(region == nil ? DynamicTypeSize.xxxLarge : .xLarge))
                 .foregroundStyle(.primary)
-                .frame(minHeight: 44)
+                // An unbounded name can push both toolbar actions into the overflow menu.
+                .frame(minWidth: 44, maxWidth: compact ? 300 : 192,
+                       minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .accessibilityHint("轻点可查看和复制号码")
+            .accessibilityIdentifier("sms.contact")
         }
         #if compiler(>=6.4) && !AIRCALL_SDK_27_0
         if #available(iOS 27.1, *) {
-            title.axisBehavior(.horizontalOnly)
+            title.sharedBackgroundVisibility(.hidden).axisBehavior(.horizontalOnly)
+        } else if #available(iOS 26.0, *) {
+            title.sharedBackgroundVisibility(.hidden)
+        } else {
+            title
+        }
+        #elseif compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            title.sharedBackgroundVisibility(.hidden)
         } else {
             title
         }
@@ -133,15 +164,15 @@ private struct SMSMessageTimeline: View {
                                   delete: { deleting = message })
                             .id(message.id)
                     }
-                    Color.clear.frame(height: 10).id("sms.end")
+                    Color.clear.frame(height: 16).id("sms.end")
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 17)
             }
             .scrollDismissesKeyboard(.interactively)
             .overlay {
                 if messages.isEmpty {
                     ContentUnavailableView("还没有短信", systemImage: "message",
-                                           description: Text("输入内容，开始与\(target.peer)的会话。"))
+                                           description: Text("输入内容，开始会话。"))
                         .allowsHitTesting(false)
                 }
             }
@@ -287,10 +318,10 @@ private struct SMSBubble: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
-                .padding(.top, 17)
-                .padding(.bottom, 9)
+                .padding(.top, previous == nil ? 10 : 24)
+                .padding(.bottom, 12)
             }
-            VStack(alignment: outgoing ? .trailing : .leading, spacing: 3) {
+            VStack(alignment: outgoing ? .trailing : .leading, spacing: 6) {
                 bubble
                 if expanded {
                     Text("\(message.simLabel) · \(timestamp)")
@@ -309,13 +340,14 @@ private struct SMSBubble: View {
                     .accessibilityLabel("使用原 SIM 卡重新发送")
                 } else if outgoing, pending || next == nil || expanded, !status.isEmpty {
                     Text(status).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        .padding(.trailing, 4)
                 }
                 if let otp = message.extractedOtp { CopyOTPButton(code: otp) }
             }
             .frame(maxWidth: 540, alignment: outgoing ? .trailing : .leading)
-            .padding(outgoing ? .leading : .trailing, typeSize.isAccessibilitySize ? 20 : 58)
+            .padding(outgoing ? .leading : .trailing, typeSize.isAccessibilitySize ? 22 : 66)
             .frame(maxWidth: .infinity, alignment: outgoing ? .trailing : .leading)
-            .padding(.top, showHeader ? 0 : (previous?.direction == message.direction ? 3 : 10))
+            .padding(.top, showHeader ? 0 : (previous?.direction == message.direction ? 6 : 16))
         }
     }
 
@@ -325,9 +357,11 @@ private struct SMSBubble: View {
             .font(.body)
             .foregroundStyle(outgoing ? Color.white : Color.primary)
             .multilineTextAlignment(.leading)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .background(outgoing ? Color(red: 0.06, green: 0.51, blue: 0.26) : Color(.systemGray5), in: shape)
+            .lineSpacing(3)
+            .padding(.horizontal, 17)
+            .padding(.vertical, 11)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(outgoing ? Color(red: 0.02, green: 0.53, blue: 0.23) : Color(.systemGray5), in: shape)
             .overlay {
                 if highlighted { shape.stroke(.orange, lineWidth: 2.5) }
             }
@@ -353,7 +387,7 @@ private struct SMSBubbleShape: Shape {
 
     func path(in rect: CGRect) -> Path {
         let w = rect.width, h = rect.height
-        let r = min(19, min(w, h) / 2)
+        let r = min(22, min(w, h) / 2)
         guard tail else { return Path(roundedRect: rect, cornerRadius: r) }
         var path = Path()
         path.move(to: CGPoint(x: 0, y: r))

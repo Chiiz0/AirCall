@@ -224,7 +224,7 @@ private struct SMSThreadRow: View {
     }
 
     var body: some View {
-        let region = PhoneRegion.label(for: thread.peerNumber)
+        let region = thread.peerDisplayName == nil ? PhoneRegion.label(for: thread.peerNumber) : nil
         VStack(alignment: .leading, spacing: 0) {
             Button(action: open) {
                 HStack(spacing: 0) {
@@ -259,8 +259,7 @@ private struct SMSThreadRow: View {
                             }
                         }
                         if let region {
-                            SMSPeerMetadata(primary: thread.peerDisplayName == nil ? nil : thread.peerNumber,
-                                            region: region)
+                            SMSPeerMetadata(primary: nil, region: region)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
