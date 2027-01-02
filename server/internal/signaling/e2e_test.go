@@ -43,16 +43,36 @@ func genP8(t *testing.T) []byte {
 
 func readEnv(t *testing.T, ws *websocket.Conn, format pb.WireFormat) *bridgev1.Envelope {
 	t.Helper()
-	_ = ws.SetReadDeadline(time.Now().Add(4 * time.Second))
-	_, raw, err := ws.ReadMessage()
-	if err != nil {
-		t.Fatalf("ws ReadMessage failed: %v", err)
+	return readEnvSkippingRTC(t, ws, format, "")
+}
+
+// ICE candidate counts depend on the host's interfaces. Give the whole wait
+// one deadline and skip only this call's interleaved media negotiation. The
+// caller must still see unexpected control frames, including other calls.
+func readEnvSkippingRTC(t *testing.T, ws *websocket.Conn, format pb.WireFormat, callID string) *bridgev1.Envelope {
+	t.Helper()
+	deadline := time.Now().Add(4 * time.Second)
+	if err := ws.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
 	}
-	env, err := pb.DecodeEnvelope(raw, format)
-	if err != nil {
-		t.Fatalf("DecodeEnvelope failed: %v", err)
+	for {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for control frame during call %q", callID)
+		}
+		_, raw, err := ws.ReadMessage()
+		if err != nil {
+			t.Fatalf("ws ReadMessage failed: %v", err)
+		}
+		env, err := pb.DecodeEnvelope(raw, format)
+		if err != nil {
+			t.Fatalf("DecodeEnvelope failed: %v", err)
+		}
+		if callID != "" && ((env.Type == "rtc.ice" && env.GetRtcIce().GetCallId() == callID) ||
+			(env.Type == "rtc.sdp" && env.GetRtcSdp().GetCallId() == callID)) {
+			continue
+		}
+		return env
 	}
-	return env
 }
 
 func writeEnv(t *testing.T, ws *websocket.Conn, env *bridgev1.Envelope, format pb.WireFormat) {
@@ -368,12 +388,13 @@ func TestEndToEndSignalingMTLSAndPushKitLifecycle(t *testing.T) {
 	}
 
 	// 6. Full Outbound Dial + Alerting + Active + DTMF + Late Zombie SDP Guard
+	const outboundID = "call-out-10086"
 	writeEnv(t, iosWS2, &bridgev1.Envelope{
 		Seq:  10,
 		Type: "call.dial",
 		Payload: &bridgev1.Envelope_CallDial{
 			CallDial: &bridgev1.CallDial{
-				CallId:       "call-out-10086",
+				CallId:       outboundID,
 				SubId:        1,
 				CalleeNumber: "10086",
 				SdpOffer:     dialTestOffer(t),
@@ -381,27 +402,20 @@ func TestEndToEndSignalingMTLSAndPushKitLifecycle(t *testing.T) {
 		},
 	}, pb.WireFormatJSON)
 
-	// Drain any interleaved server rtc.ice frames until call.dial arrives on Android
-	var dialOnAnd *bridgev1.Envelope
-	for i := 0; i < 8; i++ {
-		f := readEnv(t, andWS, pb.WireFormatProtobuf)
-		if f.Type == "call.dial" {
-			dialOnAnd = f
-			break
-		}
-	}
-	if dialOnAnd == nil || dialOnAnd.GetCallDial().GetCalleeNumber() != "10086" ||
+	dialOnAnd := readEnvSkippingRTC(t, andWS, pb.WireFormatProtobuf, outboundID)
+	if dialOnAnd.Type != "call.dial" || dialOnAnd.GetCallDial().GetCallId() != outboundID ||
+		dialOnAnd.GetCallDial().GetCalleeNumber() != "10086" ||
 		!strings.Contains(dialOnAnd.GetCallDial().GetSdpOffer(), "a=candidate:") {
 		t.Fatalf("expected call.dial on Android with embedded ICE candidates in SDP offer, got %+v", dialOnAnd)
 	}
 
-	// Android reports ALERTING then ACTIVE
+	// Android reports ACTIVE
 	writeEnv(t, andWS, &bridgev1.Envelope{
 		Seq:  11,
 		Type: "call.state_changed",
 		Payload: &bridgev1.Envelope_CallStateChanged{
 			CallStateChanged: &bridgev1.CallStateChanged{
-				CallId:    "call-out-10086",
+				CallId:    outboundID,
 				State:     bridgev1.CallState_CALL_STATE_ACTIVE,
 				SlotIndex: 0,
 				SimLabel:  "SIM1 移动",
@@ -409,16 +423,9 @@ func TestEndToEndSignalingMTLSAndPushKitLifecycle(t *testing.T) {
 		},
 	}, pb.WireFormatProtobuf)
 
-	// Drain until call.state_changed arrives on iOS
-	var activeOnIOS *bridgev1.Envelope
-	for i := 0; i < 8; i++ {
-		f := readEnv(t, iosWS2, pb.WireFormatJSON)
-		if f.Type == "call.state_changed" {
-			activeOnIOS = f
-			break
-		}
-	}
-	if activeOnIOS == nil || activeOnIOS.GetCallStateChanged().GetState() != bridgev1.CallState_CALL_STATE_ACTIVE {
+	activeOnIOS := readEnvSkippingRTC(t, iosWS2, pb.WireFormatJSON, outboundID)
+	if activeOnIOS.Type != "call.state_changed" || activeOnIOS.GetCallStateChanged().GetCallId() != outboundID ||
+		activeOnIOS.GetCallStateChanged().GetState() != bridgev1.CallState_CALL_STATE_ACTIVE {
 		t.Fatalf("expected call.state_changed(ACTIVE) on iOS, got %+v", activeOnIOS)
 	}
 
@@ -428,21 +435,15 @@ func TestEndToEndSignalingMTLSAndPushKitLifecycle(t *testing.T) {
 		Type: "call.dtmf",
 		Payload: &bridgev1.Envelope_CallDtmf{
 			CallDtmf: &bridgev1.CallDtmf{
-				CallId:     "call-out-10086",
+				CallId:     outboundID,
 				Digit:      "1",
 				DurationMs: 160,
 			},
 		},
 	}, pb.WireFormatJSON)
-	var dtmfOnAnd *bridgev1.Envelope
-	for i := 0; i < 8; i++ {
-		f := readEnv(t, andWS, pb.WireFormatProtobuf)
-		if f.Type == "call.dtmf" {
-			dtmfOnAnd = f
-			break
-		}
-	}
-	if dtmfOnAnd == nil || dtmfOnAnd.GetCallDtmf().GetDigit() != "1" {
+	dtmfOnAnd := readEnvSkippingRTC(t, andWS, pb.WireFormatProtobuf, outboundID)
+	if dtmfOnAnd.Type != "call.dtmf" || dtmfOnAnd.GetCallDtmf().GetCallId() != outboundID ||
+		dtmfOnAnd.GetCallDtmf().GetDigit() != "1" {
 		t.Fatalf("expected call.dtmf('1') on Android, got %+v", dtmfOnAnd)
 	}
 
@@ -452,20 +453,14 @@ func TestEndToEndSignalingMTLSAndPushKitLifecycle(t *testing.T) {
 		Type: "call.hold",
 		Payload: &bridgev1.Envelope_CallHold{
 			CallHold: &bridgev1.CallHold{
-				CallId: "call-out-10086",
+				CallId: outboundID,
 				OnHold: true,
 			},
 		},
 	}, pb.WireFormatJSON)
-	var holdOnAnd *bridgev1.Envelope
-	for i := 0; i < 8; i++ {
-		f := readEnv(t, andWS, pb.WireFormatProtobuf)
-		if f.Type == "call.hold" {
-			holdOnAnd = f
-			break
-		}
-	}
-	if holdOnAnd == nil || !holdOnAnd.GetCallHold().GetOnHold() {
+	holdOnAnd := readEnvSkippingRTC(t, andWS, pb.WireFormatProtobuf, outboundID)
+	if holdOnAnd.Type != "call.hold" || holdOnAnd.GetCallHold().GetCallId() != outboundID ||
+		!holdOnAnd.GetCallHold().GetOnHold() {
 		t.Fatalf("expected call.hold(on_hold=true) on Android, got %+v", holdOnAnd)
 	}
 	rtStatus := hub.RuntimeStatus()
@@ -486,7 +481,7 @@ func TestEndToEndSignalingMTLSAndPushKitLifecycle(t *testing.T) {
 			},
 		},
 	}, pb.WireFormatJSON)
-	busyDialReply := readEnv(t, iosWS2, pb.WireFormatJSON)
+	busyDialReply := readEnvSkippingRTC(t, iosWS2, pb.WireFormatJSON, outboundID)
 	if busyDialReply.Type != "call.hangup" ||
 		busyDialReply.GetCallHangup().GetCallId() != "call-out-second-busy" ||
 		busyDialReply.GetCallHangup().GetReason() != bridgev1.HangupReason_HANGUP_REASON_USER_BUSY {
@@ -508,13 +503,13 @@ func TestEndToEndSignalingMTLSAndPushKitLifecycle(t *testing.T) {
 			},
 		},
 	}, pb.WireFormatProtobuf)
-	busyAndReply := readEnv(t, andWS, pb.WireFormatProtobuf)
+	busyAndReply := readEnvSkippingRTC(t, andWS, pb.WireFormatProtobuf, outboundID)
 	if busyAndReply.Type != "call.reject" ||
 		busyAndReply.GetCallReject().GetCallId() != "call-in-second-busy" ||
 		busyAndReply.GetCallReject().GetReason() != bridgev1.HangupReason_HANGUP_REASON_USER_BUSY {
 		t.Fatalf("expected call.reject(USER_BUSY) on Android for 2nd incoming call, got %+v", busyAndReply)
 	}
-	busyAlertOnIOS := readEnv(t, iosWS2, pb.WireFormatJSON)
+	busyAlertOnIOS := readEnvSkippingRTC(t, iosWS2, pb.WireFormatJSON, outboundID)
 	if busyAlertOnIOS.Type != "system.alert" {
 		t.Fatalf("expected non-disruptive system.alert on iOS for rejected 2nd incoming call, got %+v", busyAlertOnIOS)
 	}
@@ -530,26 +525,29 @@ func TestEndToEndSignalingMTLSAndPushKitLifecycle(t *testing.T) {
 		Type: "call.hangup",
 		Payload: &bridgev1.Envelope_CallHangup{
 			CallHangup: &bridgev1.CallHangup{
-				CallId: "call-out-10086",
+				CallId: outboundID,
 				Reason: bridgev1.HangupReason_HANGUP_REASON_IOS_HANGUP,
 			},
 		},
 	}, pb.WireFormatJSON)
-	_ = readEnv(t, andWS, pb.WireFormatProtobuf)
+	hangupOnAnd := readEnvSkippingRTC(t, andWS, pb.WireFormatProtobuf, outboundID)
+	if hangupOnAnd.Type != "call.hangup" || hangupOnAnd.GetCallHangup().GetCallId() != outboundID {
+		t.Fatalf("expected call.hangup on Android for %q, got %+v", outboundID, hangupOnAnd)
+	}
 
 	writeEnv(t, iosWS2, &bridgev1.Envelope{
 		Seq:  17,
 		Type: "rtc.sdp",
 		Payload: &bridgev1.Envelope_RtcSdp{
 			RtcSdp: &bridgev1.RtcSdp{
-				CallId:  "call-out-10086",
+				CallId:  outboundID,
 				SdpType: bridgev1.SdpType_SDP_TYPE_OFFER,
 				Sdp:     "v=0\r\n",
 			},
 		},
 	}, pb.WireFormatJSON)
 	syncTestWebSocket(t, iosWS2, pb.WireFormatJSON)
-	if _, leaked := mediaMgr.GetSession("call-out-10086"); leaked {
+	if _, leaked := mediaMgr.GetSession(outboundID); leaked {
 		t.Fatalf("zombie BridgeSession leaked after call.hangup on late rtc.sdp!")
 	}
 	hub.Close()
