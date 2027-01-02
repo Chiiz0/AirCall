@@ -39,9 +39,9 @@ struct InCallGridMetrics {
     init(size: CGSize, keypad: Bool, ringing: Bool, captionHeight: CGFloat) {
         columnWidth = max(44, min(118, floor((size.width - 16) / 3)))
         gap = min(keypad ? 12 : 18, max(4, floor(size.height * (keypad ? 0.024 : 0.045))))
-        let rowHeight = keypad
-            ? (size.height - gap * 6) / 5
-            : (size.height - gap * 4 - 2 * (captionHeight + 6)) / 3
+        let rows: CGFloat = keypad ? 5 : 3
+        let labels: CGFloat = keypad ? 0 : 2 * (captionHeight + 6)
+        let rowHeight: CGFloat = (size.height - gap * (rows + 1) - labels) / rows
         diameter = max(44, min(82, columnWidth - 12, floor(rowHeight)))
         footerSpace = diameter + gap * 3 + (ringing ? captionHeight + 6 : 0)
     }
