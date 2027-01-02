@@ -38,6 +38,7 @@
 		BB55C0DE0000000000000207 /* ShieldRuleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000107; };
 		BB55C0DE0000000000000208 /* CallRecordLabel.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000108; };
 		BB55C0DE0000000000000210 /* ContactActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000110; };
+		BB55C0DE0000000000000211 /* GatewayContactView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000111; };
 		BB55C0DE0000000000000209 /* PhoneLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000109; };
 		9527C03327569929DA1D559A /* SmsConversationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C2A39BFBA89E7509E7FA1BB; };
 		66EB470AAC0CC6AE0D53FA98 /* GatewayStatusView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6DA1CF5DF748CC971A67C00; };
@@ -130,6 +131,7 @@
 		BB55C0DE0000000000000107 /* ShieldRuleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ShieldRuleView.swift"; path = "CellBridgeApp/UI/ShieldRuleView.swift"; sourceTree = "<group>"; };
 		BB55C0DE0000000000000108 /* CallRecordLabel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CallRecordLabel.swift"; path = "CellBridgeApp/UI/CallRecordLabel.swift"; sourceTree = "<group>"; };
 		BB55C0DE0000000000000110 /* ContactActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ContactActions.swift"; path = "CellBridgeApp/UI/ContactActions.swift"; sourceTree = "<group>"; };
+		BB55C0DE0000000000000111 /* GatewayContactView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GatewayContactView.swift"; path = "CellBridgeApp/UI/GatewayContactView.swift"; sourceTree = "<group>"; };
 		BB55C0DE0000000000000109 /* PhoneLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PhoneLayout.swift"; path = "CellBridgeApp/Shared/PhoneLayout.swift"; sourceTree = "<group>"; };
 		5C2A39BFBA89E7509E7FA1BB /* SmsConversationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SmsConversationsView.swift"; path = "CellBridgeApp/UI/SmsConversationsView.swift"; sourceTree = "<group>"; };
 		5AF28E5BDDB050E05EF4934B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "Info.plist"; path = "NotificationServiceExt/Info.plist"; sourceTree = "<group>"; };
@@ -207,6 +209,7 @@
 				BB55C0DE0000000000000107,
 				BB55C0DE0000000000000108,
 				BB55C0DE0000000000000110,
+				BB55C0DE0000000000000111,
 				BB55C0DE0000000000000109,
 				CB1200000000000000000002,
 				CB1200000000000000000001,
@@ -374,6 +377,7 @@
 				BB55C0DE0000000000000207,
 				BB55C0DE0000000000000208,
 				BB55C0DE0000000000000210,
+				BB55C0DE0000000000000211,
 				BB55C0DE0000000000000209,
 				9527C03327569929DA1D559A,
 				66EB470AAC0CC6AE0D53FA98,

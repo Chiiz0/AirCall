@@ -107,6 +107,7 @@ public struct DualSimDialerView: View {
     @ScaledMetric(relativeTo: .largeTitle) private var numberSize: CGFloat = 40
     @State private var dialedNumber: String = ""
     @State private var showHistorySheet = false
+    @State private var pendingContactAction: ContactGatewayAction?
     @State private var showContactPicker = false
     @State private var qualityCall: CallLogEntryWire?
     @State private var historyQualityCall: CallLogEntryWire?
@@ -183,7 +184,11 @@ public struct DualSimDialerView: View {
         .sheet(item: $qualityCall) { item in
             CallQualityView(state: state, callID: item.call_id, live: false)
         }
-        .sheet(isPresented: $showHistorySheet) {
+        .sheet(isPresented: $showHistorySheet, onDismiss: {
+            guard let action = pendingContactAction else { return }
+            pendingContactAction = nil
+            state.performContactAction(action)
+        }) {
             NavigationStack {
                 historyList(quality: $historyQualityCall)
                     .navigationTitle("最近通话")
@@ -274,6 +279,14 @@ public struct DualSimDialerView: View {
             onOpenSms: { selectedNumber, subID in
                 showHistorySheet = false
                 state.openSMS(to: selectedNumber, subID: subID)
+            },
+            onContactAction: { action in
+                if showHistorySheet {
+                    pendingContactAction = action
+                    showHistorySheet = false
+                } else {
+                    state.performContactAction(action)
+                }
             }
         )
         .onAppear { markCallHistoryViewedNow() }
@@ -836,6 +849,7 @@ private struct CallHistoryList: View {
     @Binding var qualityCall: CallLogEntryWire?
     let onSelect: (String, Int32?) -> Void
     let onOpenSms: (String, Int32?) -> Void
+    let onContactAction: (ContactGatewayAction) -> Void
     @State private var contactRequest: ContactRequest?
 
     var body: some View {
@@ -898,7 +912,7 @@ private struct CallHistoryList: View {
                 ContentUnavailableView("暂无通话记录", systemImage: "phone.badge.clock")
             }
         }
-        .modifier(ContactActionPresenter(request: $contactRequest))
+        .modifier(ContactActionPresenter(state: state, request: $contactRequest, perform: onContactAction))
     }
 
     @ViewBuilder private func actions(for item: CallLogEntryWire) -> some View {

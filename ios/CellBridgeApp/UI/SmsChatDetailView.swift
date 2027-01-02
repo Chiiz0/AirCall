@@ -17,6 +17,7 @@ public struct SmsChatDetailView: View {
         self.state = state
         self.target = target
         var initial = state.smsDrafts[target.peer] ?? SMSDraft()
+        if let composition = target.composition { initial.recipient = composition.recipient }
         initial.subID = state.simPreferences.smsID(
             draft: initial.subID, requested: target.subID, recent: state.messages(for: target.peer).last?.subId
         )
@@ -24,6 +25,7 @@ public struct SmsChatDetailView: View {
     }
 
     private var line: SMSLine? { SMSRouting.lines(state.sims).first { $0.id == draft.subID } }
+    private var recipient: String { draft.recipient ?? target.peer }
 
     public var body: some View {
         conversation
@@ -32,13 +34,17 @@ public struct SmsChatDetailView: View {
                 contactTitle
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("拨打电话", systemImage: "phone.fill") {
-                        if let line { state.placeCall(to: target.peer, subID: line.id) }
+                        if let line { state.placeCall(to: recipient, subID: line.id) }
                     }
-                    .disabled(line == nil || state.activeCall != nil || state.isDemoMode || SMSRouting.recipient(target.peer) == nil)
+                    .disabled(line == nil || state.activeCall != nil || state.isDemoMode || SMSRouting.recipient(recipient) == nil)
                     .accessibilityLabel(line.map { "用 SIM 卡 \($0.slot) 拨打电话" } ?? "拨打电话")
                 }
             }
-            .modifier(ContactActionPresenter(request: $contactRequest))
+            .modifier(ContactActionPresenter(state: state, request: $contactRequest,
+                                             perform: state.performContactAction))
+            .task(id: target.composition) {
+                if target.composition != nil { focused = true }
+            }
             .onChange(of: draft) {
                 if !draft.text.isEmpty || state.smsDrafts[target.peer] != nil {
                     state.smsDrafts[target.peer] = draft.text.isEmpty ? nil : draft
@@ -48,7 +54,7 @@ public struct SmsChatDetailView: View {
 
     @ViewBuilder private var conversation: some View {
         let timeline = SMSMessageTimeline(state: state, target: target, focused: $focused)
-        let composer = SMSComposer(state: state, recipient: target.peer, draft: $draft, focused: $focused) { _, _ in
+        let composer = SMSComposer(state: state, recipient: recipient, draft: $draft, focused: $focused) { _, _ in
             state.smsDrafts[target.peer] = nil
         }
         #if compiler(>=6.2)
@@ -96,9 +102,9 @@ public struct SmsChatDetailView: View {
                 .contentShape(Rectangle())
             Group {
                 if peer.name != nil {
-                    Button { contactRequest = .view(target.peer) } label: { label }
+                    Button { contactRequest = .view(recipient) } label: { label }
                         .contextMenu {
-                            ContactMenuActions(number: target.peer, known: true, request: $contactRequest)
+                            ContactMenuActions(number: recipient, known: true, request: $contactRequest)
                         }
                         .accessibilityHint("轻点查看和编辑联系人，长按可复制号码")
                 } else {

@@ -163,10 +163,15 @@ struct CellBridgeCoreTests {
         #expect(window.first?.msgId == "msg-22")
         #expect(window.last?.msgId == "out-queued-1")
         #expect(window.last?.peerNumber == "13800138000")
+        #expect(window.last?.recipient == "+8613800138000")
 
         let queued = store.loadQueuedOutboundSMS()
         #expect(queued.count == 1)
         #expect(queued.first?.msgId == "out-queued-1")
+        #expect(queued.first?.recipient == "+8613800138000")
+        #expect(queued.first?.subId == 2)
+        store.updateDeliveryStatus(msgId: "out-queued-1", status: .failed)
+        #expect(store.loadAllMessages(limit: 1).first?.recipient == "+8613800138000")
     }
 
     @Test("Provisioning bundle parser, Root CA PEM/DER extraction, CallHold, ContactResolver, and SQLite CallLogs")

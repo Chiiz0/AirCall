@@ -12,11 +12,18 @@ struct SMSDestination: Hashable {
     let peer: String
     var subID: Int32?
     var messageID: String?
+    // A new explicit composition must also update an already-open conversation.
+    struct Composition: Hashable {
+        let id = UUID()
+        let recipient: String
+    }
+    var composition: Composition?
 }
 
 struct SMSDraft: Equatable {
     var text = ""
     var subID: Int32?
+    var recipient: String?
 }
 
 @MainActor
@@ -81,11 +88,38 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         smsSession = UUID()
     }
 
-    func openSMS(to number: String, subID: Int32?) {
+    func openSMS(to number: String, subID: Int32?, compose: Bool = false) {
         let peer = PhoneNumberNormalizer.normalize(number)
         guard !peer.isEmpty else { return }
-        pendingSMS = SMSDestination(peer: peer, subID: subID)
+        if compose {
+            smsDrafts[peer]?.subID = subID
+            smsDrafts[peer]?.recipient = number
+        }
+        pendingSMS = SMSDestination(peer: peer, subID: subID, composition: compose ? .init(recipient: number) : nil)
         selectedTab = .sms
+    }
+
+    func performContactAction(_ action: ContactGatewayAction) {
+        guard canControlGateway else {
+            pairingBannerMessage = "网关未连接，请稍后重试"
+            return
+        }
+        guard action.isAvailable(in: sims) else {
+            pairingBannerMessage = "所选 SIM 卡不可用，请重新选卡"
+            return
+        }
+        let line = action.line
+        switch action.purpose {
+        case .call:
+            guard !callUIManager.hasActiveCall else {
+                pairingBannerMessage = "已有通话正在进行"
+                return
+            }
+            placeCall(to: action.number, subID: line.id)
+        case .sms:
+            rememberLine(.sms, subID: line.id, slot: line.slot)
+            openSMS(to: action.number, subID: line.id, compose: true)
+        }
     }
 
     private(set) var simPreferences = SIMPreferences.load()
@@ -542,7 +576,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     public func retryFailedOutboundSMS(_ item: StoredSMSItem) -> Bool {
         guard item.direction == "outbound", item.deliveryStatus == .failed,
               allMessages.contains(where: { $0.msgId == item.msgId && $0.deliveryStatus == .failed }),
-              sendSMS(to: item.peerNumber, body: item.body, subID: item.subId) else { return false }
+              sendSMS(to: item.recipient, body: item.body, subID: item.subId) else { return false }
         deleteSingleMessage(msgId: item.msgId)
         return true
     }
@@ -881,7 +915,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             env.sms_outbound = SmsOutboundWire(
                 msg_id: item.msgId,
                 sub_id: item.subId,
-                recipient: item.peerNumber,
+                recipient: item.recipient,
                 body: item.body
             )
             wsClient.send(env)

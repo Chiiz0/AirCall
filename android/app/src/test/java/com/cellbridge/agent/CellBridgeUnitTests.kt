@@ -427,13 +427,20 @@ class CellBridgeUnitTests {
     }
 
     @Test
-    fun testSmsSubIdFallbackCarrierTpStatusAndDualSimWifiNetworkType() {
-        // 1. Stale default subId=1 falls back cleanly when active SIMs have subIds [3, 5] after SIM swaps
-        assertEquals(3, DualSimSmsSender.selectEffectiveSmsSubId(requestedSubId = 1, activeSubIds = listOf(3, 5), systemDefaultSmsSubId = 3))
-        assertEquals(5, DualSimSmsSender.selectEffectiveSmsSubId(requestedSubId = 5, activeSubIds = listOf(3, 5), systemDefaultSmsSubId = 3))
-        assertEquals(4, DualSimSmsSender.selectEffectiveSmsSubId(requestedSubId = 1, activeSubIds = listOf(4, 6), systemDefaultSmsSubId = -1))
+    fun testExplicitSmsSubscriptionNeverFallsBackAfterSimSwap() {
+        assertEquals(5, DualSimSmsSender.selectEffectiveSmsSubId(5, listOf(3, 5), 3))
+        assertEquals(0, DualSimSmsSender.selectEffectiveSmsSubId(0, listOf(3, 0), 3))
+        assertNull(DualSimSmsSender.selectEffectiveSmsSubId(1, listOf(3, 5), 3))
+        assertNull(DualSimSmsSender.selectEffectiveSmsSubId(1, listOf(4, 6), -1))
+        assertNull(DualSimSmsSender.selectEffectiveSmsSubId(5, emptyList(), 5))
+        assertEquals(5, DualSimSmsSender.selectEffectiveSmsSubId(-1, listOf(3, 5), 5))
+        assertEquals(3, DualSimSmsSender.selectEffectiveSmsSubId(-1, listOf(3, 5), -1))
+        assertNull(DualSimSmsSender.selectEffectiveSmsSubId(-1, emptyList(), -1))
+    }
 
-        // 2. GSM 03.40 TP-Status classification on ACTION_SMS_DELIVERED (where resultCode is always RESULT_OK!)
+    @Test
+    fun testCarrierTpStatusAndDualSimWifiNetworkType() {
+        // GSM 03.40 TP-Status classification on ACTION_SMS_DELIVERED (where resultCode is always RESULT_OK!)
         assertEquals(
             SmsDeliveryStatusReceiver.CarrierReportOutcome.DELIVERED,
             SmsDeliveryStatusReceiver.classifyCarrierDeliveryStatus(Activity.RESULT_OK, 0x00)

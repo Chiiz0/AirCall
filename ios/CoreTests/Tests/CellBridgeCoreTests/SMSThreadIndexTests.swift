@@ -235,6 +235,35 @@ struct SMSThreadIndexTests {
         #expect(store.loadAllMessages(limit: 1).map(\.msgId) == ["out-5000"])
     }
 
+    @Test("An existing outbox survives migration and keeps the exact contact address across launches")
+    func migrateContactRecipients() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("sms.sqlite").path
+        do {
+            let store = LocalBridgeStore(customPath: path)
+            try #require(store.insertOutboundSMS(msgId: "old", subId: 7, slotIndex: 0, simLabel: "SIM1",
+                                                 recipient: "13912345678", body: "旧", timestampMs: 1))
+        }
+        do {
+            var db: OpaquePointer?
+            try #require(sqlite3_open(path, &db) == SQLITE_OK)
+            defer { sqlite3_close(db) }
+            try #require(sqlite3_exec(db, "ALTER TABLE local_sms DROP COLUMN outbound_recipient",
+                                      nil, nil, nil) == SQLITE_OK)
+        }
+        do {
+            let store = LocalBridgeStore(customPath: path)
+            try #require(store.insertOutboundSMS(msgId: "new", subId: 12, slotIndex: 1, simLabel: "SIM2",
+                                                 recipient: "0086 139 1234 5678", body: "新", timestampMs: 2))
+        }
+        let store = LocalBridgeStore(customPath: path)
+        let queued = store.loadQueuedOutboundSMS()
+        #expect(queued.map(\.recipient) == ["13912345678", "008613912345678"])
+        #expect(queued.map(\.subId) == [7, 12])
+        #expect(Set(store.loadAllMessages().map(\.peerNumber)) == ["13912345678"])
+    }
+
     @Test("An outbound message is accepted only after successful SQLite preparation and insertion")
     func outboundWriteResult() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

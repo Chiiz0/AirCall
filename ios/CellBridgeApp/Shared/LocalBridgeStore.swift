@@ -24,6 +24,8 @@ public struct StoredSMSItem: Identifiable, Hashable, Sendable {
     public let slotIndex: Int32
     public let simLabel: String
     public let peerNumber: String
+    /// The gateway's delivery address can include a prefix omitted from the thread key.
+    public let recipient: String
     public let body: String
     public var deliveryStatus: SmsDeliveryStatusWire
     public let extractedOtp: String?
@@ -41,7 +43,8 @@ public struct StoredSMSItem: Identifiable, Hashable, Sendable {
         deliveryStatus: SmsDeliveryStatusWire,
         extractedOtp: String?,
         timestampMs: Int64,
-        isRead: Bool
+        isRead: Bool,
+        recipient: String? = nil
     ) {
         self.msgId = msgId
         self.direction = direction
@@ -49,6 +52,7 @@ public struct StoredSMSItem: Identifiable, Hashable, Sendable {
         self.slotIndex = slotIndex
         self.simLabel = simLabel
         self.peerNumber = peerNumber
+        self.recipient = recipient ?? peerNumber
         self.body = body
         self.deliveryStatus = deliveryStatus
         self.extractedOtp = extractedOtp
@@ -156,6 +160,7 @@ public final class LocalBridgeStore: @unchecked Sendable {
         """)
         execSQL("ALTER TABLE local_calls ADD COLUMN intercept_rule TEXT NOT NULL DEFAULT '';")
         execSQL("ALTER TABLE local_calls ADD COLUMN intercept_detail TEXT NOT NULL DEFAULT '';")
+        execSQL("ALTER TABLE local_sms ADD COLUMN outbound_recipient TEXT;")
     }
 
     private func execSQL(_ sql: String) {
@@ -252,11 +257,12 @@ public final class LocalBridgeStore: @unchecked Sendable {
         guard let db else { return false }
 
         let normalizedPeer = PhoneNumberNormalizer.normalize(recipient)
+        let address = SMSRouting.recipient(recipient)
         let sql = """
         INSERT OR REPLACE INTO local_sms (
             msg_id, direction, sub_id, slot_index, sim_label, peer_number,
-            body, delivery_status, extracted_otp, timestamp_ms, is_read
-        ) VALUES (?, 'outbound', ?, ?, ?, ?, ?, ?, NULL, ?, 1);
+            body, delivery_status, extracted_otp, timestamp_ms, is_read, outbound_recipient
+        ) VALUES (?, 'outbound', ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?);
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
@@ -269,6 +275,7 @@ public final class LocalBridgeStore: @unchecked Sendable {
               sqlite3_bind_text(stmt, 6, body, -1, SQLITE_TRANSIENT_CB) == SQLITE_OK,
               sqlite3_bind_text(stmt, 7, SmsDeliveryStatusWire.queued.rawValue, -1, SQLITE_TRANSIENT_CB) == SQLITE_OK,
               sqlite3_bind_int64(stmt, 8, timestampMs) == SQLITE_OK,
+              sqlite3_bind_text(stmt, 9, address == normalizedPeer ? nil : address, -1, SQLITE_TRANSIENT_CB) == SQLITE_OK,
               sqlite3_step(stmt) == SQLITE_DONE, sqlite3_changes(db) == 1 else { return false }
 
         pruneMessagesLocked(maxRows: maxRows)
@@ -622,7 +629,7 @@ public final class LocalBridgeStore: @unchecked Sendable {
         // Keep equal timestamps in insertion order, including at the window boundary.
         let sql = """
         SELECT msg_id, direction, sub_id, slot_index, sim_label, peer_number,
-               body, delivery_status, extracted_otp, timestamp_ms, is_read
+               body, delivery_status, extracted_otp, timestamp_ms, is_read, outbound_recipient
         FROM local_sms
         ORDER BY timestamp_ms DESC, rowid DESC
         LIMIT ?;
@@ -659,7 +666,8 @@ public final class LocalBridgeStore: @unchecked Sendable {
                     deliveryStatus: SmsDeliveryStatusWire(rawValue: statusRaw) ?? .delivered,
                     extractedOtp: otp,
                     timestampMs: ts,
-                    isRead: isRead
+                    isRead: isRead,
+                    recipient: sqlite3_column_type(stmt, 11) == SQLITE_NULL ? nil : colString(stmt, 11)
                 )
             )
         }
@@ -674,7 +682,7 @@ public final class LocalBridgeStore: @unchecked Sendable {
 
         let sql = """
         SELECT msg_id, direction, sub_id, slot_index, sim_label, peer_number,
-               body, delivery_status, extracted_otp, timestamp_ms, is_read
+               body, delivery_status, extracted_otp, timestamp_ms, is_read, outbound_recipient
         FROM local_sms
         WHERE direction = 'outbound' AND delivery_status = ?
         ORDER BY timestamp_ms ASC
@@ -701,7 +709,8 @@ public final class LocalBridgeStore: @unchecked Sendable {
                     deliveryStatus: SmsDeliveryStatusWire(rawValue: colString(stmt, 7)) ?? .queued,
                     extractedOtp: nil,
                     timestampMs: sqlite3_column_int64(stmt, 9),
-                    isRead: true
+                    isRead: true,
+                    recipient: sqlite3_column_type(stmt, 11) == SQLITE_NULL ? nil : colString(stmt, 11)
                 )
             )
         }

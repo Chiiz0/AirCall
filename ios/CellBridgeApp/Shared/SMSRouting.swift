@@ -12,6 +12,26 @@ struct SMSLine: Identifiable, Hashable, Sendable {
     var pickerName: String { SimCardStatusWire.compactCarrierName(carrier) }
 }
 
+/// Retain the exact choice while the contact card and (on compact phones)
+/// the recents sheet dismiss. A replacement SIM in that slot is not the same line.
+struct ContactGatewayAction {
+    let purpose: SIMPreferences.Purpose
+    let number: String
+    let line: SMSLine
+
+    init?(_ purpose: SIMPreferences.Purpose, number: String, line: SMSLine) {
+        guard let number = SMSRouting.recipient(number), line.id >= 0 else { return nil }
+        self.purpose = purpose
+        self.number = number
+        self.line = line
+    }
+
+    func isAvailable(in sims: [SimCardStatusWire]) -> Bool {
+        SMSRouting.lines(sims).contains { $0.id == line.id && $0.slot == line.slot }
+            && sims.first { $0.sub_id == line.id }?.in_service == true
+    }
+}
+
 /// Store only Android subscription IDs and a last-known slot for the dialer's
 /// loading state. A slot is never a substitute for a missing subscription.
 struct SIMPreferences: Codable, Equatable {
@@ -26,6 +46,10 @@ struct SIMPreferences: Codable, Equatable {
     private var sms: Choice?
 
     var dialChoice: Choice? { call ?? sms }
+
+    func lastUsedID(for purpose: Purpose) -> Int32? {
+        (purpose == .call ? call : sms)?.subID
+    }
 
     mutating func select(_ purpose: Purpose, subID: Int32, slot: Int?) {
         guard subID >= 0 else { return }

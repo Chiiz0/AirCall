@@ -4,6 +4,50 @@ import Testing
 
 @Suite("SMS addressing and line selection")
 struct SMSRoutingTests {
+    @Test("Contact shortcuts keep the chosen gateway subscription and reject a changed or inactive SIM")
+    func contactGatewayRoutes() throws {
+        let json = """
+        [{"sub_id":42,"slot_index":1,"in_service":true},
+         {"sub_id":0,"slot_index":0,"in_service":true}]
+        """
+        var sims = try JSONDecoder().decode([SimCardStatusWire].self, from: Data(json.utf8))
+        let lines = SMSRouting.lines(sims)
+        let call = try #require(ContactGatewayAction(.call, number: "+86 139-1234-5678", line: lines[1]))
+        let sms = try #require(ContactGatewayAction(.sms, number: "010 5555 1111", line: lines[0]))
+        #expect(call.purpose == .call && call.number == "+8613912345678")
+        #expect(call.line.id == 42 && call.line.slot == 2)
+        #expect(sms.purpose == .sms && sms.number == "01055551111")
+        #expect(sms.line.id == 0 && sms.line.slot == 1)
+        #expect(call.isAvailable(in: sims.reversed()))
+        #expect(sms.isAvailable(in: sims))
+        #expect(!call.isAvailable(in: []))
+        #expect(!call.isAvailable(in: [sims[1]]))
+        sims[0].sub_id = 13
+        #expect(!call.isAvailable(in: sims))
+        sims[0].sub_id = 42
+        sims[0].in_service = false
+        #expect(!call.isAvailable(in: sims))
+        sims[0].in_service = nil
+        #expect(!call.isAvailable(in: sims))
+        sims[0].in_service = true
+        sims[0].slot_index = 0
+        #expect(!call.isAvailable(in: sims))
+        for invalid in ["", "tel:123", "138****1234", "10086;123", "13912345678,10086"] {
+            #expect(ContactGatewayAction(.call, number: invalid, line: lines[0]) == nil)
+            #expect(ContactGatewayAction(.sms, number: invalid, line: lines[1]) == nil)
+        }
+    }
+
+    @Test("Contact card marks only the last line used for that action")
+    func lastContactLine() {
+        var choices = SIMPreferences()
+        choices.select(.call, subID: 7, slot: 1)
+        #expect(choices.lastUsedID(for: .sms) == nil)
+        choices.select(.sms, subID: 12, slot: 2)
+        #expect(choices.lastUsedID(for: .call) == 7)
+        #expect(choices.lastUsedID(for: .sms) == 12)
+    }
+
     @Test("Recent calls, inbox and chat share a contact title or a grouped number with an optional region")
     func peerDisplay() {
         let contact = PhonePeerDisplay("13912345678", name: " 林夏 ")

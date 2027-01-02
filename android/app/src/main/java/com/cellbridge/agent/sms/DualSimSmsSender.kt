@@ -95,17 +95,12 @@ class DualSimSmsSender(private val context: Context) {
             val effectiveSubId = selectEffectiveSmsSubId(
                 requestedSubId = outbound.subId,
                 activeSubIds = activeSubIds,
-                systemDefaultSmsSubId = SubscriptionManager.getDefaultSmsSubscriptionId()
-            )
+                systemDefaultSmsSubId = if (outbound.subId < 0) SubscriptionManager.getDefaultSmsSubscriptionId() else -1
+            ) ?: error("Requested SMS subscription is unavailable")
             val baseMgr = context.getSystemService(SmsManager::class.java)
-            val hasValidSub = effectiveSubId >= 0 && effectiveSubId != SubscriptionManager.INVALID_SUBSCRIPTION_ID
             @Suppress("DEPRECATION")
-            val smsManager: SmsManager = when {
-                baseMgr != null && hasValidSub -> baseMgr.createForSubscriptionId(effectiveSubId)
-                baseMgr != null -> baseMgr
-                hasValidSub -> SmsManager.getSmsManagerForSubscriptionId(effectiveSubId)
-                else -> SmsManager.getDefault()
-            }
+            val smsManager = baseMgr?.createForSubscriptionId(effectiveSubId)
+                ?: SmsManager.getSmsManagerForSubscriptionId(effectiveSubId)
 
             val parts = smsManager.divideMessage(body)
             val sentIntents = ArrayList<PendingIntent>(parts.size)
@@ -202,11 +197,12 @@ class DualSimSmsSender(private val context: Context) {
             requestedSubId: Int,
             activeSubIds: List<Int>,
             systemDefaultSmsSubId: Int
-        ): Int {
-            if (activeSubIds.isEmpty()) return requestedSubId
-            if (requestedSubId in activeSubIds) return requestedSubId
-            if (systemDefaultSmsSubId in activeSubIds) return systemDefaultSmsSubId
-            return activeSubIds.first()
+        ): Int? {
+            // A queued message may arrive after a SIM swap. Only a request
+            // without an explicit subscription can use the system default.
+            if (requestedSubId >= 0) return requestedSubId.takeIf { it in activeSubIds }
+            if (systemDefaultSmsSubId >= 0 && systemDefaultSmsSubId in activeSubIds) return systemDefaultSmsSubId
+            return activeSubIds.firstOrNull { it >= 0 }
         }
     }
 }

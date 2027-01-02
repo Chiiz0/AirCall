@@ -69,7 +69,10 @@ private struct ContactSelection: Sendable {
 }
 
 struct ContactActionPresenter: ViewModifier {
+    let state: BridgeAppState
     @Binding var request: ContactRequest?
+    let perform: (ContactGatewayAction) -> Void
+    @State private var pending: ContactGatewayAction?
     @State private var selection: ContactSelection?
     @State private var confirm = false
     @State private var notice: ContactSelection.Result?
@@ -77,7 +80,12 @@ struct ContactActionPresenter: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .sheet(item: $request, onDismiss: { confirm = selection != nil }) { action in
+            .sheet(item: $request, onDismiss: {
+                confirm = selection != nil
+                guard let action = pending else { return }
+                pending = nil
+                perform(action)
+            }) { action in
                 switch CNContactStore.authorizationStatus(for: .contacts) {
                 case .denied, .restricted:
                     ContentUnavailableView {
@@ -91,7 +99,11 @@ struct ContactActionPresenter: ViewModifier {
                     .presentationDetents([.medium])
                 default:
                     if case .card(let ids) = action.kind {
-                        ContactCard(action: action, identifiers: ids)
+                        ContactCard(state: state, action: action, identifiers: ids) { choice in
+                            guard pending == nil else { return }
+                            pending = choice
+                            request = nil
+                        }
                     } else {
                         ContactController(action: action) { picked in
                             selection = picked
@@ -139,17 +151,24 @@ struct ContactActionPresenter: ViewModifier {
 }
 
 private struct ContactCard: View {
+    let state: BridgeAppState
     let action: ContactRequest
     let identifiers: [String]
+    let choose: (ContactGatewayAction) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var matches: [CNContact]?
     @State private var selected: CNContact?
+    @State private var editing = false
 
     var body: some View {
         ZStack {
             if let selected {
-                ContactController(action: action, existing: selected) { _ in dismiss() }
-                    .ignoresSafeArea()
+                GatewayContactView(state: state, contact: selected, originalNumber: action.number,
+                                   edit: { editing = true }, choose: choose)
+                    .sheet(isPresented: $editing, onDismiss: refreshSelection) {
+                        ContactController(action: action, existing: selected) { _ in editing = false }
+                            .ignoresSafeArea()
+                    }
             } else if let matches, !matches.isEmpty {
                 NavigationStack {
                     List(matches, id: \.identifier) { contact in
@@ -192,13 +211,27 @@ private struct ContactCard: View {
         }
         .task {
             guard matches == nil else { return }
-            let found = await Self.fetch(identifiers, number: action.number,
-                                         keys: [CNContactViewController.descriptorForRequiredKeys()])
+            let found = await Self.fetch(identifiers, number: action.number, keys: Self.contactKeys())
             guard !Task.isCancelled else { return }
             matches = found
             if found.count == 1 { selected = found.first }
         }
         .onDisappear {
+            Task.detached(priority: .userInitiated) { ContactResolver.shared.reloadIndexNow() }
+        }
+    }
+
+    private static func contactKeys() -> sending [any CNKeyDescriptor] {
+        [CNContactViewController.descriptorForRequiredKeys(),
+         CNContactThumbnailImageDataKey as CNKeyDescriptor]
+    }
+
+    private func refreshSelection() {
+        guard let id = selected?.identifier else { return }
+        Task {
+            let fresh = await Self.fetch([id], number: action.number, keys: Self.contactKeys())
+            guard let contact = fresh.first else { dismiss(); return }
+            selected = contact
             Task.detached(priority: .userInitiated) { ContactResolver.shared.reloadIndexNow() }
         }
     }
@@ -228,10 +261,16 @@ private struct ContactController: UIViewControllerRepresentable {
             card.delegate = context.coordinator
             card.allowsEditing = true
             card.allowsActions = false
+            // Keep any read-only fallback free of tappable phone properties.
+            // ContactsUI still presents all fields while editing.
+            card.displayedPropertyKeys = []
             card.navigationItem.leftBarButtonItem = UIBarButtonItem(
                 barButtonSystemItem: .close, target: context.coordinator, action: #selector(Coordinator.close)
             )
-            return UINavigationController(rootViewController: card)
+            let navigation = UINavigationController(rootViewController: card)
+            card.loadViewIfNeeded()
+            card.setEditing(true, animated: false)
+            return navigation
         }
         if action.kind == .create {
             let draft = CNMutableContact()
@@ -256,10 +295,10 @@ private struct ContactController: UIViewControllerRepresentable {
 
         @objc func close() { parent.finish(nil) }
 
-        // Keep cellular calls and SMS on the gateway.
+        // Never delegate communication to a system phone or message handler.
         func contactViewController(_ viewController: CNContactViewController,
                                    shouldPerformDefaultActionFor property: CNContactProperty) -> Bool {
-            property.key != CNContactPhoneNumbersKey
+            false
         }
 
         func contactViewController(_ viewController: CNContactViewController, didCompleteWith contact: CNContact?) {
