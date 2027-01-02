@@ -2488,16 +2488,18 @@ func (h *Hub) handleSMSInbound(ctx context.Context, androidPeer *peerConn, seq u
 	inserted := true
 	canonical := msg
 	if h.cfg.Store != nil {
-		ins, can, err := h.cfg.Store.SaveInboundSMS(ctx, msg)
+		var err error
+		inserted, canonical, err = h.cfg.Store.SaveInboundSMS(ctx, msg)
 		if err != nil {
 			h.log.Error("SaveInboundSMS failed", "err", err)
-		} else {
-			inserted = ins
-			canonical = can
+			// Android retains the original ID for replay on reconnect. Do not
+			// acknowledge or notify anyone until we have a durable record.
+			return
 		}
 	}
 
-	// Acknowledge receipt to Android so its local retry queue can release the item.
+	// ACK the gateway's ID even if a different ID won deduplication. Hubs
+	// configured without a store retain their live-only acknowledgement.
 	h.sendToPeer(androidPeer, &bridgev1.Envelope{
 		Ack:        seq,
 		Type:       "sms.ack",

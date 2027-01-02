@@ -258,31 +258,38 @@ func (s *Store) SaveInboundSMS(ctx context.Context, msg *bridgev1.SmsInbound) (i
 	dupRows, err := s.db.QueryContext(ctx, `
 SELECT msg_id, sub_id, slot_index, sim_label, peer_number, body, is_flash, timestamp_ms
 FROM sms_messages
-WHERE msg_id = ?
-   OR (direction = 'inbound' AND body = ? AND timestamp_ms BETWEEN ? AND ?)
+WHERE direction = 'inbound' AND (msg_id = ? OR (body = ? AND timestamp_ms BETWEEN ? AND ?))
 ORDER BY timestamp_ms DESC`,
 		msg.MsgId, msg.Body, ts-5000, ts+5000,
 	)
-	if err == nil {
-		var matched *bridgev1.SmsInbound
-		for dupRows.Next() {
-			cand := &bridgev1.SmsInbound{}
-			var flashInt int
-			if scanErr := dupRows.Scan(
-				&cand.MsgId, &cand.SubId, &cand.SlotIndex, &cand.SimLabel,
-				&cand.Sender, &cand.Body, &flashInt, &cand.TimestampMs,
-			); scanErr == nil {
-				cand.IsFlashSms = flashInt != 0
-				if cand.MsgId == msg.MsgId || NormalizePhoneNumber(cand.Sender) == normSender {
-					matched = cand
-					break
-				}
-			}
+	if err != nil {
+		return false, nil, fmt.Errorf("query inbound sms duplicates: %w", err)
+	}
+	var matched *bridgev1.SmsInbound
+	for dupRows.Next() {
+		cand := &bridgev1.SmsInbound{}
+		var flashInt int
+		if err := dupRows.Scan(
+			&cand.MsgId, &cand.SubId, &cand.SlotIndex, &cand.SimLabel,
+			&cand.Sender, &cand.Body, &flashInt, &cand.TimestampMs,
+		); err != nil {
+			_ = dupRows.Close()
+			return false, nil, fmt.Errorf("scan inbound sms duplicate: %w", err)
 		}
-		_ = dupRows.Close()
-		if matched != nil {
-			return false, matched, nil
+		if cand.MsgId == msg.MsgId || NormalizePhoneNumber(cand.Sender) == normSender {
+			cand.IsFlashSms = flashInt != 0
+			matched = cand
+			break
 		}
+	}
+	if err := dupRows.Close(); err != nil {
+		return false, nil, fmt.Errorf("close inbound sms duplicates: %w", err)
+	}
+	if err := dupRows.Err(); err != nil {
+		return false, nil, fmt.Errorf("read inbound sms duplicates: %w", err)
+	}
+	if matched != nil {
+		return false, matched, nil
 	}
 
 	dedupKey := computeSMSDedupKey("inbound", normSender, msg.Body, ts)
@@ -304,7 +311,10 @@ INSERT OR IGNORE INTO sms_messages (
 	if err != nil {
 		return false, nil, fmt.Errorf("insert inbound sms: %w", err)
 	}
-	rows, _ := res.RowsAffected()
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, nil, fmt.Errorf("check inbound sms insert: %w", err)
+	}
 	if rows > 0 {
 		s.pruneBoundedLocked(ctx)
 		cloned := proto.Clone(msg).(*bridgev1.SmsInbound)
@@ -315,14 +325,14 @@ INSERT OR IGNORE INTO sms_messages (
 	// Fetch existing canonical record matching either msg_id or dedup_key.
 	row := s.db.QueryRowContext(ctx, `
 SELECT msg_id, sub_id, slot_index, sim_label, peer_number, body, is_flash, timestamp_ms
-FROM sms_messages WHERE msg_id = ? OR dedup_key = ? LIMIT 1`, msg.MsgId, dedupKey)
+FROM sms_messages WHERE direction = 'inbound' AND (msg_id = ? OR dedup_key = ?) LIMIT 1`, msg.MsgId, dedupKey)
 	existing := &bridgev1.SmsInbound{}
 	var flashInt int
 	if err := row.Scan(
 		&existing.MsgId, &existing.SubId, &existing.SlotIndex, &existing.SimLabel,
 		&existing.Sender, &existing.Body, &flashInt, &existing.TimestampMs,
 	); err != nil {
-		return false, msg, nil
+		return false, nil, fmt.Errorf("verify existing inbound sms: %w", err)
 	}
 	existing.IsFlashSms = flashInt != 0
 	return false, existing, nil
