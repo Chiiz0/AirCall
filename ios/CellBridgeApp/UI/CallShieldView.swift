@@ -65,7 +65,10 @@ public struct CallShieldView: View {
     }
 
     private var masterSwitch: some View {
-        Toggle(isOn: Binding(get: { enabled }, set: state.setOneTapSmartShield)) {
+        Toggle(isOn: Binding(
+            get: { enabled },
+            set: { value in state.setOneTapSmartShield(enabled: value) }
+        )) {
             HStack(spacing: 12) {
                 Image(systemName: enabled ? "checkmark.shield.fill" : "shield.slash.fill")
                     .font(.title2)
