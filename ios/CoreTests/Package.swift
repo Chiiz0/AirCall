@@ -14,7 +14,12 @@ let package = Package(
         .target(
             name: "CellBridgeCore",
             path: "Sources/CellBridgeCore",
-            resources: [.copy("PhoneRegions.idx")],
+            // Link the source directory, then copy the files. Native SwiftPM
+            // otherwise preserves a relative file symlink inside the bundle.
+            resources: [
+                .copy("RegionResources/PhoneRegions.idx"),
+                .copy("RegionResources/PhoneRegions-LICENSE.txt")
+            ],
             linkerSettings: [
                 .linkedLibrary("sqlite3")
             ]
