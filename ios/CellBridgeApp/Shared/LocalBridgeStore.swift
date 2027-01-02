@@ -463,7 +463,7 @@ public final class LocalBridgeStore: @unchecked Sendable {
     public func saveCallQuality(_ sample: CallQuality, maxRows: Int = 72_000) {
         guard !sample.call_id.isEmpty, sample.call_id.utf8.count <= 256, !sample.call_id.utf8.contains(0),
               let time = sample.sampled_at_ms, time > 0, maxRows > 0,
-              ["ios", "android", "relay_ios", "relay_android"].contains(sample.source) else { return }
+              CallQuality.sources.contains(sample.source) else { return }
         var safe = sample
         safe.transport = CallQuality.safeTransport(sample.transport)
         safe.phase = sample.phase.flatMap(CallQualityPhase.init(rawValue:))?.rawValue

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/cellbridge/server/internal/diagnostics"
 	"github.com/quic-go/quic-go"
 )
 
@@ -30,40 +31,42 @@ func (m *peerQUICMetrics) observePackets(stats, prev quic.ConnectionStats) {
 }
 
 type peerAudioLog struct {
-	start, last   time.Time
-	active, ready bool
-	readyFor      time.Duration
-	previous      peerQUICHealth
-	initial       bool
+	start, last time.Time
+	ready       bool
+	callID      string
+	recorder    *diagnostics.Recorder
+	readyFor    time.Duration
+	previous    peerQUICHealth
+	initial     bool
 }
 
 func (h *Hub) monitorPeerAudio(p *clusterPeerConn) {
 	now := time.Now()
-	w := peerAudioLog{start: now, last: now, active: h.hasCrossNodeCall(), initial: true}
+	w := peerAudioLog{start: now, last: now, callID: h.crossNodeCallID(), recorder: h.cfg.Diagnostics, initial: true}
 	t := time.NewTicker(peerProbeInterval)
 	defer t.Stop()
 	for {
 		select {
 		case <-p.closedCh:
-			w.record(h.log, p.quic, time.Now(), w.active, true)
+			w.record(h.log, p.quic, time.Now(), w.callID, true)
 			return
 		case <-t.C:
-			w.record(h.log, p.quic, time.Now(), h.hasCrossNodeCall(), false)
+			w.record(h.log, p.quic, time.Now(), h.crossNodeCallID(), false)
 		}
 	}
 }
 
 // Only this observer logs. In particular neither the RTP writer nor QUIC
 // receive pump waits on the journal, sorting, or a network statistics read.
-func (w *peerAudioLog) record(log *slog.Logger, q *peerQUIC, now time.Time, active, closed bool) {
+func (w *peerAudioLog) record(log *slog.Logger, q *peerQUIC, now time.Time, callID string, closed bool) {
 	interval := 5 * time.Minute
-	if w.active {
+	if w.callID != "" {
 		interval = 30 * time.Second
 	}
 	if w.initial {
 		interval = 15 * time.Second
 	}
-	flush := closed || active != w.active || now.Sub(w.start) >= interval
+	flush := closed || callID != w.callID || now.Sub(w.start) >= interval
 	q.mu.Lock()
 	m := q.health
 	var metrics peerQUICMetrics
@@ -84,8 +87,10 @@ func (w *peerAudioLog) record(log *slog.Logger, q *peerQUIC, now time.Time, acti
 		} else if reason == "" {
 			reason = "QUIC unavailable"
 		}
-		log.Info("Peer audio path changed", "transport", path, "reason", reason, "active", active,
-			"rtt_ms", m.rtt.Round(time.Millisecond).Milliseconds(), "fallbacks", m.fallbacks)
+		rtt := m.rtt.Round(time.Millisecond).Milliseconds()
+		w.recorder.Record(callID, "peer_path", map[string]any{"transport": path, "reason": reason, "rtt_ms": rtt, "fallbacks": m.fallbacks})
+		log.Info("Peer audio path changed", "trace", diagnostics.Trace(callID), "transport", path, "reason", reason, "active", callID != "",
+			"rtt_ms", rtt, "fallbacks", m.fallbacks)
 	}
 	if !flush {
 		return
@@ -102,14 +107,22 @@ func (w *peerAudioLog) record(log *slog.Logger, q *peerQUIC, now time.Time, acti
 	}
 	duration := now.Sub(w.start).Milliseconds()
 	if duration > 0 {
-		log.Info("Peer audio interval", "active", w.active, "duration_ms", duration, "quic_ready_ms", w.readyFor.Milliseconds(),
+		if w.callID != "" {
+			w.recorder.Record(w.callID, "peer_interval", map[string]any{
+				"duration_ms": duration, "quic_ready_ms": w.readyFor.Milliseconds(),
+				"state": m.state, "reason": m.reason, "fallbacks": m.fallbacks - w.previous.fallbacks,
+				"probe_sent": m.probeSent - w.previous.probeSent, "probe_received": m.probeReceived - w.previous.probeReceived,
+				"rtt_samples": len(samples), "rtt_sum_ms": sum, "rtt_p95_ms": p95, "rtt_max_ms": peak,
+				"quic_packets_sent": metrics.sent, "quic_packets_lost": max(0, metrics.lost)})
+		}
+		log.Info("Peer audio interval", "trace", diagnostics.Trace(w.callID), "active", w.callID != "", "duration_ms", duration, "quic_ready_ms", w.readyFor.Milliseconds(),
 			"state", m.state, "reason", m.reason, "fallbacks", m.fallbacks-w.previous.fallbacks,
 			"probe_sent", m.probeSent-w.previous.probeSent, "probe_received", m.probeReceived-w.previous.probeReceived,
 			"rtt_samples", len(samples), "rtt_sum_ms", sum, "rtt_p95_ms", p95, "rtt_max_ms", peak,
 			"quic_packets_sent", metrics.sent, "quic_packets_lost", max(0, metrics.lost))
 	}
 	w.initial = false
-	w.active = active
+	w.callID = callID
 	w.start = now
 	w.readyFor = 0
 	w.previous = m

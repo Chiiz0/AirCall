@@ -90,6 +90,14 @@ class AdaptiveCallAudioEngine(private val context: Context) {
     internal val uplinkTap: CallAudioTap?
         get() = activeTap?.takeIf { isCellularConnected && it.isUplinkReady }
 
+    /** Observe the real modem track even when held. Never query or change routing here. */
+    internal val diagnosticTxTrack: android.media.AudioTrack?
+        get() = when (val tap = activeTap) {
+            is CallRedirectAudioStrategy -> tap.diagnosticTxTrack
+            is TelephonyDeviceAudioStrategy -> tap.diagnosticTxTrack
+            else -> null
+        }
+
     val isCallAudioActive: Boolean
         get() = synchronized(this) { activeTap?.isRunning == true }
 

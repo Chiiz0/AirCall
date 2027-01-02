@@ -312,6 +312,7 @@ func (h *Hub) runPeerSession(ctx context.Context, ws *websocket.Conn, dialer boo
 		return
 	}
 	h.clusterPeer = peer
+	h.recordPeerControlLocked(true)
 	h.mu.Unlock()
 	h.peerInit.Unlock()
 	if peer.quic != nil {
@@ -327,6 +328,7 @@ func (h *Hub) runPeerSession(ctx context.Context, ws *websocket.Conn, dialer boo
 		h.mu.Lock()
 		if h.clusterPeer == peer {
 			h.clusterPeer = nil
+			h.recordPeerControlLocked(false)
 			notifyIOSOffline = len(h.androidPeers) == 0 && len(h.iosPeers) > 0
 		}
 		h.mu.Unlock()
@@ -822,12 +824,21 @@ func (h *Hub) handlePeerForwardedEnvelope(ctx context.Context, env *bridgev1.Env
 	}
 }
 
+func (h *Hub) recordPeerControlLocked(connected bool) {
+	for _, c := range h.calls {
+		if c.remoteAndroidLeg || c.remoteIOSLeg {
+			h.cfg.Diagnostics.Record(c.callID, "peer_control", map[string]bool{"connected": connected})
+		}
+	}
+}
+
 func (h *Hub) handlePeerCallInboundRinging(ctx context.Context, msg *bridgev1.CallInboundRinging, pushDelegated bool) {
 	if msg == nil || msg.CallId == "" {
 		return
 	}
 	nowMs := time.Now().UnixMilli()
 
+	h.cfg.Diagnostics.Record(msg.CallId, "inbound_start", map[string]bool{"via_peer": true, "push_delegated": pushDelegated})
 	// Allocate a local WebRTC iOS leg on THIS server node so an iPhone connected to this region
 	// pairs WebRTC ICE locally (`<25ms`) and pumps zero-transcode RTP over the `:8443` mTLS peer trunk!
 	var localIOSOfferSDP string
@@ -838,6 +849,7 @@ func (h *Hub) handlePeerCallInboundRinging(ctx context.Context, msg *bridgev1.Ca
 				localIOSOfferSDP = offer
 			}
 		}
+		h.cfg.Diagnostics.Record(msg.CallId, "media_setup", map[string]any{"leg": "ios", "ok": localIOSOfferSDP != ""})
 	}
 
 	parkCtx, parkCancel := context.WithCancel(context.Background())

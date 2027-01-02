@@ -71,6 +71,7 @@ class CallRedirectAudioStrategy internal constructor(
 
     @Volatile
     private var uplinkTrack: AudioTrack? = null
+    internal val diagnosticTxTrack: AudioTrack? get() = uplinkTrack
     private val txGuard = TelephonyTxGuard()
     @Volatile private var rebindingTx = false
     override val isUplinkReady: Boolean

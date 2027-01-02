@@ -1,5 +1,22 @@
 import SwiftUI
 import Charts
+import CoreTransferable
+import UniformTypeIdentifiers
+
+extension CallQualityExport: Transferable {
+    static var transferRepresentation: some TransferRepresentation {
+        // Encode the snapshot only when requested by the system share sheet.
+        // No export file or second database needs to be kept on the phone.
+        DataRepresentation(exportedContentType: .json) { snapshot in
+            try await Task.detached(priority: .utility) {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.withoutEscapingSlashes]
+                return try encoder.encode(snapshot)
+            }.value
+        }
+        .suggestedFileName { "AirCall-\($0.trace).json" }
+    }
+}
 
 private extension CallQualityPhase {
     var label: String {
@@ -115,20 +132,24 @@ struct CallQualityView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if let report, report.start > 0 {
+                if let report {
                     List {
-                        trend(report)
-                        receivers(report)
-                        if report.crossNode { trunk(report) }
-                        if report.gateway.summary.latest != nil { gatewayAudio(report.gateway) }
+                        if report.start > 0 {
+                            trend(report)
+                            receivers(report)
+                            if report.crossNode { trunk(report) }
+                            if report.gateway.summary.latest != nil { gatewayAudio(report.gateway) }
+                        } else {
+                            ContentUnavailableView(live ? "等待媒体采样" : "暂无质量记录",
+                                systemImage: "waveform.path.ecg",
+                                description: Text(live ? "建立音频连接后约每一到两秒更新一次。" : "仅显示此 iPhone 在通话期间保存的样本。"))
+                                .listRowBackground(Color.clear)
+                        }
+                        QualityDiagnostics(callID: callID, rows: rows)
                     }
                     .listStyle(.insetGrouped)
-                } else if report == nil {
-                    ProgressView()
                 } else {
-                    ContentUnavailableView(live ? "等待媒体采样" : "暂无质量记录",
-                        systemImage: "waveform.path.ecg",
-                        description: Text(live ? "建立音频连接后约每一到两秒更新一次。" : "仅显示此 iPhone 在通话期间保存的样本。"))
+                    ProgressView()
                 }
             }
             .navigationTitle(live ? "实时通话质量" : "通话质量")
@@ -300,6 +321,53 @@ struct CallQualityView: View {
     private func ms(_ n: Double?) -> String { n.map { String(format: "%.0f ms", $0) } ?? "—" }
     private func time(_ n: Int?) -> String { n.map { "\($0) ms" } ?? "—" }
     private func count(_ n: Int?) -> String { n.map(String.init) ?? "—" }
+}
+
+private struct QualityDiagnostics: View {
+    let callID: String
+    let rows: [CallQuality]
+    @State private var copied = false
+
+    var body: some View {
+        let snapshot = CallQualityExport(callID: callID, samples: rows)
+        Section {
+            Button {
+                UIPasteboard.general.string = snapshot.trace
+                copied = true
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(copied ? "已复制诊断编号" : "诊断编号（Trace）")
+                            .font(.subheadline)
+                        Text(verbatim: snapshot.trace)
+                            .font(.footnote.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                }
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel(copied ? "已复制诊断编号" : "复制诊断编号")
+            .accessibilityValue(Text(verbatim: snapshot.trace))
+            .task(id: copied) {
+                guard copied else { return }
+                try? await Task.sleep(for: .seconds(1.6))
+                if !Task.isCancelled { copied = false }
+            }
+            if !rows.isEmpty {
+                ShareLink(item: snapshot, preview: SharePreview("AirCall 通话质量")) {
+                    Label("导出脱敏样本（JSON）", systemImage: "square.and.arrow.up")
+                }
+            }
+        } header: {
+            Text("通话诊断")
+        } footer: {
+            Text(rows.isEmpty
+                 ? "可用诊断编号在服务器上查找本次通话的日志。"
+                 : "导出本次通话已保存的所有阶段样本，包含诊断编号、采样时间、连接路径和质量指标。不会包含号码、IP 地址或通话音频。")
+        }
+    }
 }
 
 private struct QualityTrend: View {

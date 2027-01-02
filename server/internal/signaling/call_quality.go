@@ -7,6 +7,7 @@ import (
 
 	bridgev1 "github.com/cellbridge/server/internal/pb/cellbridge/v1"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // Deliberately exclude candidate addresses, arbitrary strings and device identifiers.
@@ -73,6 +74,23 @@ func relayQuality(id string, s peerAudioSnapshot, android bool, phase *string) *
 	return q
 }
 
+// Only called with validated Android or locally generated relay samples.
+// Copy the present scalar fields now, including measured zeroes. Never
+// queue the live protobuf, unknown fields, or the raw call identifier.
+func (h *Hub) recordQuality(q *bridgev1.CallQuality) {
+	if h.cfg.Diagnostics == nil {
+		return
+	}
+	data := make(map[string]any, 24)
+	q.ProtoReflect().Range(func(f protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if n := f.Number(); n >= 3 && n <= 27 {
+			data[string(f.Name())] = v.Interface()
+		}
+		return true
+	})
+	h.cfg.Diagnostics.Record(q.CallId, q.Source+"_quality", data)
+}
+
 // Use the gateway's sampling cadence on both relays. No polling on idle nodes,
 // offline replay or fan-out to other paired devices.
 func (h *Hub) handleCallQuality(sender *peerConn, q *bridgev1.CallQuality) {
@@ -95,13 +113,18 @@ func (h *Hub) handleCallQuality(sender *peerConn, q *bridgev1.CallQuality) {
 	}
 	h.mu.Unlock()
 
+	h.recordQuality(q)
 	if !remote {
 		h.deliverQuality(target, q)
 		return
 	}
-	if peer != nil && len(peer.ctrlCh) < cap(peer.ctrlCh)/2 {
-		h.sendPeerEnvelope(peer, qualityEnvelope(q), false)
-		h.sendPeerEnvelope(peer, qualityEnvelope(relayQuality(q.CallId, snapshot, true, q.Phase)), false)
+	if peer != nil {
+		relay := relayQuality(q.CallId, snapshot, true, q.Phase)
+		h.recordQuality(relay)
+		if len(peer.ctrlCh) < cap(peer.ctrlCh)/2 {
+			h.sendPeerEnvelope(peer, qualityEnvelope(q), false)
+			h.sendPeerEnvelope(peer, qualityEnvelope(relay), false)
+		}
 	}
 }
 
@@ -124,7 +147,9 @@ func (h *Hub) handlePeerQuality(q *bridgev1.CallQuality) {
 	h.mu.RUnlock()
 	h.deliverQuality(target, q)
 	if q.Source == "android" {
-		h.deliverQuality(target, relayQuality(q.CallId, snapshot, false, q.Phase))
+		relay := relayQuality(q.CallId, snapshot, false, q.Phase)
+		h.recordQuality(relay)
+		h.deliverQuality(target, relay)
 	}
 }
 

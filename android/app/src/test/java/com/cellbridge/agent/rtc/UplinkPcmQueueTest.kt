@@ -149,4 +149,35 @@ class UplinkPcmQueueTest {
         q.detach(endSession = true)
         assertEquals(0, q.snapshot().skipped)
     }
+
+    @Test
+    fun passiveDiagnosticsSeparateMissingTapCallbacksFromFeedAndWriteGaps() {
+        val windows = TxWindows(ns)
+        queue.diagnostics = windows
+        windows.sample(ns, null, CallEvent.ACTIVE)
+        tap.isRunning = false
+        repeat(6) {
+            sink.half(9)
+            ns += 10_000_000
+        }
+        tap.isRunning = true
+        repeat(2) {
+            sink.half(1)
+            ns += 10_000_000
+        }
+        queue.takeWrite().run()
+        ns += 40_000_000
+        sink.half(2)
+        ns += 10_000_000
+        sink.half(2)
+        ns += 20_000_000
+        queue.takeWrite().run()
+        val sample = windows.sample(ns, null, CallEvent.END)
+        assertEquals(60L, sample.unavailableMs)
+        assertEquals(TxTiming.Interval(10, 50), sample.sink)
+        assertEquals(TxTiming.Interval(2, 60), sample.frames)
+        assertEquals(TxTiming.Interval(2, 70), sample.writes)
+        assertEquals(listOf(1, 2), tap.writes.map { it.first().toInt() })
+        assertEquals(0, queue.snapshot().dropped)
+    }
 }

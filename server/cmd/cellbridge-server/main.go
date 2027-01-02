@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cellbridge/server/internal/diagnostics"
 	"github.com/cellbridge/server/internal/media"
 	bridgev1 "github.com/cellbridge/server/internal/pb/cellbridge/v1"
 	"github.com/cellbridge/server/internal/push"
@@ -43,6 +44,20 @@ type autoBootCredentials struct {
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "diagnostics":
+			fs := flag.NewFlagSet("diagnostics", flag.ExitOnError)
+			dir := fs.String("data-dir", envOr("CELLBRIDGE_DATA_DIR", "./data"), "Server data directory")
+			trace := fs.String("trace", "", "Export one call as JSONL by 24-character trace, or leave blank to list recent calls")
+			_ = fs.Parse(os.Args[2:])
+			if fs.NArg() != 0 {
+				fs.Usage()
+				os.Exit(2)
+			}
+			if err := diagnostics.Export(os.Stdout, *dir, *trace); err != nil {
+				fmt.Fprintf(os.Stderr, "diagnostics: %v\n", err)
+				os.Exit(1)
+			}
+			return
 		case "keygen":
 			if err := runKeygen(os.Args[2:]); err != nil {
 				fmt.Fprintf(os.Stderr, "keygen error: %v\n", err)
@@ -862,6 +877,7 @@ func runServer(args []string) error {
 	fs := flag.NewFlagSet("cellbridge-server", flag.ExitOnError)
 
 	dataDir := fs.String("data-dir", envOr("CELLBRIDGE_DATA_DIR", "./data"), "Persistent state directory for SQLite & auto-bootstrapped PKI")
+	diagnosticDays := fs.Int("diagnostic-days", envInt("CELLBRIDGE_DIAGNOSTIC_DAYS", 7), "Node-local call diagnostics retention in days (0 disables recording, maximum 365)")
 	autoInit := fs.Bool("auto-init", envBool("CELLBRIDGE_AUTO_INIT", true), "Automatically generate PKI & E2EE credentials on first start if --tls-cert is unset")
 	listenAddr := fs.String("listen", envOr("CELLBRIDGE_LISTEN", ":8443"), "HTTPS/WSS listen address")
 	dbPath := fs.String("db", os.Getenv("CELLBRIDGE_DB_PATH"), "SQLite WAL database path (defaults to <data-dir>/cellbridge.sqlite)")
@@ -1053,7 +1069,17 @@ func runServer(args []string) error {
 		log.Warn("CELLBRIDGE_PUBLIC_IP / --public-ip is set to 127.0.0.1; set your server's public IPv4 address so remote cellular/Wi-Fi WebRTC & TURN candidates are routable")
 	}
 
+	recorder, diagErr := diagnostics.Open(*dataDir, *nodeRegion, *diagnosticDays, log)
+	if diagErr != nil {
+		log.Warn("Call diagnostics unavailable, continuing without local timeline", "err", diagErr)
+	}
+	defer recorder.Close()
+	var mediaRecord func(string, string, any)
+	if recorder != nil {
+		mediaRecord = recorder.Record
+	}
 	mediaMgr, err := media.NewBridgeManager(media.BridgeManagerConfig{
+		Diagnostics:    mediaRecord,
 		UDPListenAddr:  *rtcUDPListen,
 		TCPMuxListener: iceTCPListener,
 		PublicIPs:      publicNATIPs,
@@ -1116,6 +1142,7 @@ func runServer(args []string) error {
 	}
 
 	hub = signaling.NewHub(signaling.HubConfig{
+		Diagnostics: recorder,
 		Auth: signaling.AuthConfig{
 			RequireAndroidMTLS: androidMTLS,
 			AndroidSharedToken: *androidToken,
@@ -1139,6 +1166,8 @@ func runServer(args []string) error {
 		Push:   pushSender,
 		Logger: log,
 	})
+
+	defer hub.Close()
 
 	// Automatically mint a 24h initial pairing code on first-ever startup so `docker compose logs` shows it immediately!
 	if cnt, err := st.CountEnrollmentTokens(context.Background()); err == nil && cnt == 0 {

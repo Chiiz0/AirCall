@@ -59,7 +59,10 @@ type BridgeManagerConfig struct {
 	OnLocalICE     ICECandidateSink
 	OnLegState     StateChangeSink
 	OnTrackRTP     TrackRTPSink
-	Logger         *slog.Logger
+	// Diagnostics must be concurrency-safe and nonblocking. The call ID is
+	// for correlation by the sink only and is never included in data.
+	Diagnostics func(callID, event string, data any)
+	Logger      *slog.Logger
 }
 
 // BridgeManager manages active per-call B2BUA WebRTC sessions.
@@ -72,7 +75,6 @@ type BridgeManager struct {
 	tcpListener  net.Listener
 	boundPort    int
 	boundTCPPort int
-	log          *slog.Logger
 	mu           sync.RWMutex
 	sessions     map[string]*BridgeSession
 }
@@ -164,7 +166,6 @@ func NewBridgeManager(cfg BridgeManagerConfig) (*BridgeManager, error) {
 		tcpListener:  cfg.TCPMuxListener,
 		boundPort:    boundPort,
 		boundTCPPort: boundTCPPort,
-		log:          log,
 		sessions:     make(map[string]*BridgeSession),
 	}, nil
 }
@@ -197,8 +198,8 @@ func (m *BridgeManager) ActiveMediaStats() map[string]any {
 
 // BridgeSession owns the Android and iOS PeerConnections for a single CallID and pumps RTP zero-copy.
 type BridgeSession struct {
-	CallID string
-	log    *slog.Logger
+	CallID      string
+	diagnostics *mediaDiagnostics
 
 	mu        sync.Mutex
 	closed    atomic.Bool
@@ -344,12 +345,16 @@ func (m *BridgeManager) newSessionLocked(callID string) (*BridgeSession, error) 
 
 	sess := &BridgeSession{
 		CallID:       callID,
-		log:          m.log,
 		androidPC:    androidPC,
 		iosPC:        iosPC,
 		androidToIOS: androidToIOS,
 		iosToAndroid: iosToAndroid,
 		onTrackRTP:   m.cfg.OnTrackRTP,
+	}
+	if m.cfg.Diagnostics != nil {
+		sess.diagnostics = &mediaDiagnostics{start: time.Now(), emit: m.cfg.Diagnostics}
+		sess.observeICE(LegAndroid, androidSender)
+		sess.observeICE(LegIOS, iosSender)
 	}
 
 	// Drain incoming RTCP packets on both RTP senders so Pion interceptors stay healthy.
@@ -358,13 +363,11 @@ func (m *BridgeManager) newSessionLocked(callID string) (*BridgeSession, error) 
 
 	// Zero-transcode RTP relay: Android cellular downlink -> iOS speaker (local leg and/or federated peer trunk)
 	androidPC.OnTrack(func(remote *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
-		sess.log.Info("Android remote Opus track attached", "call_id", callID, "codec", remote.Codec().MimeType)
 		sess.pumpRTP(LegAndroid, remote, androidToIOS, &sess.androidToIOSPackets)
 	})
 
 	// Zero-transcode RTP relay: iOS microphone -> Android cellular uplink (local leg and/or federated peer trunk)
 	iosPC.OnTrack(func(remote *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
-		sess.log.Info("iOS remote Opus track attached", "call_id", callID, "codec", remote.Codec().MimeType)
 		sess.pumpRTP(LegIOS, remote, iosToAndroid, &sess.iosToAndroidPackets)
 	})
 
@@ -430,16 +433,23 @@ func drainRTCP(sender *webrtc.RTPSender) {
 }
 
 func (s *BridgeSession) pumpRTP(fromLeg Leg, src *webrtc.TrackRemote, dst *webrtc.TrackLocalStaticRTP, counter *atomic.Uint64) {
+	toLeg := LegIOS
+	if fromLeg == LegIOS {
+		toLeg = LegAndroid
+	}
 	for {
 		pkt, _, err := src.ReadRTP()
 		if err != nil {
-			if !errors.Is(err, io.EOF) && !s.closed.Load() {
-				s.log.Debug("RTP read loop exited", "call_id", s.CallID, "err", err)
+			if s.diagnostics != nil && !errors.Is(err, io.EOF) && !s.closed.Load() {
+				s.diagnostics.leg(fromLeg).readErrors.Add(1)
 			}
 			return
 		}
 		if s.closed.Load() {
 			return
+		}
+		if s.diagnostics != nil {
+			s.diagnostics.recordRTP(fromLeg)
 		}
 		// Strip hop-by-hop RTP header extensions negotiated independently per leg so Pion's egress
 		// interceptors attach clean extension IDs without cross-leg ID collisions.
@@ -456,7 +466,7 @@ func (s *BridgeSession) pumpRTP(fromLeg Leg, src *webrtc.TrackRemote, dst *webrt
 			}
 		}
 
-		if err := dst.WriteRTP(&outPkt); err != nil {
+		if err := s.writeRTP(toLeg, dst, &outPkt); err != nil {
 			if s.closed.Load() {
 				return
 			}
@@ -504,7 +514,7 @@ func (s *BridgeSession) InjectRemotePeerRTP(toLeg Leg, rawRTP []byte) error {
 	if dst == nil {
 		return nil
 	}
-	if err := dst.WriteRTP(&pkt); err != nil {
+	if err := s.writeRTP(toLeg, dst, &pkt); err != nil {
 		return err
 	}
 	counter.Add(1)
@@ -723,7 +733,11 @@ func (s *BridgeSession) AddRemoteICECandidate(leg Leg, ice *bridgev1.RtcIce) err
 		}
 		return nil
 	}
-	return pc.AddICECandidate(init)
+	err := pc.AddICECandidate(init)
+	if err != nil && s.diagnostics != nil {
+		s.diagnostics.leg(leg).iceAddErrors.Add(1)
+	}
+	return err
 }
 
 func (s *BridgeSession) flushPendingICELocked(leg Leg, pc *webrtc.PeerConnection) {
@@ -736,8 +750,8 @@ func (s *BridgeSession) flushPendingICELocked(leg Leg, pc *webrtc.PeerConnection
 		s.pendingIOSICE = nil
 	}
 	for _, c := range list {
-		if err := pc.AddICECandidate(c); err != nil {
-			s.log.Warn("Failed adding queued ICE candidate", "call_id", s.CallID, "leg", leg.String(), "err", err)
+		if err := pc.AddICECandidate(c); err != nil && s.diagnostics != nil {
+			s.diagnostics.leg(leg).iceAddErrors.Add(1)
 		}
 	}
 }
@@ -764,5 +778,8 @@ func (s *BridgeSession) Close() {
 	}
 	if iPC != nil {
 		_ = iPC.Close()
+	}
+	if d := s.diagnostics; d != nil {
+		d.emit(s.CallID, "media_summary", d.summary())
 	}
 }

@@ -110,6 +110,15 @@ class WebRtcBridgeEngine(
     private val pendingIce = CopyOnWriteArrayList<IceCandidate>()
     private val preSessionIceByCallId = java.util.concurrent.ConcurrentHashMap<String, CopyOnWriteArrayList<IceCandidate>>()
     private val recoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val journal = CallJournal(context.applicationContext)
+    init {
+        recoveryScope.launch {
+            while (true) {
+                journal.prune()
+                delay(3_600_000L)
+            }
+        }
+    }
     private var disconnectedIceJob: Job? = null
     private var statsJob: Job? = null
 
@@ -191,7 +200,7 @@ class WebRtcBridgeEngine(
                     currentCallId == callId && peerConnection === pc
                 }
                 if (!stillCurrent) {
-                    Log.i(TAG, "Dropping stale standby SDP offer for already-closed call $callId")
+                    Log.i(TAG, "Dropping stale standby SDP offer for already-closed call")
                     return
                 }
                 val tuned = SessionDescription(desc.type, tuneOpusSdp(desc.description))
@@ -289,8 +298,12 @@ class WebRtcBridgeEngine(
      * if a vendor HAL vocoder stalled during early-media ringback.
      */
     fun activateDigitalCallAudio(callConnected: Boolean = false): Boolean {
-        if (callConnected && !audioEngine.isCellularConnected) downlink.flush()
+        val connecting = callConnected && !audioEngine.isCellularConnected
+        if (connecting) downlink.flush()
+        // Capture a pre-existing track before notifyCallConnected can open a deferred TX.
+        val baseline = if (connecting) readTx() else null
         if (!audioEngine.notifyCallConnected(callConnected)) return false
+        if (connecting) recordTx(CallEvent.ACTIVE, baseline = baseline)
         if (audioEngine.isPhase0ProbeRunning) return false
         if (activeBridge != null && audioEngine.isCallAudioActive) return true
         val bridge = Any()
@@ -323,6 +336,7 @@ class WebRtcBridgeEngine(
         audioEngine.notifyCallHeld()
         downlink.flush()
         uplinkPcmQueue.flush()
+        recordTx(CallEvent.HELD)
     }
 
     fun triggerIceRestart(force: Boolean = false) {
@@ -336,6 +350,7 @@ class WebRtcBridgeEngine(
             lastIceRestartAtMs = now
             id to conn
         }
+        journal.record(callId, CallEvent.RESTART, audioEngine.callPhase)
         remoteDescReady.set(false)
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
@@ -371,6 +386,7 @@ class WebRtcBridgeEngine(
         val oldTrack: AudioTrack?
         val oldSrc: AudioSource?
         activeBridge = null
+        recordTx(CallEvent.END)
         synchronized(stateLock) {
             statsJob?.cancel()
             statsJob = null
@@ -438,7 +454,8 @@ class WebRtcBridgeEngine(
             override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
                 if (currentCallId != callId) return
-                Log.i(TAG, "ICE state ($callId): $state")
+                journal.record(callId, CallEvent.ICE, audioEngine.callPhase, ice = state)
+                Log.i(TAG, "ICE state: $state")
                 when (state) {
                     PeerConnection.IceConnectionState.CONNECTED,
                     PeerConnection.IceConnectionState.COMPLETED,
@@ -496,7 +513,8 @@ class WebRtcBridgeEngine(
                     remoteAudioTrack = track
                     track.addSink(uplinkPcmQueue.attach())
                 }
-                Log.i(TAG, "Attached AudioTrackSink for WebRTC -> SM8550 cellular uplink ($callId)")
+                journal.record(callId, CallEvent.SINK, audioEngine.callPhase)
+                Log.i(TAG, "Attached AudioTrackSink for WebRTC -> SM8550 cellular uplink")
             }
         }) ?: return null
 
@@ -518,16 +536,48 @@ class WebRtcBridgeEngine(
             pendingIce.addAll(buffered)
         }
 
-        statsJob = recoveryScope.launch { monitorCallQuality(callId, pc) }
+        val windows = TxWindows(System.nanoTime())
+        uplinkPcmQueue.diagnostics = windows
+        journal.record(callId, CallEvent.START)
+        statsJob = recoveryScope.launch { monitorCallQuality(callId, pc, windows) }
         return pc
     }
 
-    private suspend fun monitorCallQuality(callId: String, pc: PeerConnection) {
+    // The real AudioTrack belongs to TELEPHONY_TX. The ADM's virtual player
+    // always reports zero. Read at phase boundaries and stats cadence, never
+    // from the PCM threads or after the end-of-call release.
+    private fun readTx(): TxReading? = runCatching {
+        audioEngine.diagnosticTxTrack?.let { track ->
+            TxReading(track, track.sampleRate, runCatching { track.underrunCount }.getOrNull())
+        }
+    }.getOrNull()
+
+    private fun recordTx(
+        event: CallEvent, windows: TxWindows? = uplinkPcmQueue.diagnostics, baseline: TxReading? = null
+    ) {
+        if (windows == null || windows !== uplinkPcmQueue.diagnostics) return
+        val id = currentCallId ?: return
+        val interval = windows.timing
+        val reading = if (event == CallEvent.ACTIVE) baseline else readTx()
+        runCatching {
+            synchronized(windows) {
+                if (windows !== uplinkPcmQueue.diagnostics || id != currentCallId) return
+                // Do not apply an older stats read across an answer/hold boundary.
+                if (event == CallEvent.TX && interval !== windows.timing) return
+                val tx = windows.sample(System.nanoTime(), reading, event)
+                if (event == CallEvent.END) uplinkPcmQueue.diagnostics = null
+                journal.record(id, event, if (event == CallEvent.END) "ended" else audioEngine.callPhase, tx = tx)
+            }
+        }
+    }
+
+    private suspend fun monitorCallQuality(callId: String, pc: PeerConnection, windows: TxWindows) {
         val sampler = CallQualitySampler(callId)
         var samples = 0
         while (true) {
             delay(if (samples < 20) 1_000L else 2_000L)
             try {
+                recordTx(CallEvent.TX, windows)
                 // Keep parsing, protobuf encoding and WebSocket writes off libwebrtc's signaling thread.
                 val report = withTimeoutOrNull(1_500L) {
                     suspendCancellableCoroutine<RTCStatsReport> { continuation ->
@@ -557,7 +607,10 @@ class WebRtcBridgeEngine(
                         "txSkipped=${quality.txSkipped} txDropped=${quality.txDropped} writeMs=${quality.txWriteMaxMs} " +
                         "switches=${quality.routeSwitches} switchMs=${quality.routeSwitchMaxMs}")
                 }
-                if (currentCallId == callId) onCallQuality(quality)
+                if (currentCallId == callId) {
+                    journal.record(callId, CallEvent.QUALITY, quality.phase, quality = quality)
+                    onCallQuality(quality)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

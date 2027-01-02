@@ -21,6 +21,7 @@ internal class UplinkPcmQueue(
     private var skippedUs = 0L
     @Volatile private var generation = Any()
     private var stagedFor: CallAudioTap? = null
+    @Volatile var diagnostics: TxWindows? = null
 
     @Volatile
     private var sink: AudioTrackSink? = null
@@ -71,7 +72,16 @@ internal class UplinkPcmQueue(
         }
         val tap = activeTap()?.takeIf { it.isRunning }
         if (tap !== stagedFor) reset(tap)
-        if (tap == null || staging.isEmpty()) return
+        val timing = diagnostics?.timing
+        if (tap == null || staging.isEmpty()) {
+            if (timing != null && rate > 0 && samples in 1..rate && bits == 16 &&
+                channels in 1..2 && samples * 2L * channels <= audio.remaining()
+            ) {
+                timing.sink.mark(nowNs())
+                timing.unavailableNs.addAndGet(samples.toLong() * 1_000_000_000L / rate)
+            }
+            return
+        }
         if (bits != 16 || channels !in 1..2 || rate <= 0 || samples <= 0 ||
             samples * 2L * channels > audio.remaining()
         ) {
@@ -82,6 +92,7 @@ internal class UplinkPcmQueue(
         }
 
         val receivedNs = nowNs()
+        timing?.sink?.mark(receivedNs)
         if (stagedBytes > 0 && receivedNs - firstSampleNs > RealtimePcmQueue.MAX_AGE_NS) {
             // Never pair half a frame from before a playout stall with fresh audio.
             stagedBytes = 0
@@ -116,10 +127,15 @@ internal class UplinkPcmQueue(
             val frame = staging.copyOf()
             stagedBytes = 0
             val token = generation
+            timing?.frames?.mark(nowNs())
             ready.offer(firstSampleNs) {
                 // A worker can already have dequeued this write when the track or tap is
                 // replaced. Always write through the original tap, never a newly selected one.
-                if (token === generation && source === sink && canSend() && activeTap() === tap && tap.isRunning) tap.writeUplinkFrame(frame) else null
+                if (token === generation && source === sink && canSend() && activeTap() === tap && tap.isRunning) {
+                    val written = tap.writeUplinkFrame(frame)
+                    if (written) timing?.writes?.mark(nowNs())
+                    written
+                } else null
             }
         }
     }

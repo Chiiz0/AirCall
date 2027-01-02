@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum CallQualityPhase: String, CaseIterable, Sendable {
@@ -17,6 +18,8 @@ enum CallQualityPhase: String, CaseIterable, Sendable {
 
 /// One observation of one direction. The iPhone supplies the arrival time locally.
 public struct CallQuality: Codable, Equatable, Sendable {
+    static let sources: Set<String> = ["ios", "android", "relay_ios", "relay_android"]
+
     public var call_id: String
     public var source: String
     public var transport: String?
@@ -83,6 +86,70 @@ public struct CallQuality: Codable, Equatable, Sendable {
             guard parts.count == 2, ["host", "srflx", "prflx", "relay", "unknown"].contains(parts[0]) else { return nil }
         }
         return value
+    }
+}
+
+/// A single call's unfiltered history. Only the explicitly listed fields can
+/// leave the app, even if new identifiers are added to the wire model later.
+struct CallQualityExport: Encodable, Sendable {
+    private let callID: String
+    private let samples: [CallQuality]
+    let trace: String
+
+    init(callID: String, samples: [CallQuality]) {
+        self.callID = callID
+        self.samples = samples
+        // Match the gateway and relay byte-for-byte, including case and Unicode.
+        trace = SHA256.hash(data: Data(callID.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private enum DocumentKey: CodingKey { case trace, samples }
+    private enum SampleKey: CodingKey {
+        case sampled_at_ms, source, phase, transport, rtt_ms, remote_rtt_ms, jitter_ms
+        case packets_received, packets_lost, packets_sent, remote_lost, stream_epoch, outbound_epoch
+        case buffer_ms, buffer_target_ms, concealment_pct, accelerated_pct, queue_ms, tx_queue_ms
+        case dropped, tx_dropped, write_errors, rx_errors, route_switches, route_switch_max_ms
+        case tx_write_max_ms, rx_gap_ms, rx_fill_frames, tx_skipped
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var document = encoder.container(keyedBy: DocumentKey.self)
+        try document.encode(trace, forKey: .trace)
+        var list = document.nestedUnkeyedContainer(forKey: .samples)
+        for s in samples {
+            guard !callID.isEmpty, s.call_id.utf8.elementsEqual(callID.utf8),
+                  CallQuality.sources.contains(s.source), let ms = s.sampled_at_ms, ms > 0 else { continue }
+            var row = list.nestedContainer(keyedBy: SampleKey.self)
+            try row.encode(ms, forKey: .sampled_at_ms)
+            try row.encode(s.source, forKey: .source)
+            try row.encodeIfPresent(s.phase.flatMap(CallQualityPhase.init(rawValue:))?.rawValue, forKey: .phase)
+            try row.encodeIfPresent(CallQuality.safeTransport(s.transport), forKey: .transport)
+            try row.encodeIfPresent(s.rtt_ms, forKey: .rtt_ms)
+            try row.encodeIfPresent(s.remote_rtt_ms, forKey: .remote_rtt_ms)
+            try row.encodeIfPresent(s.jitter_ms, forKey: .jitter_ms)
+            try row.encodeIfPresent(s.packets_received, forKey: .packets_received)
+            try row.encodeIfPresent(s.packets_lost, forKey: .packets_lost)
+            try row.encodeIfPresent(s.packets_sent, forKey: .packets_sent)
+            try row.encodeIfPresent(s.remote_lost, forKey: .remote_lost)
+            try row.encodeIfPresent(s.stream_epoch, forKey: .stream_epoch)
+            try row.encodeIfPresent(s.outbound_epoch, forKey: .outbound_epoch)
+            try row.encodeIfPresent(s.buffer_ms, forKey: .buffer_ms)
+            try row.encodeIfPresent(s.buffer_target_ms, forKey: .buffer_target_ms)
+            try row.encodeIfPresent(s.concealment_pct, forKey: .concealment_pct)
+            try row.encodeIfPresent(s.accelerated_pct, forKey: .accelerated_pct)
+            try row.encodeIfPresent(s.queue_ms, forKey: .queue_ms)
+            try row.encodeIfPresent(s.tx_queue_ms, forKey: .tx_queue_ms)
+            try row.encodeIfPresent(s.dropped, forKey: .dropped)
+            try row.encodeIfPresent(s.tx_dropped, forKey: .tx_dropped)
+            try row.encodeIfPresent(s.write_errors, forKey: .write_errors)
+            try row.encodeIfPresent(s.rx_errors, forKey: .rx_errors)
+            try row.encodeIfPresent(s.route_switches, forKey: .route_switches)
+            try row.encodeIfPresent(s.route_switch_max_ms, forKey: .route_switch_max_ms)
+            try row.encodeIfPresent(s.tx_write_max_ms, forKey: .tx_write_max_ms)
+            try row.encodeIfPresent(s.rx_gap_ms, forKey: .rx_gap_ms)
+            try row.encodeIfPresent(s.rx_fill_frames, forKey: .rx_fill_frames)
+            try row.encodeIfPresent(s.tx_skipped, forKey: .tx_skipped)
+        }
     }
 }
 

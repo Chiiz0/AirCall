@@ -276,15 +276,17 @@ func (q *peerQUIC) unavailable(reason string) {
 	}
 }
 
-func (h *Hub) hasCrossNodeCall() bool {
+func (h *Hub) hasCrossNodeCall() bool { return h.crossNodeCallID() != "" }
+
+func (h *Hub) crossNodeCallID() string {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for _, c := range h.calls {
 		if c.remoteAndroidLeg || c.remoteIOSLeg {
-			return true
+			return c.callID
 		}
 	}
-	return false
+	return ""
 }
 
 // DATAGRAM sends may block on the library's congestion-controlled queue.

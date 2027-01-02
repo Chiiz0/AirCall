@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cellbridge/server/internal/diagnostics"
 	"github.com/cellbridge/server/internal/media"
 	"github.com/cellbridge/server/internal/pb"
 	bridgev1 "github.com/cellbridge/server/internal/pb/cellbridge/v1"
@@ -39,6 +40,7 @@ const (
 
 // HubConfig configures the signaling coordinator, dependencies, and timeouts.
 type HubConfig struct {
+	Diagnostics         *diagnostics.Recorder
 	Auth                AuthConfig
 	Cluster             ClusterConfig
 	Store               *store.Store
@@ -248,6 +250,8 @@ func (h *Hub) Close() {
 	}
 	for _, c := range h.calls {
 		c.cancelTimersLocked()
+		h.cfg.Diagnostics.Record(c.callID, "shutdown", nil)
+		h.recordPeerSummary(c, h.peerAudioSnapshotLocked(c))
 	}
 	if h.offlineGraceCancel != nil {
 		h.offlineGraceCancel()
@@ -317,6 +321,7 @@ func (h *Hub) RuntimeStatus() map[string]any {
 			status["peer_rtt_ms"] = rtt
 		}
 	}
+	h.cfg.Diagnostics.Status(status)
 	return status
 }
 
@@ -342,7 +347,8 @@ func (h *Hub) HandleLegState(callID string, leg media.Leg, state webrtc.PeerConn
 			log = log.With("media_protocol", sess.MediaProtocol(leg))
 		}
 	}
-	log.Info("WebRTC leg state changed", "call_id", callID, "leg", leg.String(), "state", state.String())
+	h.cfg.Diagnostics.Record(callID, "leg_state", map[string]string{"leg": leg.String(), "state": state.String()})
+	log.Info("WebRTC leg state changed", "trace", diagnostics.Trace(callID), "leg", leg.String(), "state", state.String())
 	if state != webrtc.PeerConnectionStateFailed || h.cfg.Media == nil || h.closed.Load() {
 		return
 	}
@@ -358,6 +364,7 @@ func (h *Hub) HandleLegState(callID string, leg media.Leg, state webrtc.PeerConn
 		return
 	}
 	reOffer, err := sess.CreateServerOffer(leg, true)
+	h.cfg.Diagnostics.Record(callID, "ice_restart", map[string]any{"leg": leg.String(), "offer_ready": err == nil && reOffer != ""})
 	if err != nil || reOffer == "" {
 		return
 	}
@@ -365,7 +372,7 @@ func (h *Hub) HandleLegState(callID string, leg media.Leg, state webrtc.PeerConn
 	if leg == media.LegAndroid {
 		role = bridgev1.DeviceRole_DEVICE_ROLE_ANDROID
 	}
-	h.log.Warn("Initiating server-driven ICE restart for failed WebRTC leg", "call_id", callID, "leg", leg.String())
+	h.log.Warn("Initiating server-driven ICE restart for failed WebRTC leg", "trace", diagnostics.Trace(callID), "leg", leg.String())
 	h.broadcastToRole(role, &bridgev1.Envelope{
 		Type:       "rtc.sdp",
 		SenderRole: bridgev1.DeviceRole_DEVICE_ROLE_SERVER,
@@ -495,6 +502,26 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	h.readPump(peer)
 }
 
+// During an active call, record only the assigned endpoint. Before the
+// first answer there can still be multiple eligible devices.
+func (h *Hub) recordSignalPeerLocked(p *peerConn, connected bool) {
+	if h.cfg.Diagnostics == nil || p.deviceID == "" {
+		return
+	}
+	for _, c := range h.calls {
+		role := ""
+		switch {
+		case p.role == bridgev1.DeviceRole_DEVICE_ROLE_ANDROID && p.deviceID == c.androidDeviceID:
+			role = "android"
+		case p.role == bridgev1.DeviceRole_DEVICE_ROLE_IOS && p.deviceID == c.iosDeviceID:
+			role = "ios"
+		default:
+			continue
+		}
+		h.cfg.Diagnostics.Record(c.callID, "signal_peer", map[string]any{"role": role, "connected": connected})
+	}
+}
+
 func (h *Hub) registerPeer(p *peerConn) {
 	var stale []*peerConn
 	h.mu.Lock()
@@ -519,6 +546,7 @@ func (h *Hub) registerPeer(p *peerConn) {
 		}
 		h.iosPeers[p.id] = p
 	}
+	h.recordSignalPeerLocked(p, true)
 	h.mu.Unlock()
 
 	for _, old := range stale {
@@ -585,6 +613,9 @@ func (h *Hub) unregisterPeer(p *peerConn) {
 			wasRegistered = true
 			delete(h.iosPeers, p.id)
 		}
+	}
+	if wasRegistered {
+		h.recordSignalPeerLocked(p, false)
 	}
 	androidOnline := len(h.androidPeers) > 0
 	peerAndroidOnline := false
@@ -1226,11 +1257,8 @@ func (h *Hub) handleCallInterceptedInternal(ctx context.Context, entry *bridgev1
 	if !inserted {
 		return
 	}
-	h.log.Info("Inbound call intercepted by Call Shield",
-		"call_id", canonical.CallId,
-		"sim", canonical.SimLabel,
-		"caller", canonical.RemoteNumber,
-		"rule", canonical.InterceptRule)
+	h.log.Info("Inbound call intercepted by Call Shield", "trace", diagnostics.Trace(canonical.CallId))
+	h.cfg.Diagnostics.Record(canonical.CallId, "shield_intercept", nil)
 
 	intEnv := &bridgev1.Envelope{
 		Type:        "call.intercepted",
@@ -1463,14 +1491,15 @@ func (h *Hub) handleCallInboundRinging(ctx context.Context, androidPeer *peerCon
 	}
 	nowMs := time.Now().UnixMilli()
 
+	h.cfg.Diagnostics.Record(msg.CallId, "inbound_start", map[string]bool{"via_peer": false})
 	// Guard against sub-100ms 1-ring race where call.hangup arrived ahead of async call.inbound_ringing!
 	h.mu.Lock()
 	if tombAt, canceledFirst := h.earlyHangupTombstones[msg.CallId]; canceledFirst {
 		delete(h.earlyHangupTombstones, msg.CallId)
-		h.mu.Unlock()
 		if nowMs-tombAt <= hangupRetentionMs {
+			h.mu.Unlock()
 			h.log.Info("Suppressing late call.inbound_ringing for already-disconnected call",
-				"call_id", msg.CallId, "caller", msg.CallerNumber)
+				"trace", diagnostics.Trace(msg.CallId))
 			h.persistCallEntry(ctx, &bridgev1.CallLogEntry{
 				CallId:       msg.CallId,
 				Direction:    "inbound",
@@ -1521,7 +1550,7 @@ func (h *Hub) handleCallInboundRinging(ctx context.Context, androidPeer *peerCon
 	}
 	if busyCall != nil {
 		h.log.Info("Auto-rejecting concurrent second inbound call while busy",
-			"new_call_id", msg.CallId, "active_call_id", busyCall.callID, "caller", msg.CallerNumber)
+			"trace", diagnostics.Trace(msg.CallId), "active_trace", diagnostics.Trace(busyCall.callID))
 		h.persistCallEntry(ctx, &bridgev1.CallLogEntry{
 			CallId:       msg.CallId,
 			Direction:    "inbound",
@@ -1566,11 +1595,14 @@ func (h *Hub) handleCallInboundRinging(ctx context.Context, androidPeer *peerCon
 	if h.cfg.Media != nil {
 		sess, err := h.cfg.Media.GetOrCreateSession(msg.CallId)
 		if err != nil {
-			h.log.Error("Failed allocating WebRTC BridgeSession", "call_id", msg.CallId, "err", err)
+			h.cfg.Diagnostics.Record(msg.CallId, "media_setup", map[string]bool{"ok": false})
+			h.log.Error("Failed allocating WebRTC BridgeSession", "trace", diagnostics.Trace(msg.CallId), "err_type", fmt.Sprintf("%T", err))
 		} else {
 			// Negotiate Android uplink in muted standby if SDP Offer was attached.
 			if msg.SdpOffer != "" {
-				if ans, err := sess.AcceptRemoteOffer(media.LegAndroid, msg.SdpOffer); err == nil {
+				ans, err := sess.AcceptRemoteOffer(media.LegAndroid, msg.SdpOffer)
+				h.cfg.Diagnostics.Record(msg.CallId, "media_setup", map[string]any{"leg": "android", "ok": err == nil})
+				if err == nil {
 					h.sendToPeer(androidPeer, &bridgev1.Envelope{
 						Type:       "rtc.sdp",
 						SenderRole: bridgev1.DeviceRole_DEVICE_ROLE_SERVER,
@@ -1583,13 +1615,14 @@ func (h *Hub) handleCallInboundRinging(ctx context.Context, androidPeer *peerCon
 						},
 					})
 				} else {
-					h.log.Warn("AcceptRemoteOffer(Android) failed", "call_id", msg.CallId, "err", err)
+					h.log.Warn("AcceptRemoteOffer(Android) failed", "trace", diagnostics.Trace(msg.CallId), "err_type", fmt.Sprintf("%T", err))
 				}
 			}
 			// Pre-generate Server SDP Offer for iOS to accelerate PushKit wakeup handshake (<500ms).
 			if offer, err := sess.CreateServerOffer(media.LegIOS, false); err == nil {
 				iosOfferSDP = offer
 			}
+			h.cfg.Diagnostics.Record(msg.CallId, "media_setup", map[string]any{"leg": "ios", "ok": iosOfferSDP != ""})
 			// If a sibling cluster node is peered, enable standby cross-node RTP forwarding until we know which node iOS answers on.
 			if h.isPeerConnected() {
 				sess.SetRemotePeerForward(media.LegAndroid, true)
@@ -1677,6 +1710,7 @@ func (h *Hub) handleCallInboundRinging(ctx context.Context, androidPeer *peerCon
 		delegatePush = false
 	}
 
+	h.cfg.Diagnostics.Record(msg.CallId, "voip_route", map[string]bool{"delegated": delegatePush})
 	// Dispatch PushKit VoIP wake push ONLY when not delegated to the Global peer node!
 	if !delegatePush {
 		h.dispatchVoIPPushLocal(ctx, push.VoIPCallPayload{
@@ -1830,7 +1864,7 @@ func (h *Hub) handleCallAnswer(ctx context.Context, iosPeer *peerConn, msg *brid
 			}
 			if msg.SdpAnswer != "" {
 				if err := sess.AcceptRemoteAnswer(media.LegIOS, msg.SdpAnswer); err != nil {
-					h.log.Warn("AcceptRemoteAnswer(iOS) failed", "call_id", msg.CallId, "err", err)
+					h.log.Warn("AcceptRemoteAnswer(iOS) failed", "trace", diagnostics.Trace(msg.CallId), "err_type", fmt.Sprintf("%T", err))
 				}
 			} else {
 				// iOS answered before receiving pre-negotiated SDP Offer (e.g. stripped from PushKit >4KB);
@@ -1977,6 +2011,7 @@ func (h *Hub) handleCallDial(ctx context.Context, iosPeer *peerConn, msg *bridge
 // originating node receives the iOS offer and only the Android node may dial.
 func (h *Hub) startOutboundDial(ctx context.Context, iosPeer *peerConn, msg *bridgev1.CallDial) {
 	reject := func(reason bridgev1.HangupReason, detail string) {
+		h.cfg.Diagnostics.Record(msg.CallId, "dial_rejected", map[string]string{"reason": reason.String()})
 		env := &bridgev1.Envelope{
 			Type:       "call.hangup",
 			SenderRole: bridgev1.DeviceRole_DEVICE_ROLE_SERVER,
@@ -2031,6 +2066,7 @@ func (h *Hub) startOutboundDial(ctx context.Context, iosPeer *peerConn, msg *bri
 		call.iosDeviceID = iosPeer.deviceID
 	}
 	h.calls[msg.CallId] = call
+	h.cfg.Diagnostics.Record(msg.CallId, "outbound_start", map[string]bool{"remote_android": call.remoteAndroidLeg, "remote_ios": call.remoteIOSLeg})
 	h.mu.Unlock()
 
 	abort := func(reason bridgev1.HangupReason, detail string) {
@@ -2054,6 +2090,9 @@ func (h *Hub) startOutboundDial(ctx context.Context, iosPeer *peerConn, msg *bri
 	}
 
 	androidOffer, ok := h.prepareOutboundMedia(iosPeer, msg, localAndroid)
+	if h.cfg.Media != nil {
+		h.cfg.Diagnostics.Record(msg.CallId, "media_setup", map[string]bool{"ok": ok})
+	}
 	if !ok {
 		abort(bridgev1.HangupReason_HANGUP_REASON_MEDIA_FAILURE, "Outbound audio negotiation failed")
 		return
@@ -2107,6 +2146,7 @@ func (h *Hub) startOutboundDial(ctx context.Context, iosPeer *peerConn, msg *bri
 		}
 	}
 	h.mu.RUnlock()
+	h.cfg.Diagnostics.Record(msg.CallId, "dial_dispatch", map[string]bool{"queued": sent, "via_peer": !localAndroid})
 	if !sent {
 		abort(bridgev1.HangupReason_HANGUP_REASON_NO_CARRIER, "Android gateway is unavailable")
 		return
@@ -2265,14 +2305,18 @@ func (h *Hub) handleCallHold(ctx context.Context, sender *peerConn, msg *bridgev
 	h.forwardEnvelopeToPeer(holdEnv, false)
 }
 
+func (h *Hub) recordPeerSummary(c *activeCall, stats peerAudioSnapshot) {
+	if c.remoteAndroidLeg || c.remoteIOSLeg {
+		h.cfg.Diagnostics.Record(c.callID, "peer_audio", map[string]any{"rtt_ms": stats.RTTMs, "quic": stats.QUIC, "android_to_ios": stats.AndroidToIOS, "ios_to_android": stats.IOSToAndroid})
+		h.log.Info("Cross-node audio summary", "trace", diagnostics.Trace(c.callID), "rtt_ms", stats.RTTMs,
+			"android_to_ios", stats.AndroidToIOS, "ios_to_android", stats.IOSToAndroid)
+	}
+}
+
 // A dial can be retried even after a timeout or an offline cleanup, without
 // either endpoint sending an explicit hangup.
 func (h *Hub) removeEndedCallLocked(c *activeCall) {
-	stats := h.finishPeerAudioLocked(c)
-	if c.remoteAndroidLeg || c.remoteIOSLeg {
-		h.log.Info("Cross-node audio summary", "rtt_ms", stats.RTTMs,
-			"android_to_ios", stats.AndroidToIOS, "ios_to_android", stats.IOSToAndroid)
-	}
+	h.recordPeerSummary(c, h.finishPeerAudioLocked(c))
 	delete(h.calls, c.callID)
 	if c.direction == "outbound" {
 		h.rememberHangupLocked(c.callID, c.endedAtMs)
@@ -2410,6 +2454,10 @@ func (h *Hub) handleCallStateChanged(ctx context.Context, sender *peerConn, msg 
 	h.forwardEnvelopeToPeer(stEnv, false)
 }
 
+func (h *Hub) recordSDP(msg *bridgev1.RtcSdp, leg media.Leg, err error) {
+	h.cfg.Diagnostics.Record(msg.CallId, "rtc_sdp", map[string]any{"leg": leg.String(), "type": msg.SdpType.String(), "restart": msg.IceRestart, "ok": err == nil})
+}
+
 func (h *Hub) handleRtcSDP(sender *peerConn, msg *bridgev1.RtcSdp) {
 	if msg == nil || msg.CallId == "" || h.cfg.Media == nil {
 		return
@@ -2418,7 +2466,7 @@ func (h *Hub) handleRtcSDP(sender *peerConn, msg *bridgev1.RtcSdp) {
 	_, active := h.calls[msg.CallId]
 	h.mu.RUnlock()
 	if !active {
-		h.log.Debug("Ignoring late rtc.sdp for inactive call", "call_id", msg.CallId)
+		h.log.Debug("Ignoring late rtc.sdp for inactive call", "trace", diagnostics.Trace(msg.CallId))
 		return
 	}
 
@@ -2436,8 +2484,9 @@ func (h *Hub) handleRtcSDP(sender *peerConn, msg *bridgev1.RtcSdp) {
 	case bridgev1.SdpType_SDP_TYPE_OFFER:
 		// Handles initial Offer as well as Phase 3 ICE Restart re-offers seamlessly!
 		ans, err := sess.AcceptRemoteOffer(leg, msg.Sdp)
+		h.recordSDP(msg, leg, err)
 		if err != nil {
-			h.log.Warn("AcceptRemoteOffer failed", "call_id", msg.CallId, "leg", leg.String(), "err", err)
+			h.log.Warn("AcceptRemoteOffer failed", "trace", diagnostics.Trace(msg.CallId), "leg", leg.String(), "err_type", fmt.Sprintf("%T", err))
 			return
 		}
 		h.sendToPeer(sender, &bridgev1.Envelope{
@@ -2453,8 +2502,10 @@ func (h *Hub) handleRtcSDP(sender *peerConn, msg *bridgev1.RtcSdp) {
 			},
 		})
 	case bridgev1.SdpType_SDP_TYPE_ANSWER:
-		if err := sess.AcceptRemoteAnswer(leg, msg.Sdp); err != nil {
-			h.log.Warn("AcceptRemoteAnswer failed", "call_id", msg.CallId, "leg", leg.String(), "err", err)
+		err := sess.AcceptRemoteAnswer(leg, msg.Sdp)
+		h.recordSDP(msg, leg, err)
+		if err != nil {
+			h.log.Warn("AcceptRemoteAnswer failed", "trace", diagnostics.Trace(msg.CallId), "leg", leg.String(), "err_type", fmt.Sprintf("%T", err))
 		}
 	}
 }
@@ -2472,7 +2523,8 @@ func (h *Hub) handleRtcICE(sender *peerConn, msg *bridgev1.RtcIce) {
 		leg = media.LegAndroid
 	}
 	if err := sess.AddRemoteICECandidate(leg, msg); err != nil {
-		h.log.Debug("AddRemoteICECandidate warning", "call_id", msg.CallId, "leg", leg.String(), "err", err)
+		h.cfg.Diagnostics.Record(msg.CallId, "ice_add_failed", map[string]string{"leg": leg.String()})
+		h.log.Debug("AddRemoteICECandidate warning", "trace", diagnostics.Trace(msg.CallId), "leg", leg.String(), "err_type", fmt.Sprintf("%T", err))
 	}
 }
 
@@ -2701,11 +2753,16 @@ func (h *Hub) dispatchOfflineMissedCallAlert(ctx context.Context, simLabel, call
 }
 
 func (h *Hub) dispatchVoIPPushLocal(ctx context.Context, call push.VoIPCallPayload) {
+	record := func(result string) {
+		h.cfg.Diagnostics.Record(call.CallID, "voip_push", map[string]string{"result": result})
+	}
 	if h.cfg.Push == nil || h.cfg.Store == nil {
+		record("disabled")
 		return
 	}
 	regs, err := h.cfg.Store.ListPushRegistrations(ctx)
-	if err != nil || len(regs) == 0 {
+	if err != nil {
+		record("lookup_failed")
 		return
 	}
 	seenTokens := make(map[string]bool)
@@ -2718,15 +2775,20 @@ func (h *Hub) dispatchVoIPPushLocal(ctx context.Context, call push.VoIPCallPaylo
 		}
 	}
 	if len(targets) == 0 {
+		record("no_target")
 		return
 	}
+	record("queued")
 	h.runAsyncPush(func(pushCtx context.Context) {
 		for _, reg := range targets {
 			if err := h.cfg.Push.SendVoIPIncomingCall(pushCtx, reg.VoIPPushToken, reg.BundleID, reg.Sandbox, call); err != nil {
 				if errors.Is(err, push.ErrInvalidPushToken) {
 					_ = h.cfg.Store.ClearInvalidPushToken(pushCtx, reg.VoIPPushToken)
 				}
-				h.log.Warn("SendVoIPIncomingCall error", "call_id", call.CallID, "device", reg.DeviceID, "err", err)
+				record("failed")
+				h.log.Warn("SendVoIPIncomingCall error", "trace", diagnostics.Trace(call.CallID), "invalid_token", errors.Is(err, push.ErrInvalidPushToken))
+			} else {
+				record("submitted")
 			}
 		}
 	})
@@ -2778,8 +2840,22 @@ func (h *Hub) runAsyncPush(fn func(context.Context)) {
 }
 
 func (h *Hub) persistCallEntry(ctx context.Context, entry *bridgev1.CallLogEntry) {
-	if h.cfg.Store == nil || entry == nil {
+	if entry == nil {
 		return
 	}
-	_ = h.cfg.Store.UpsertCallLog(ctx, entry)
+	if h.cfg.Diagnostics != nil {
+		direction := entry.Direction
+		if direction != "inbound" && direction != "outbound" {
+			direction = "unknown"
+		}
+		h.cfg.Diagnostics.Record(entry.CallId, "call_state", map[string]any{
+			"direction": direction, "state": entry.FinalState.String(), "reason": entry.HangupReason.String(),
+			"started_ms": entry.StartedAtMs, "answered_ms": entry.AnsweredAtMs, "ended_ms": entry.EndedAtMs,
+		})
+	}
+	if h.cfg.Store != nil {
+		if err := h.cfg.Store.UpsertCallLog(ctx, entry); err != nil {
+			h.cfg.Diagnostics.Record(entry.CallId, "history_write_failed", nil)
+		}
+	}
 }

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cellbridge/server/internal/diagnostics"
 	"github.com/cellbridge/server/internal/media"
 	"github.com/cellbridge/server/internal/pb"
 	bridgev1 "github.com/cellbridge/server/internal/pb/cellbridge/v1"
@@ -37,6 +38,17 @@ func TestDualNodeCNGlobalQUICWithWSSOnlyPeer(t *testing.T) {
 
 func testDualNodeFederation(t *testing.T, cnQUICListen, glQUICListen string) {
 	hybrid := cnQUICListen != "" && glQUICListen != ""
+	newRecorder := func(region string) (*diagnostics.Recorder, string) {
+		dir := t.TempDir()
+		r, err := diagnostics.Open(dir, region, 7, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(r.Close)
+		return r, dir
+	}
+	glDiag, glDir := newRecorder("global")
+	cnDiag, cnDir := newRecorder("cn")
 
 	// 1. Mint shared Cluster Root CA, node TLS certs, peer mTLS certs, Android mTLS cert & iOS Ed25519 JWT
 	secBundle, err := GenerateSecurityBundle([]string{"127.0.0.1", "localhost"})
@@ -61,6 +73,7 @@ func testDualNodeFederation(t *testing.T, cnQUICListen, glQUICListen string) {
 
 	var glHub *Hub
 	glMedia, err := media.NewBridgeManager(media.BridgeManagerConfig{
+		Diagnostics:   glDiag.Record,
 		UDPListenAddr: "127.0.0.1:0",
 		OnLocalICE: func(callID string, leg media.Leg, ice *bridgev1.RtcIce) {
 			if glHub != nil {
@@ -80,6 +93,7 @@ func testDualNodeFederation(t *testing.T, cnQUICListen, glQUICListen string) {
 
 	iosPubBytes, _ := decodeBase64ForTest(secBundle.IOSPublicKeyB64)
 	glHub = NewHub(HubConfig{
+		Diagnostics: glDiag,
 		Auth: AuthConfig{
 			RequireAndroidMTLS: true,
 			IOSPublicKey:       iosPubBytes,
@@ -141,6 +155,7 @@ func testDualNodeFederation(t *testing.T, cnQUICListen, glQUICListen string) {
 
 	var cnHub *Hub
 	cnMedia, err := media.NewBridgeManager(media.BridgeManagerConfig{
+		Diagnostics:   cnDiag.Record,
 		UDPListenAddr: "127.0.0.1:0",
 		OnLocalICE: func(callID string, leg media.Leg, ice *bridgev1.RtcIce) {
 			if cnHub != nil {
@@ -159,6 +174,7 @@ func testDualNodeFederation(t *testing.T, cnQUICListen, glQUICListen string) {
 	defer cnMedia.CloseAll()
 
 	cnHub = NewHub(HubConfig{
+		Diagnostics: cnDiag,
 		Auth: AuthConfig{
 			RequireAndroidMTLS: true,
 			IOSPublicKey:       iosPubBytes,
@@ -566,6 +582,33 @@ func testDualNodeFederation(t *testing.T, cnQUICListen, glQUICListen string) {
 	for node, hub := range nodes {
 		if _, exists := hub.cfg.Media.GetSession(callID); exists || hub.RuntimeStatus()["active_calls"] != 0 {
 			t.Fatalf("%s retained a call or media session after hangup", node)
+		}
+	}
+
+	// Read the two private timelines while both nodes are live. A local leg
+	// must have a selected pair, quality samples and a final RTP summary.
+	for region, dir := range map[string]string{"cn": cnDir, "global": glDir} {
+		var b bytes.Buffer
+		waitFor(t, region+" retained call diagnostics", func() bool {
+			b.Reset()
+			return diagnostics.Export(&b, dir, diagnostics.Trace(callID)) == nil && strings.Contains(b.String(), `"event":"media_summary"`) && strings.Contains(b.String(), "CALL_STATE_ENDED")
+		})
+		body := b.String()
+		want := []string{`"region":"` + region + `"`, `"event":"outbound_start"`, `"event":"media_setup"`, `"event":"dial_dispatch"`, `"event":"ice_pair"`, `"event":"peer_audio"`, "CALL_STATE_ACTIVE"}
+		if region == "cn" {
+			want = append(want, `"event":"android_quality"`, `"event":"relay_android_quality"`, `"packets_lost":0`, `"rx_gap_ms":1250`, `"tx_skipped":0`)
+		} else {
+			want = append(want, `"event":"relay_ios_quality"`)
+		}
+		for _, v := range want {
+			if !strings.Contains(body, v) {
+				t.Errorf("%s missing diagnostic %s", region, v)
+			}
+		}
+		for _, v := range []string{callID, dialEnv.GetCallDial().GetCalleeNumber(), "a=ice-", "candidate:", "127.0.0.1", "call_id"} {
+			if strings.Contains(body, v) {
+				t.Errorf("%s leaked signaling data", region)
+			}
 		}
 	}
 

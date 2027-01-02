@@ -82,8 +82,14 @@ func TestEmbeddedTURNAndZeroTranscodeOpusBridge(t *testing.T) {
 		}
 	}
 
+	summaries := make(chan mediaSummary, 1)
 	mgr, err := NewBridgeManager(BridgeManagerConfig{
 		UDPListenAddr: "127.0.0.1:0",
+		Diagnostics: func(_ string, event string, data any) {
+			if event == "media_summary" {
+				summaries <- data.(mediaSummary)
+			}
+		},
 		OnLocalICE: func(callID string, leg Leg, ice *bridgev1.RtcIce) {
 			mline := uint16(ice.SdpMlineIndex)
 			init := webrtc.ICECandidateInit{
@@ -331,6 +337,19 @@ func TestEmbeddedTURNAndZeroTranscodeOpusBridge(t *testing.T) {
 	srvOffer2, err := sess.CreateServerOffer(LegIOS, true)
 	if err != nil || !strings.Contains(srvOffer2, "a=ice-ufrag:") {
 		t.Fatalf("CreateServerOffer #2 rollback glare handling failed: err=%v", err)
+	}
+	mgr.CloseSession(sess.CallID)
+	select {
+	case summary := <-summaries:
+		for _, leg := range []legSummary{summary.Android, summary.IOS} {
+			if leg.PairSelections == 0 || leg.LastPair.LocalProtocol != "udp" || leg.ClientRelaySeen ||
+				leg.RTPReceived < 5 || leg.WriteAttempts == 0 || leg.FirstRTPMs < 0 ||
+				leg.FirstRTPMs > leg.LastRTPMs || leg.LastRTPMs > summary.DurationMs {
+				t.Fatalf("unexpected media summary: %+v", summary)
+			}
+		}
+	default:
+		t.Fatal("missing media summary")
 	}
 }
 

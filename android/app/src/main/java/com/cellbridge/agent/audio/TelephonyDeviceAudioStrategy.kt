@@ -45,6 +45,7 @@ class TelephonyDeviceAudioStrategy internal constructor(
     override val downlinkSource: Int?
         get() = downlinkRecord?.audioSource
     @Volatile private var uplinkTrack: AudioTrack? = null
+    internal val diagnosticTxTrack: AudioTrack? get() = uplinkTrack
     private val txGuard = TelephonyTxGuard()
     private var captureThread: Thread? = null
     private val rxLock = Any()
