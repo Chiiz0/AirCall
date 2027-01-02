@@ -117,6 +117,124 @@ struct SMSThreadIndexTests {
         #expect(store.unreadInboundCount() == 0)
     }
 
+    @Test("Only persisted inbound SMS can be acknowledged, including an APNs and WebSocket replay")
+    func inboundWriteResult() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("sms.sqlite").path
+        let store = LocalBridgeStore(customPath: path)
+        let other = LocalBridgeStore(customPath: path)
+        func insert(_ target: LocalBridgeStore, _ id: String) -> Bool {
+            target.upsertInboundSMS(msgId: id, subId: 21, slotIndex: 0, simLabel: "SIM1",
+                                    sender: "10086", body: "测试", timestampMs: 42)
+        }
+        #expect(!insert(store, " "))
+        #expect(insert(other, "same"))
+        #expect(insert(store, "same"))
+        #expect(store.inboundState("same") == .unread)
+        #expect(store.unreadInboundCount() == 1)
+        #expect(store.markConversationRead(peerNumber: "10086") == ["same"])
+        #expect(insert(other, "same"))
+        #expect(other.inboundState("same") == .read)
+        #expect(other.unreadInboundCount() == 0)
+        store.insertOutboundSMS(msgId: "out", subId: 21, slotIndex: 0, simLabel: "SIM1",
+                                recipient: "10086", body: "回复", timestampMs: 43)
+        #expect(!insert(other, "out"))
+
+        var db: OpaquePointer?
+        try #require(sqlite3_open(path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let reject = """
+        CREATE TRIGGER reject_sms BEFORE INSERT ON local_sms
+        BEGIN SELECT RAISE(ABORT, 'simulated write error'); END;
+        """
+        try #require(sqlite3_exec(db, reject, nil, nil, nil) == SQLITE_OK)
+        #expect(!insert(store, "failed"))
+        #expect(store.inboundState("failed") == .missing)
+        try #require(sqlite3_exec(db, "DROP TABLE local_sms", nil, nil, nil) == SQLITE_OK)
+        #expect(!insert(store, "failed"))
+        #expect(store.inboundState("same") == .unavailable)
+        #expect(store.unreadInboundCountIfAvailable() == nil)
+        #expect(store.deleteMessage(msgId: "same").isEmpty)
+    }
+
+    @Test("App and notification extension reconcile badges across deletes and delayed replays")
+    func badgeAcrossReplays() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("sms.sqlite").path
+        let app = LocalBridgeStore(customPath: path)
+        let push = LocalBridgeStore(customPath: path)
+        func receive(_ store: LocalBridgeStore, _ id: String) -> Bool {
+            store.upsertInboundSMS(msgId: id, subId: 21, slotIndex: 0, simLabel: "SIM1",
+                                   sender: "10086", body: "测试", timestampMs: 42)
+        }
+        #expect(receive(push, "one"))
+        #expect(receive(app, "two"))
+        #expect(app.unreadInboundCountIfAvailable() == 2)
+        #expect(app.deleteMessage(msgId: "one") == ["one"])
+        #expect(receive(app, "one"))
+        #expect(push.inboundState("one") == .deleted)
+        #expect(push.unreadInboundCountIfAvailable() == 1)
+        #expect(app.deleteConversation(peerNumber: "10086") == ["two"])
+        #expect(receive(push, "two"))
+        #expect(app.loadAllMessages().isEmpty)
+        #expect(push.unreadInboundCountIfAvailable() == 0)
+        #expect(receive(push, "new"))
+        #expect(app.unreadInboundCountIfAvailable() == 1)
+        #expect(app.clearAllLocalData() == ["new"])
+        #expect(push.inboundState("one") == .missing)
+        #expect(push.inboundState("new") == .missing)
+        #expect(push.unreadInboundCountIfAvailable() == 0)
+    }
+
+    @Test("Notification cleanup uses exact inbound IDs and never matches a sender or a system alert")
+    func notificationTargets() {
+        let store = LocalBridgeStore(customPath: ":memory:")
+        func receive(_ id: String, _ sender: String) {
+            store.upsertInboundSMS(msgId: id, subId: 21, slotIndex: 0, simLabel: "SIM1",
+                                   sender: sender, body: "测试", timestampMs: 1)
+        }
+        receive("first", "13800138000")
+        receive("other", "10010")
+        let read = store.markConversationRead(peerNumber: "+86 138-0013-8000")
+        receive("later", "13800138000")
+        #expect(read == ["first"])
+        #expect(store.inboundState("later") == .unread)
+        #expect(store.inboundState("other") == .unread)
+        for category in [SMSNotification.plain, SMSNotification.otp] {
+            #expect(SMSNotification.messageID(category: category, userInfo: ["msg_id": "first"]) == "first")
+            #expect(SMSNotification.messageID(category: category, userInfo: ["sender": "13800138000"]) == nil)
+        }
+        #expect(SMSNotification.messageID(category: "system.alert", userInfo: ["msg_id": "first"]) == nil)
+        #expect(store.markAllInboundRead() == ["later", "other"])
+        store.markConversationUnread(peerNumber: "13800138000")
+        #expect(store.inboundState("later") == .unread)
+        #expect(store.deleteMessage(msgId: "first") == ["first"])
+        #expect(store.deleteMessage(msgId: "first").isEmpty)
+        #expect(store.inboundState("first") == .deleted)
+        store.insertOutboundSMS(msgId: "out", subId: 21, slotIndex: 0, simLabel: "SIM1",
+                                recipient: "13800138000", body: "回复", timestampMs: 2)
+        #expect(store.deleteConversation(peerNumber: "13800138000") == ["later"])
+        #expect(store.clearAllLocalData() == ["other"])
+    }
+
+    @Test("Default inbox includes retained unread SMS older than the newest 5000 rows")
+    func retainedUnreadIsVisible() {
+        let store = LocalBridgeStore(customPath: ":memory:")
+        store.upsertInboundSMS(msgId: "old", subId: 1, slotIndex: 0, simLabel: "SIM1",
+                               sender: "10010", body: "未读", timestampMs: 0)
+        for i in 1...5000 {
+            store.insertOutboundSMS(msgId: "out-\(i)", subId: 1, slotIndex: 0, simLabel: "SIM1",
+                                    recipient: "10086", body: "回复", timestampMs: Int64(i),
+                                    maxRows: i == 5000 ? 5000 : 0)
+        }
+        let inbox = SMSThreadIndex(messages: store.loadAllMessages()) { _ in nil }
+        #expect(inbox.messages(for: "10010").first?.id == "old")
+        #expect(inbox.threads.reduce(0) { $0 + $1.unreadCount } == store.unreadInboundCount())
+        #expect(store.loadAllMessages(limit: 1).map(\.msgId) == ["out-5000"])
+    }
+
     @Test("An outbound message is accepted only after successful SQLite preparation and insertion")
     func outboundWriteResult() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

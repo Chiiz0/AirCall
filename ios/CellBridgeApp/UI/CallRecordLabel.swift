@@ -59,6 +59,13 @@ struct CallRecordLabel: View {
                     }
                     if !isLarge { Text("·").accessibilityHidden(true) }
                     Text(reason).lineLimit(isLarge ? nil : 1).layoutPriority(1)
+                    if let number, let region = PhoneRegion.label(for: number) {
+                        Text(region)
+                            .lineLimit(isLarge ? nil : 1)
+                            .minimumScaleFactor(0.8)
+                            .layoutPriority(-1)
+                            .accessibilityLabel("号码归属地 \(region)")
+                    }
                 }
                 .font(.subheadline)
                 .foregroundStyle(.secondary)

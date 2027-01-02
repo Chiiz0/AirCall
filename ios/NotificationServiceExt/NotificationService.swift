@@ -29,7 +29,7 @@ public final class NotificationService: UNNotificationServiceExtension {
            let decrypted = try? SmsCrypto.decrypt(combinedBase64: encryptedB64, keyData: keyData) {
 
             // Persist immediately to shared App Group SQLite DB
-            LocalBridgeStore.shared.upsertInboundSMS(
+            let stored = LocalBridgeStore.shared.upsertInboundSMS(
                 msgId: decrypted.msg_id,
                 subId: decrypted.sub_id,
                 slotIndex: decrypted.slot_index,
@@ -38,13 +38,11 @@ public final class NotificationService: UNNotificationServiceExtension {
                 body: decrypted.body,
                 timestampMs: decrypted.timestamp_ms
             )
-            mutable.badge = NSNumber(value: LocalBridgeStore.shared.unreadInboundCount())
 
             let simPrefix = decrypted.sim_label.isEmpty ? "SIM" : decrypted.sim_label
             let flashTag = decrypted.is_flash_sms ? " ⚡闪信" : ""
             mutable.title = "[\(simPrefix)\(flashTag)] \(decrypted.sender)"
             mutable.body = decrypted.body
-            mutable.interruptionLevel = .timeSensitive
 
             var updatedInfo = userInfo
             updatedInfo["sender"] = decrypted.sender
@@ -52,14 +50,36 @@ public final class NotificationService: UNNotificationServiceExtension {
             updatedInfo["sim_label"] = decrypted.sim_label
             updatedInfo["msg_id"] = decrypted.msg_id
 
+            let region = PhoneRegion.label(for: decrypted.sender)
             if let otp = OtpExtractor.extract(from: decrypted.body) {
-                mutable.subtitle = "验证码：\(otp)（下拉通知一键复制）"
-                mutable.categoryIdentifier = "CELLBRIDGE_OTP_SMS"
+                mutable.subtitle = region.map { "验证码：\(otp) · \($0)" } ?? "验证码：\(otp)（下拉通知一键复制）"
+                mutable.categoryIdentifier = SMSNotification.otp
                 updatedInfo["extracted_otp"] = otp
             } else {
-                mutable.categoryIdentifier = "CELLBRIDGE_PLAIN_SMS"
+                if let region { mutable.subtitle = region }
+                mutable.categoryIdentifier = SMSNotification.plain
             }
             mutable.userInfo = updatedInfo
+
+            // Reconcile as close to delivery as possible. The app may have
+            // already read or deleted the WebSocket copy of this message.
+            let state = stored ? LocalBridgeStore.shared.inboundState(decrypted.msg_id) : .unavailable
+            if state == .read || state == .deleted {
+                mutable.interruptionLevel = .passive
+                mutable.sound = nil
+                if state == .deleted {
+                    mutable.title = "短信已删除"
+                    mutable.body = ""
+                    mutable.subtitle = ""
+                    mutable.categoryIdentifier = SMSNotification.deleted
+                    mutable.userInfo = ["msg_id": decrypted.msg_id]
+                }
+            } else {
+                mutable.interruptionLevel = .timeSensitive
+            }
+            if stored {
+                mutable.badge = LocalBridgeStore.shared.unreadInboundCountIfAvailable().map { NSNumber(value: $0) }
+            }
         } else if let encryptedAlertB64 = userInfo["encrypted_alert"] as? String,
                   !encryptedAlertB64.isEmpty,
                   let keyData = SharedKeychain.loadSMSKeyData(),

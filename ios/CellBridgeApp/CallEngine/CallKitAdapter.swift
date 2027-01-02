@@ -58,7 +58,7 @@ public final class CallKitAdapter: NSObject, CallUIAdapter, CXProviderDelegate, 
         callController.request(CXTransaction(action: startAction)) { [weak self] err in
             if err == nil, let self {
                 let update = CXCallUpdate()
-                update.remoteHandle = handle
+                update.remoteHandle = CXHandle(type: .phoneNumber, value: calleeNumber)
                 update.localizedCallerName = displayName
                 update.supportsDTMF = true
                 update.supportsHolding = true
@@ -67,6 +67,12 @@ public final class CallKitAdapter: NSObject, CallUIAdapter, CXProviderDelegate, 
             }
             completion(err)
         }
+    }
+
+    public func updateDisplayName(uuid: UUID, number: String, displayName: String) {
+        let update = CXCallUpdate()
+        update.localizedCallerName = displayName
+        provider.reportCall(with: uuid, updated: update)
     }
 
     public func reportOutgoingCallConnecting(uuid: UUID) {
@@ -115,7 +121,6 @@ public final class CallKitAdapter: NSObject, CallUIAdapter, CXProviderDelegate, 
     public func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
         let update = CXCallUpdate()
         update.remoteHandle = action.handle
-        update.localizedCallerName = action.handle.value
         update.supportsDTMF = true
         update.supportsHolding = true
         provider.reportCall(with: action.callUUID, updated: update)

@@ -31,16 +31,28 @@
 
 ### 2.1 安卓备用机本机外放系统回铃音
 - **成因**：部分定制 ROM（如 ColorOS）在外呼等待接通期间，由系统 `UID 1000` 创建 `ToneGenerator` 走 `STREAM_DTMF` / `USAGE_VOICE_COMMUNICATION_SIGNALLING` 播放本地回铃音，输出目标直指物理扬声器，且通话期间将流音量写为 `0` 仍会被系统强制抬回最低档 `1`。
-- **对策 (`TelecomRingbackRoute`)**：在发起拨号前注册动态音频路由策略，精确匹配系统 `UID 1000` 与 `USAGE_VOICE_COMMUNICATION_SIGNALLING`，将其重定向至 `AUDIO_DEVICE_OUT_REMOTE_SUBMIX` 虚拟设备，既让安卓机身彻底静音，又不篡改用户正常的 DTMF 音量设置。
+- **对策 (`TelecomRingbackRoute`)**：外呼拨号前和 PHB110 入呼接听前，单独将系统 `UID 1000` 的 `USAGE_VOICE_COMMUNICATION_SIGNALLING` 送至 `AUDIO_DEVICE_OUT_REMOTE_SUBMIX`。这条策略只隔离提示音，蜂窝人声另行处理。
 
 ### 2.2 `MODE_CALL_REDIRECT` 与 `TYPE_TELEPHONY` 的跨通话差异与无感热切
 - **现象**：实测部分 AudioReach 机型（如一加 11 `PHB110`，Android 16）在模式 5（`MODE_CALL_REDIRECT`）下拨打运营商自动语音热线可正常采集 `VOICE_DOWNLINK`，但普通双人语音通话接通后独立下行可能持续返回全零静音帧；且 Telecom 会在拨号过程中将音频模式改回 `MODE_IN_CALL`。
 - **分级热切策略**：
-  - **特定已知机型（如 `PHB110` 自动模式）**：拨号等待期间若从未收到运营商早期媒体且连续 25 帧（约 500 ms）静音，提前在接通前先锁定物理听筒与麦克风静音，释放模式 5 并直绑 `MODE_IN_CALL + TYPE_TELEPHONY`；若极速接通，首次有效信号前连续 50 帧近零同样立即触发直连，并在接通后的 `600 ms` 窗口内每 `20 ms` 复核静音状态，消除 Telecom 恢复通话音量带来的短暂声学回声窗口。
+  - **PHB110 自动模式**下，等待接听期间若从未收到运营商早期媒体且连续 25 帧（约 500 ms）静音，切换至 `MODE_IN_CALL + TYPE_TELEPHONY`。接通后首次有效信号前连续 50 帧近零也会触发直连。切换前后沿用同一通电话的静音保护。
   - **通用机型默认策略**：优先保留标准 `MODE_CALL_REDIRECT`；接通后若持续 75 帧静音先尝试按 `16 kHz` 重开独立下行，再过 75 帧尝试单独直绑 RX，连续 200 帧仍无信号则切换整条链路至 `TYPE_TELEPHONY` 直连。出现有效语音后的正常说话停顿绝不误触发切换。
   - **严禁实时混入 `VOICE_CALL` 混合源**：`VOICE_CALL` 音源会混入 iPhone 注入的上行语音，导致用户听到自己的数字回声并误判下行已恢复；实时桥接已严格排除混合源（仅独立 Phase 0 硬件探测允许测试）。
 
-### 2.3 音频连续性、抗混叠滤波与弱网自愈
+### 2.3 一加 11 来电和外呼的本机静音
+
+`VOICE_DOWNLINK` 有能量只能说明数字下行可用。PHB110 在 `MODE_CALL_REDIRECT` 下仍可能从听筒听见对方。即使 `STREAM_VOICE_CALL` 报告静音，Telecom 恢复的 6/9 音量也可能留在 AudioFlinger。
+
+PHB110 的 ColorOS 16 专用模式通过已有的 root 授权设置独立的语音接收设备静音位 `OPLUS_VC_DOWNLINK_MUTE_MODE`，再用 `OPLUS_GET_VC_DOWNLINK_MUTE_STATE` 回读。网关在远程接听或外拨前检查这层保护。来电首次接通在模式 2 等待通话流静音稳定，再请求模式 5。短暂进入普通模式也可能重置设备静音位，模式变化会触发复核。应用只在释放自己的通话时恢复原先未静音的通道。其他品牌不发送这一厂商参数。
+
+- **来电**。专用网关模式从首路来电振铃起保护听筒和麦克风。待接期间 WebRTC 发送轨关闭，不打开蜂窝语音采集或注入。收到 iPhone 接听指令后，在 `Call.answer` 之前复核静音和提示音路由。重复指令、过期回调和准备期间的取消不应再次触发接听。关闭专用模式时，PHB110 在收到远程接听请求后才保护听筒和麦克风。
+- **外呼和恢复**。拨号前开启保护。接通、保持后恢复、策略切换时复核，监听音量与麦克风变化。关键切换后约一秒内每 20 ms 复核，平时每 500 ms 复核。无法确认静音时终止对应的网关呼叫。每帧写入前核对上行均路由到 `TYPE_TELEPHONY`。一旦路由异常，暂停并清空旧轨，重新验证后只写新帧。
+- **挂断**。远程挂断后立即停止媒体传输，等待匹配的 `onCallRemoved` 或确认电话已经结束后再恢复本机音频。只解除本次接管前未静音的通道。服务重启时仅在电话空闲后尝试回收上次未恢复的静音状态。
+
+真机验收时分别测试普通来电立即接听、长振铃后接听、对方在接听前取消、保持后恢复、双方各自挂断、紧接着再拨出。把 iPhone 和安卓网关分开放置，确认双方人声可听、一加听筒和扬声器安静，网关旁的环境音不会发往对端。同步查看 `dumpsys audio` 的 `STREAM_VOICE_CALL` 静音标志和 `mic mute`，以及 `dumpsys media.metrics` 的实际输出设备。仅凭音量档位或 `MODE_CALL_REDIRECT` 不能确认听筒是否出声。
+
+### 2.4 音频连续性、抗混叠滤波与弱网自愈
 - **独立下行卡死自愈 (`TelephonyRxRecovery`)**：当检测到录音器状态失效、连续 50 次读取失败或约 `2.5 s` 未产出完整 `20 ms` 帧时，仅原地重开 RX 采集端，保持 TX 上行与物理静音锁不断流。
 - **上行低通抗混叠降采样 (`UplinkDownsampler`)**：`48 kHz` 直通不加额外滤波；当蜂窝侧协商为 `32 / 16 / 8 kHz` 时启用连续状态低通滤波器（群延迟 `<= 1.5 ms`，`1 kHz` 幅度误差 `<= 1%`，`3 kHz` 幅度误差 `<= 2%`，奈奎斯特频率以上阻带残余 `< 1%`），消除高频语音折叠混叠失真。
 - **弱网 SDP 重传与通话期断流恢复**：
@@ -95,6 +107,7 @@ adb pull /data/local/tmp/downlink.wav .
 | **5. 挂断后现场是否干净** | 挂断后双卡均应回到空闲状态，`AudioManager.mode` 恢复 `MODE_NORMAL`，临时回铃路由释放，通话流解除静音，确认无旧通话残留在 `HOLDING` 状态。 |
 
 相关自动化回归测试覆盖：
+- [接听与取消](../android/app/src/test/java/com/cellbridge/agent/BridgeCallHistoryTest.kt)、[静音与恢复](../android/app/src/test/java/com/cellbridge/agent/HandsetMuteGuardTest.kt)、[上行路由切换](../android/app/src/test/java/com/cellbridge/agent/TelephonyTxGuardTest.kt)
 - 安卓原始下行静音判定与恢复：[DownlinkHealthTest.kt](../android/app/src/test/java/com/cellbridge/agent/DownlinkHealthTest.kt)
 - iOS 通话期断流检测看门狗：[InboundAudioWatchdogTests.swift](../ios/CoreTests/Tests/CellBridgeCoreTests/InboundAudioWatchdogTests.swift)
 - 服务端双节点联邦双向媒体与挂断清理：[federation_test.go](../server/internal/signaling/federation_test.go)
@@ -121,6 +134,21 @@ adb pull /data/local/tmp/downlink.wav .
 - Android 使用固定版本的 WebRTC Java ADM 接口。构建时校验 AAR 并替换两个 Java 端点，升级 SDK 时必须复核 JNI 签名和真机双向环回。输入与输出分别由 10 ms 单调时钟驱动，缺少数字下行时送零，错过的时钟不追发。PHB110 自动外呼先开独立下行，策略 A 的上行推迟到接通，直接路由 B 仍可预热。两端 WebRTC 启用快速追帧及 20 包抖动缓冲上限，实际播放时延取决于网络、解码与设备。
 - iPhone 的通话质量页支持按阶段查看数据。各阶段第一条有效采样建立基线，跨阶段窗口仅计入全程。网关上报应用主动切换或重开次数及最长耗时、单次写入耗时峰值、下行帧最大间隔、累计补零块数（10 ms）和累计主动跳过的上行帧数（20 ms）。与蜂窝写入异常及排队丢弃分开观察。底层自动重建需对照 Android 的 `dumpsys media.metrics`。
 - 在一加上选择「专用网关模式 → 开启」。在支持的 ColorOS 16 PHB110 上关闭整机接通和挂断振动。充电时保持唤醒由系统开发者选项管理，AirCall 不读取或修改。选「关闭并恢复」可恢复保存的原值。正常停止服务时尝试还原，重启服务会重新应用。强杀或断电时备份留在本机。卸载或清除应用数据前请先关闭该模式。
-- PHB110 远程外呼以 Telecom 的 `onCallRemoved` 为准。系统仍可能短暂亮屏。只在锁屏、电话空闲、两套时钟均吻合且最近唤醒明确由 OPlus Telecom 触发时，尝试通过 root 恢复睡眠。执行前再次检查唤醒和用户操作时间。无法确认归因、用户操作、新通话或缺少权限时跳过。系统通话隐私提示不受干预。
+- PHB110 收到 iPhone 接听请求并成功提交后核对当前唯一的网关通话。来电和外呼均以 Telecom 的 `onCallRemoved` 及电话空闲作为挂断依据。仅对锁屏且最近由 OPlus Telecom 触发的唤醒尝试恢复睡眠，执行前复核时间、通话归属和操作记录。唤醒后 200 ms 内系统可能追加活动记录，允许对同一次唤醒完整重查一次。证据不符、已解锁或新通话时跳过。没有强制关屏，也不修改亮度或电源键行为，仍可能短暂亮屏。
 - 在专用网关模式中查看 AirCall 自身的 root 检查结果。即使电脑上的 ADB 已能使用 root，超级用户管理器仍需单独允许 AirCall。可用 `adb logcat -s AirCallDisplay` 查看检查结果、跳过原因和耗时。只有确认设备已熄屏，才能认定恢复成功。
 - 挂断后检查 `Capture teardown`。活动录音会话、麦克风和系统通话下行 AppOps 分别记录，某些系统的操作记录可能延迟清理。未取得结果时会显示 null。
+- PHB110 专用模式只管理机主用户默认系统短信应用 `com.android.mms` 的 `message_notification_channel_id_1`。系统保留短信原文和其他渠道。该设置跨服务重启保留，关闭模式时按备份恢复。用户手动重开的渠道保留其选择。用 `adb logcat -s AirCallSms AirCallHandset AirCallDisplay` 分别查看渠道、接收设备静音和熄屏验证。系统要求的前台服务通知保持静默，系统隐私提示仍保留。
+- 一加系统短信 16.60.10 在系统收件箱之外还维护独立的未读数。网关收到中继的短信确认后，以本机接收时间、卡、发件人和内容唯一匹配收件箱。只有同一会话全部未读短信均匹配回执，且系统和「信息」的计数、最新时间一致时，才调用该版本原生的「标为已读」并复核。角标由「信息」更新。不清除历史短信，不更改 iPhone 已读状态。关闭模式只恢复提醒设置，不撤销已读。未确认的消息保留在转发队列中，重连和在线每分钟重试。未知应用版本、无权限、混有其他未读、匹配失败或断网时，可能保留本机角标。
+- iOS 端单独记录拨号和短信的 SIM 订阅 ID。已保存的卡不可用时必须重选。显式指定的回复线路或草稿优先。打开会话、标为已读或删除时，仅清理相应短信 ID 的通知。
+
+## 8. 离线号码归属地
+
+iPhone 和通知扩展优先使用本机共享目录中的一加索引，再用包内 [libphonenumber](https://github.com/google/libphonenumber) 号段和国家地区元数据补缺。包内附来源和 Apache 2.0 许可。归属地仅表示号段分配区域，不能推断实际位置或携号转网后的运营商。短号和非数字发件人不猜测城市。
+
+在 Mac 连接已授权调试的一加和装有开发版 AirCall 的 iPhone，运行以下命令可将 ColorOS 已更新的两张地理表转换为 iPhone 本地索引。源文件与目标文件均校验，不读取联系人、通话记录或短信。重新启动应用后生效。系统后续更新号段库时需再次同步。厂商原始数据和私人索引均不进入仓库或分发安装包。
+
+```sh
+python3 -B ios/tools/phone_regions.py sync --android "$ANDROID_SERIAL" --iphone "$IOS_DEVICE"
+```
+
+包内公共索引固定到已校验的上游版本。需要重新生成时运行 `python3 -B ios/tools/phone_regions.py public`。日常构建与号码查询不依赖网络。

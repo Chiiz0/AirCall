@@ -42,7 +42,7 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
 
     public var onSessionUpdated: (@Sendable (ActiveCallSession?) -> Void)?
     public var onCallEndedLog: (@Sendable (CallLogEntryWire) -> Void)?
-    public var defaultOutgoingSimProvider: (@Sendable () -> (subID: Int32, simLabel: String))?
+    public var defaultOutgoingSimProvider: (@Sendable () -> (subID: Int32, simLabel: String)?)?
 
     public init(preference: CallUIModePreference = CallUIModePreference(rawValue: SharedKeychain.callUIModeRaw) ?? .auto) {
         self.preference = preference
@@ -108,6 +108,29 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         oldAdapter.invalidate()
     }
 
+    private static func systemTitle(number: String, name: String?) -> String {
+        guard let name, !name.isEmpty, name != number else { return number }
+        return "\(name) · \(number)"
+    }
+
+    /// Run only after the system has accepted the call. Even the first load of
+    /// the offline index must never delay a PushKit report or its completion.
+    private func appendRegion(for session: ActiveCallSession, on target: any CallUIAdapter) {
+        let number = session.remoteNumber
+        let title = Self.systemTitle(number: number, name: session.remoteDisplayName)
+        let uuid = session.uuid
+        let callID = session.callID
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let region = PhoneRegion.label(for: number) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.lock.withLock({
+                    self.adapter === target && self.sessionsByUUID[uuid]?.callID == callID
+                }) else { return }
+                target.updateDisplayName(uuid: uuid, number: number, displayName: "\(title) · \(region)")
+            }
+        }
+    }
+
     /// Synchronously initiates system incoming call reporting on the immediate PushKit runloop turn.
     /// Safely handles PushKit + WebSocket arrival races and already-cancelled PushKit wakeups without triggering `0xbaadca11`.
     public func reportIncomingCallSynchronously(
@@ -124,8 +147,7 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         let resolvedName = (callerName?.isEmpty == false)
             ? callerName
             : ContactResolver.shared.displayName(for: callerNumber)
-        // System CallKit / LiveCommunicationKit UI displays only the raw phone number without SIM tags or extra labels.
-        let displayTitle = callerNumber
+        let displayTitle = Self.systemTitle(number: callerNumber, name: resolvedName)
 
         lock.lock()
         pruneEndedLocked()
@@ -206,12 +228,14 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
                 self.adapter = lck
                 self.lock.unlock()
                 old.invalidate()
-                lck.reportIncomingCall(uuid: uuid, callerNumber: callerNumber, displayName: displayTitle) { _ in
+                lck.reportIncomingCall(uuid: uuid, callerNumber: callerNumber, displayName: displayTitle) { [weak self] error in
                     completion()
+                    if error == nil { self?.appendRegion(for: session, on: lck) }
                 }
                 return
             }
             completion()
+            if error == nil { self?.appendRegion(for: session, on: currentAdapter) }
         }
     }
 
@@ -249,7 +273,8 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         notifySessionLocked()
         lock.unlock()
 
-        let displayTitle = calleeNumber
+        let title = Self.systemTitle(number: calleeNumber, name: resolvedName)
+        let displayTitle = PhoneRegion.label(for: calleeNumber).map { "\(title) · \($0)" } ?? title
         currentAdapter.startOutgoingCall(
             uuid: uuid,
             calleeNumber: calleeNumber,
@@ -496,14 +521,14 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
             return
         }
         var session = sessionsByUUID[uuid]
+        let isSystemRedial = session == nil
         if session == nil && !cleaned.isEmpty {
-            guard sessionsByUUID.isEmpty else {
+            // Externally initiated redials must have a real subscription.
+            guard sessionsByUUID.isEmpty, let simFallback = defaultOutgoingSimProvider?() else {
                 lock.unlock()
                 adapter.reportRemoteCallEnded(uuid: uuid, isCancelledBeforeAnswer: true)
                 return
             }
-            // Externally initiated redial from iOS System Phone Recents, Siri, or CarPlay!
-            let simFallback = defaultOutgoingSimProvider?() ?? (subID: 1, simLabel: "SIM1")
             let callID = uuid.uuidString.lowercased()
             let resolvedName = ContactResolver.shared.displayName(for: cleaned)
             let synthesized = ActiveCallSession(
@@ -535,6 +560,7 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         lock.unlock()
         if let session, shouldDispatch {
             delegate?.callUIManagerDidStartOutgoingCall(session)
+            if isSystemRedial { appendRegion(for: session, on: adapter) }
         }
     }
 

@@ -243,6 +243,9 @@ private struct InterceptDetails: View {
                         Text(item.historyCarrier(in: state.sims))
                     }
                 }
+                if let number, let region = PhoneRegion.label(for: number) {
+                    LabeledContent("号码归属地", value: region)
+                }
                 if let ms = item.started_at_ms?.value, ms > 0 {
                     LabeledContent("来电时间") {
                         Text(Date(timeIntervalSince1970: Double(ms) / 1000), format: .dateTime.year().month().day().hour().minute())

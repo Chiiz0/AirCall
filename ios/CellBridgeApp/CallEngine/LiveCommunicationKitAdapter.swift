@@ -84,6 +84,15 @@ public final class LiveCommunicationKitAdapter: NSObject, CallUIAdapter, Convers
         }
     }
 
+    public func updateDisplayName(uuid: UUID, number: String, displayName: String) {
+        performOnMain { [weak self] in
+            guard let self, let conv = self.manager.conversations.first(where: { $0.uuid == uuid }) else { return }
+            let remote = Handle(type: .phoneNumber, value: number, displayName: displayName)
+            let update = Conversation.Update(members: [remote], activeRemoteMembers: [remote])
+            self.manager.reportConversationEvent(.conversationUpdated(update), for: conv)
+        }
+    }
+
     public func reportOutgoingCallConnecting(uuid: UUID) {
         performOnMain { [weak self] in
             guard let self, let conv = self.manager.conversations.first(where: { $0.uuid == uuid }) else { return }

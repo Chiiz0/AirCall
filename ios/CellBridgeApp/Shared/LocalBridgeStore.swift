@@ -3,6 +3,19 @@ import SQLite3
 
 private let SQLITE_TRANSIENT_CB = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
+/// Shared identifiers for the app and its notification extension.
+enum SMSNotification {
+    static let otp = "CELLBRIDGE_OTP_SMS"
+    static let plain = "CELLBRIDGE_PLAIN_SMS"
+    static let deleted = "CELLBRIDGE_DELETED_SMS"
+
+    static func messageID(category: String, userInfo: [AnyHashable: Any]) -> String? {
+        guard category == otp || category == plain || category == deleted,
+              let id = userInfo["msg_id"] as? String, !id.isEmpty else { return nil }
+        return id
+    }
+}
+
 public struct StoredSMSItem: Identifiable, Hashable, Sendable {
     public var id: String { msgId }
     public let msgId: String
@@ -101,6 +114,16 @@ public final class LocalBridgeStore: @unchecked Sendable {
         CREATE INDEX IF NOT EXISTS idx_local_sms_ts ON local_sms(timestamp_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_local_sms_peer ON local_sms(peer_number, timestamp_ms ASC);
 
+        -- Remember only recent inbound UUIDs. Record them in the same transaction
+        -- as the deletion so a late push or WebSocket replay cannot recreate unread SMS.
+        CREATE TABLE IF NOT EXISTS deleted_sms_ids (msg_id TEXT PRIMARY KEY);
+        CREATE TRIGGER IF NOT EXISTS remember_deleted_sms AFTER DELETE ON local_sms
+        WHEN OLD.direction = 'inbound'
+        BEGIN
+            INSERT OR IGNORE INTO deleted_sms_ids(msg_id) VALUES(OLD.msg_id);
+            DELETE FROM deleted_sms_ids WHERE rowid <= (SELECT MAX(rowid) FROM deleted_sms_ids) - 5000;
+        END;
+
         CREATE TABLE IF NOT EXISTS local_calls (
             call_id TEXT PRIMARY KEY,
             direction TEXT NOT NULL,
@@ -140,6 +163,7 @@ public final class LocalBridgeStore: @unchecked Sendable {
         sqlite3_exec(db, sql, nil, nil, nil)
     }
 
+    @discardableResult
     public func upsertInboundSMS(
         msgId: String,
         subId: Int32,
@@ -149,39 +173,67 @@ public final class LocalBridgeStore: @unchecked Sendable {
         body: String,
         timestampMs: Int64,
         maxRows: Int = 5000
-    ) {
+    ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let db else { return }
+        guard let db, !msgId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
 
         let normalizedPeer = PhoneNumberNormalizer.normalize(sender)
         let otp = OtpExtractor.extract(from: body)
         let sql = """
-        INSERT OR IGNORE INTO local_sms (
+        INSERT INTO local_sms (
             msg_id, direction, sub_id, slot_index, sim_label, peer_number,
             body, delivery_status, extracted_otp, timestamp_ms, is_read
-        ) VALUES (?, 'inbound', ?, ?, ?, ?, ?, ?, ?, ?, 0);
+        ) SELECT ?, 'inbound', ?, ?, ?, ?, ?, ?, ?, ?, 0
+        WHERE NOT EXISTS (SELECT 1 FROM deleted_sms_ids WHERE msg_id = ?1)
+        ON CONFLICT(msg_id) DO NOTHING;
         """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-
-        sqlite3_bind_text(stmt, 1, msgId, -1, SQLITE_TRANSIENT_CB)
-        sqlite3_bind_int(stmt, 2, subId)
-        sqlite3_bind_int(stmt, 3, slotIndex)
-        sqlite3_bind_text(stmt, 4, simLabel, -1, SQLITE_TRANSIENT_CB)
-        sqlite3_bind_text(stmt, 5, normalizedPeer, -1, SQLITE_TRANSIENT_CB)
-        sqlite3_bind_text(stmt, 6, body, -1, SQLITE_TRANSIENT_CB)
-        sqlite3_bind_text(stmt, 7, SmsDeliveryStatusWire.delivered.rawValue, -1, SQLITE_TRANSIENT_CB)
-        if let otp {
-            sqlite3_bind_text(stmt, 8, otp, -1, SQLITE_TRANSIENT_CB)
-        } else {
-            sqlite3_bind_null(stmt, 8)
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_bind_text(stmt, 1, msgId, -1, SQLITE_TRANSIENT_CB) == SQLITE_OK,
+              sqlite3_bind_int(stmt, 2, subId) == SQLITE_OK,
+              sqlite3_bind_int(stmt, 3, slotIndex) == SQLITE_OK,
+              sqlite3_bind_text(stmt, 4, simLabel, -1, SQLITE_TRANSIENT_CB) == SQLITE_OK,
+              sqlite3_bind_text(stmt, 5, normalizedPeer, -1, SQLITE_TRANSIENT_CB) == SQLITE_OK,
+              sqlite3_bind_text(stmt, 6, body, -1, SQLITE_TRANSIENT_CB) == SQLITE_OK,
+              sqlite3_bind_text(stmt, 7, SmsDeliveryStatusWire.delivered.rawValue, -1, SQLITE_TRANSIENT_CB) == SQLITE_OK,
+              sqlite3_bind_text(stmt, 8, otp, -1, SQLITE_TRANSIENT_CB) == SQLITE_OK,
+              sqlite3_bind_int64(stmt, 9, timestampMs) == SQLITE_OK,
+              sqlite3_step(stmt) == SQLITE_DONE else { return false }
+        if sqlite3_changes(db) == 0 {
+            // The extension may have stored this SMS first. A locally deleted
+            // message was already received and can also be acknowledged.
+            let existing = inboundStateLocked(msgId)
+            return existing == .read || existing == .unread || existing == .deleted
         }
-        sqlite3_bind_int64(stmt, 9, timestampMs)
-        sqlite3_step(stmt)
-        sqlite3_finalize(stmt)
-
         pruneMessagesLocked(maxRows: maxRows)
+        return true
+    }
+
+    enum InboundState { case unread, read, deleted, missing, unavailable }
+
+    func inboundState(_ msgId: String) -> InboundState {
+        lock.withLock { inboundStateLocked(msgId) }
+    }
+
+    private func inboundStateLocked(_ msgId: String) -> InboundState {
+        guard let db else { return .unavailable }
+        var stmt: OpaquePointer?
+        let sql = """
+        SELECT is_read FROM local_sms WHERE msg_id = ?1 AND direction = 'inbound'
+        UNION ALL SELECT NULL FROM deleted_sms_ids WHERE msg_id = ?1 LIMIT 1;
+        """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return .unavailable }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_bind_text(stmt, 1, msgId, -1, SQLITE_TRANSIENT_CB) == SQLITE_OK else { return .unavailable }
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW:
+            if sqlite3_column_type(stmt, 0) == SQLITE_NULL { return .deleted }
+            return sqlite3_column_int(stmt, 0) == 0 ? .unread : .read
+        case SQLITE_DONE: return .missing
+        default: return .unavailable
+        }
     }
 
     @discardableResult
@@ -261,20 +313,36 @@ public final class LocalBridgeStore: @unchecked Sendable {
         sqlite3_step(stmt)
     }
 
-    public func markConversationRead(peerNumber: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let db else { return }
-
-        let norm = PhoneNumberNormalizer.normalize(peerNumber)
-        let sql = "UPDATE local_sms SET is_read = 1 WHERE peer_number = ? OR peer_number = ?;"
+    // Capture exactly the affected inbound IDs in the same statement as the
+    // mutation. A later SMS from the same sender must retain its notification.
+    private func changeMessagesLocked(_ sql: String, _ values: [String] = []) -> Set<String> {
+        guard let db else { return [] }
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        let query = sql + " RETURNING msg_id, direction;"
+        guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK else { return [] }
         defer { sqlite3_finalize(stmt) }
+        for (index, value) in values.enumerated() {
+            guard sqlite3_bind_text(stmt, Int32(index + 1), value, -1, SQLITE_TRANSIENT_CB) == SQLITE_OK else { return [] }
+        }
+        var ids = Set<String>()
+        while true {
+            switch sqlite3_step(stmt) {
+            case SQLITE_ROW:
+                if colString(stmt, 1) == "inbound" { ids.insert(colString(stmt, 0)) }
+            case SQLITE_DONE: return ids
+            default: return []
+            }
+        }
+    }
 
-        sqlite3_bind_text(stmt, 1, peerNumber, -1, SQLITE_TRANSIENT_CB)
-        sqlite3_bind_text(stmt, 2, norm, -1, SQLITE_TRANSIENT_CB)
-        sqlite3_step(stmt)
+    @discardableResult
+    public func markConversationRead(peerNumber: String) -> Set<String> {
+        lock.withLock {
+            changeMessagesLocked(
+                "UPDATE local_sms SET is_read = 1 WHERE direction = 'inbound' AND is_read = 0 AND peer_number IN (?, ?)",
+                [peerNumber, PhoneNumberNormalizer.normalize(peerNumber)]
+            )
+        }
     }
 
     public func markConversationUnread(peerNumber: String) {
@@ -298,53 +366,41 @@ public final class LocalBridgeStore: @unchecked Sendable {
         sqlite3_step(stmt)
     }
 
-    public func markAllInboundRead() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard db != nil else { return }
-        execSQL("UPDATE local_sms SET is_read = 1 WHERE is_read = 0;")
+    @discardableResult
+    public func markAllInboundRead() -> Set<String> {
+        lock.withLock {
+            changeMessagesLocked("UPDATE local_sms SET is_read = 1 WHERE direction = 'inbound' AND is_read = 0")
+        }
     }
 
     public func unreadInboundCount() -> Int {
+        unreadInboundCountIfAvailable() ?? 0
+    }
+
+    /// A failed read must leave the system badge unchanged. A real zero clears it.
+    func unreadInboundCountIfAvailable() -> Int? {
         lock.lock()
         defer { lock.unlock() }
-        guard let db else { return 0 }
+        guard let db else { return nil }
 
         var stmt: OpaquePointer?
         let sql = "SELECT COUNT(*) FROM local_sms WHERE direction = 'inbound' AND is_read = 0;"
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return 0 }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
         defer { sqlite3_finalize(stmt) }
-        return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int(stmt, 0)) : 0
+        return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int(stmt, 0)) : nil
     }
 
-    public func deleteConversation(peerNumber: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let db else { return }
-
-        let norm = PhoneNumberNormalizer.normalize(peerNumber)
-        let sql = "DELETE FROM local_sms WHERE peer_number = ? OR peer_number = ?;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-        defer { sqlite3_finalize(stmt) }
-
-        sqlite3_bind_text(stmt, 1, peerNumber, -1, SQLITE_TRANSIENT_CB)
-        sqlite3_bind_text(stmt, 2, norm, -1, SQLITE_TRANSIENT_CB)
-        sqlite3_step(stmt)
+    @discardableResult
+    public func deleteConversation(peerNumber: String) -> Set<String> {
+        lock.withLock {
+            changeMessagesLocked("DELETE FROM local_sms WHERE peer_number IN (?, ?)",
+                                 [peerNumber, PhoneNumberNormalizer.normalize(peerNumber)])
+        }
     }
 
-    public func deleteMessage(msgId: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let db else { return }
-
-        let sql = "DELETE FROM local_sms WHERE msg_id = ?;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-        defer { sqlite3_finalize(stmt) }
-
-        sqlite3_bind_text(stmt, 1, msgId, -1, SQLITE_TRANSIENT_CB)
-        sqlite3_step(stmt)
+    @discardableResult
+    public func deleteMessage(msgId: String) -> Set<String> {
+        lock.withLock { changeMessagesLocked("DELETE FROM local_sms WHERE msg_id = ?", [msgId]) }
     }
 
     public func upsertCallLogs(_ entries: [CallLogEntryWire], maxRows: Int = 500) {
@@ -556,7 +612,9 @@ public final class LocalBridgeStore: @unchecked Sendable {
         return .defaultPolicy()
     }
 
-    public func loadAllMessages(limit: Int = 5000) -> [StoredSMSItem] {
+    // Pruning already bounds ordinary history. Include all retained unread
+    // messages by default, even if they fall outside the latest 5,000 rows.
+    public func loadAllMessages(limit: Int? = nil) -> [StoredSMSItem] {
         lock.lock()
         defer { lock.unlock() }
         guard let db else { return [] }
@@ -573,7 +631,7 @@ public final class LocalBridgeStore: @unchecked Sendable {
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
         defer { sqlite3_finalize(stmt) }
 
-        sqlite3_bind_int(stmt, 1, Int32(limit))
+        sqlite3_bind_int(stmt, 1, Int32(clamping: limit ?? -1))
 
         var items: [StoredSMSItem] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
@@ -664,14 +722,17 @@ public final class LocalBridgeStore: @unchecked Sendable {
     }
 
     /// Wipes all locally cached SMS threads and call history and scrubs residual WAL / freelist pages on disk.
-    public func clearAllLocalData() {
+    @discardableResult
+    public func clearAllLocalData() -> Set<String> {
         lock.lock()
         defer { lock.unlock() }
-        guard db != nil else { return }
-        execSQL("DELETE FROM local_sms; DELETE FROM local_calls; DELETE FROM local_call_quality; DELETE FROM local_settings_kv;")
+        guard db != nil else { return [] }
+        let removed = changeMessagesLocked("DELETE FROM local_sms")
+        execSQL("DELETE FROM deleted_sms_ids; DELETE FROM local_calls; DELETE FROM local_call_quality; DELETE FROM local_settings_kv;")
         execSQL("PRAGMA wal_checkpoint(TRUNCATE);")
         execSQL("VACUUM;")
         execSQL("PRAGMA wal_checkpoint(TRUNCATE);")
+        return removed
     }
 
     private func colString(_ stmt: OpaquePointer?, _ index: Int32) -> String {

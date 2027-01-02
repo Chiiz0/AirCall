@@ -12,6 +12,56 @@ struct SMSLine: Identifiable, Hashable, Sendable {
     var pickerName: String { SimCardStatusWire.compactCarrierName(carrier) }
 }
 
+/// Store only Android subscription IDs and a last-known slot for the dialer's
+/// loading state. A slot is never a substitute for a missing subscription.
+struct SIMPreferences: Codable, Equatable {
+    enum Purpose { case call, sms }
+    struct Choice: Codable, Equatable {
+        let subID: Int32
+        let slot: Int?
+    }
+
+    private static let key = "com.cellbridge.simPreferences"
+    private var call: Choice?
+    private var sms: Choice?
+
+    var dialChoice: Choice? { call ?? sms }
+
+    mutating func select(_ purpose: Purpose, subID: Int32, slot: Int?) {
+        guard subID >= 0 else { return }
+        let known = [call, sms].compactMap { $0 }.first { $0.subID == subID }
+        let choice = Choice(subID: subID, slot: slot ?? known?.slot)
+        switch purpose {
+        case .call: call = choice
+        case .sms: sms = choice
+        }
+    }
+
+    /// A partial gateway snapshot must not reroute a saved choice to another line.
+    func dialID(lines: [SMSLine], blocked: Set<Int32>) -> Int32? {
+        dialChoice?.subID ?? lines.first { !blocked.contains($0.id) }?.id ?? lines.first?.id
+    }
+
+    func smsID(draft: Int32? = nil, requested: Int32? = nil, recent: Int32? = nil) -> Int32? {
+        draft ?? requested ?? sms?.subID ?? call?.subID ?? recent
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> Self {
+        guard let data = defaults.data(forKey: key),
+              let value = try? JSONDecoder().decode(Self.self, from: data),
+              (value.call?.subID ?? 0) >= 0, (value.sms?.subID ?? 0) >= 0 else { return Self() }
+        return value
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        if call == nil && sms == nil {
+            defaults.removeObject(forKey: Self.key)
+        } else if let data = try? JSONEncoder().encode(self) {
+            defaults.set(data, forKey: Self.key)
+        }
+    }
+}
+
 enum SMSRouting {
     /// Validate a single address before removing formatting. Filtering for digits
     /// alone can append an extension or a second pasted recipient to the number.

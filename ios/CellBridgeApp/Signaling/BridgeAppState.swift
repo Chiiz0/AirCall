@@ -1,6 +1,5 @@
 import Foundation
 import Observation
-import UserNotifications
 
 public enum BridgeTab: Hashable, Sendable {
     case dialer
@@ -47,7 +46,11 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     public var pairingBannerMessage: String?
     public var isDemoMode: Bool = false {
         didSet {
-            if oldValue != isDemoMode { resetSMSNavigation() }
+            if oldValue != isDemoMode {
+                resetSMSNavigation()
+                simPreferences = isDemoMode ? SIMPreferences() : .load()
+                clearGatewayStatus()
+            }
             if oldValue && !isDemoMode { callShieldPolicy = LocalBridgeStore.shared.loadCallShieldPolicy() }
         }
     }
@@ -85,17 +88,11 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         selectedTab = .sms
     }
 
-    public var selectedDialSubID: Int32 = 1 {
-        didSet {
-            let chosen = sims.first(where: { $0.sub_id == selectedDialSubID }) ?? sims.first
-            updateOutgoingSimHint(
-                subID: chosen?.sub_id ?? selectedDialSubID,
-                simLabel: chosen?.displayLabel ?? "SIM\(selectedDialSubID)"
-            )
-        }
-    }
+    private(set) var simPreferences = SIMPreferences.load()
+    public private(set) var selectedDialSubID: Int32?
+    private var pendingHistorySubID: Int32?
     @ObservationIgnored private let simHintLock = NSLock()
-    @ObservationIgnored nonisolated(unsafe) private var cachedOutgoingSimHint: (subID: Int32, simLabel: String) = (1, "SIM1")
+    @ObservationIgnored nonisolated(unsafe) private var cachedOutgoingSimHint: (subID: Int32, simLabel: String)?
     public var activeCall: ActiveCallSession?
     public var recentCalls: [CallLogEntryWire] = []
     private let qualityQueue = DispatchQueue(label: "com.cellbridge.quality", qos: .utility)
@@ -173,7 +170,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         }
 
         callMgr.defaultOutgoingSimProvider = { [weak self] in
-            guard let self else { return (1, "SIM1") }
+            guard let self else { return nil }
             self.simHintLock.lock()
             defer { self.simHintLock.unlock() }
             return self.cachedOutgoingSimHint
@@ -264,6 +261,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         }
 
         self.callShieldPolicy = LocalBridgeStore.shared.loadCallShieldPolicy()
+        refreshDialSelection()
         reloadMessagesFromSQLite()
         reloadCallsFromSQLite()
     }
@@ -301,8 +299,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     public func reloadMessagesFromSQLite() {
         guard !isDemoMode else { return }
         self.allMessages = LocalBridgeStore.shared.loadAllMessages()
-        let unread = LocalBridgeStore.shared.unreadInboundCount()
-        UNUserNotificationCenter.current().setBadgeCount(unread) { _ in }
+        APNsPushManager.shared.refreshSMSBadge()
     }
 
     public func reloadCallsFromSQLite() {
@@ -494,7 +491,8 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             }
             return
         }
-        LocalBridgeStore.shared.markConversationRead(peerNumber: peerNumber)
+        let read = LocalBridgeStore.shared.markConversationRead(peerNumber: peerNumber)
+        APNsPushManager.shared.removeDeliveredSMS(read)
         reloadMessagesFromSQLite()
     }
 
@@ -514,7 +512,8 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             for index in allMessages.indices { allMessages[index].isRead = true }
             return
         }
-        LocalBridgeStore.shared.markAllInboundRead()
+        let read = LocalBridgeStore.shared.markAllInboundRead()
+        APNsPushManager.shared.removeDeliveredSMS(read)
         reloadMessagesFromSQLite()
     }
 
@@ -524,7 +523,8 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             allMessages.removeAll { $0.peerNumber == peerNumber }
             return
         }
-        LocalBridgeStore.shared.deleteConversation(peerNumber: peerNumber)
+        let removed = LocalBridgeStore.shared.deleteConversation(peerNumber: peerNumber)
+        APNsPushManager.shared.removeDeliveredSMS(removed)
         reloadMessagesFromSQLite()
     }
 
@@ -533,7 +533,8 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             allMessages.removeAll { $0.msgId == msgId }
             return
         }
-        LocalBridgeStore.shared.deleteMessage(msgId: msgId)
+        let removed = LocalBridgeStore.shared.deleteMessage(msgId: msgId)
+        APNsPushManager.shared.removeDeliveredSMS(removed)
         reloadMessagesFromSQLite()
     }
 
@@ -759,6 +760,8 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         signalingRttMs = nil
         activeServerNodeLabel = ""
         sims = []
+        pendingHistorySubID = nil
+        refreshDialSelection()
         battery = nil
         audioTelemetry = nil
         latestAlerts = []
@@ -766,11 +769,14 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
     public func resetAllCredentialsAndLocalHistory() {
         isDemoMode = false
+        simPreferences = SIMPreferences()
+        simPreferences.save()
         clearGatewayStatus()
         wsClient.stop()
         resetSMSNavigation()
         SharedKeychain.clearAllCredentials()
-        qualityQueue.sync { LocalBridgeStore.shared.clearAllLocalData() }
+        let removed = qualityQueue.sync { LocalBridgeStore.shared.clearAllLocalData() }
+        APNsPushManager.shared.removeDeliveredSMS(removed)
         callShieldPolicy = .defaultPolicy()
         unreadInterceptCount = 0
         serverConnected = false
@@ -781,18 +787,32 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
     // MARK: - User Actions
 
-    public func placeCall(to number: String, subID: Int32? = nil) {
-        let cleaned = number.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, !callUIManager.hasActiveCall else { return }
-        let chosenSub = subID ?? selectedDialSubID
-        let simMeta = sims.first(where: { $0.sub_id == chosenSub })
-        if !sims.isEmpty && simMeta == nil {
-            pairingBannerMessage = "所选 SIM 卡不可用，请重新选卡"
+    func selectDialLine(_ subID: Int32) {
+        guard let line = SMSRouting.lines(sims).first(where: { $0.id == subID }) else {
+            // Recents may request an unavailable line. Keep that intent visible
+            // without replacing a valid saved default or dialing a different SIM.
+            pendingHistorySubID = subID
+            refreshDialSelection()
             return
         }
-        let label = simMeta?.displayLabel ?? "SIM1"
-        updateOutgoingSimHint(subID: chosenSub, simLabel: label)
-        _ = callUIManager.startOutgoingCall(calleeNumber: cleaned, subID: chosenSub, simLabel: label)
+        rememberLine(.call, subID: subID, slot: line.slot)
+    }
+
+    func rememberLine(_ purpose: SIMPreferences.Purpose, subID: Int32, slot: Int?) {
+        if purpose == .call { pendingHistorySubID = nil }
+        simPreferences.select(purpose, subID: subID, slot: slot)
+        if !isDemoMode { simPreferences.save() }
+        refreshDialSelection()
+    }
+
+    public func placeCall(to number: String, subID: Int32? = nil) {
+        let cleaned = number.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isDemoMode, !cleaned.isEmpty, !callUIManager.hasActiveCall else { return }
+        guard let line = SMSRouting.lines(sims).first(where: { $0.id == (subID ?? selectedDialSubID) }) else {
+            pairingBannerMessage = sims.isEmpty ? "等待网关同步 SIM 卡" : "所选 SIM 卡不可用，请重新选卡"
+            return
+        }
+        _ = callUIManager.startOutgoingCall(calleeNumber: cleaned, subID: line.id, simLabel: line.displayLabel)
     }
 
     public func sendDTMF(_ digit: String) {
@@ -824,7 +844,8 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
                                     fromNotification: Bool = false) -> BridgeEnvelope? {
         let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let peer = SMSRouting.recipient(recipient), !text.isEmpty else { return nil }
-        let chosenSub = subID ?? selectedDialSubID
+        guard let chosenSub = simPreferences.smsID(requested: subID) ?? selectedDialSubID,
+              chosenSub >= 0 else { return nil }
         let line = SMSRouting.lines(sims).first { $0.id == chosenSub }
         // Never silently reroute an unavailable subscription to the first SIM.
         guard line != nil || (fromNotification && sims.isEmpty && subID != nil) else { return nil }
@@ -847,6 +868,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             ) else { return nil }
             reloadMessagesFromSQLite()
         }
+        rememberLine(.sms, subID: chosenSub, slot: slot >= 0 ? Int(slot) + 1 : nil)
         var env = BridgeEnvelope(type: "sms.outbound")
         env.sms_outbound = SmsOutboundWire(msg_id: msgID, sub_id: chosenSub, recipient: peer, body: text)
         return env
@@ -955,6 +977,8 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         Task { @MainActor [weak self] in
             // The UI's activeCall snapshot is updated asynchronously. Query the manager directly.
             guard let self, self.callUIManager.hasOutgoingCall(session.callID) else { return }
+            let line = SMSRouting.lines(self.sims).first { $0.id == session.subID }
+            self.rememberLine(.call, subID: session.subID, slot: line?.slot)
             self.wsClient.ensureConnectedNow()
             self.webRTCClient.createOffer(callID: session.callID) { [weak self] offerSDP in
                 Task { @MainActor [weak self] in
@@ -1108,7 +1132,8 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
                     let caller = freshMissed.remote_number ?? "未知号码"
                     let name = displayName(for: caller) ?? caller
                     let sim = freshMissed.sim_label ?? "SIM"
-                    pairingBannerMessage = "未接来电：[\(sim)] \(name)"
+                    let region = PhoneRegion.label(for: caller).map { " · \($0)" } ?? ""
+                    pairingBannerMessage = "未接来电：[\(sim)] \(name)\(region)"
                 }
             }
             if let shieldPol = snap.call_shield_policy {
@@ -1299,23 +1324,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
     private func applySimStatus(_ st: SimStatusSyncWire) {
         sims = st.sims ?? []
-        if !sims.contains(where: { $0.sub_id == selectedDialSubID }) {
-            let blockedAllSubs = Set(
-                (callShieldPolicy.sim_rules ?? [])
-                    .filter { $0.enabled == true && $0.block_all_incoming == true }
-                    .compactMap(\.sub_id)
-            )
-            if let preferred = sims.first(where: { !blockedAllSubs.contains($0.sub_id) }) {
-                selectedDialSubID = preferred.sub_id
-            } else if let firstSub = sims.first?.sub_id {
-                selectedDialSubID = firstSub
-            }
-        }
-        let chosenMeta = sims.first(where: { $0.sub_id == selectedDialSubID }) ?? sims.first
-        updateOutgoingSimHint(
-            subID: chosenMeta?.sub_id ?? selectedDialSubID,
-            simLabel: chosenMeta?.displayLabel ?? "SIM1"
-        )
+        refreshDialSelection()
         battery = st.battery
         audioTelemetry = st.audio
         gatewayModel = st.device_model ?? "Android 网关"
@@ -1324,9 +1333,26 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         basebandHealCount = st.baseband_heal_count ?? 0
     }
 
-    private func updateOutgoingSimHint(subID: Int32, simLabel: String) {
+    private func refreshDialSelection() {
+        let lines = SMSRouting.lines(sims)
+        let blocked = Set(
+            (callShieldPolicy.sim_rules ?? [])
+                .filter { $0.enabled == true && $0.block_all_incoming == true }
+                .compactMap(\.sub_id)
+        )
+        selectedDialSubID = pendingHistorySubID ?? simPreferences.dialID(lines: lines, blocked: blocked)
+        let line = lines.first { $0.id == selectedDialSubID }
+        let saved = simPreferences.dialChoice
         simHintLock.lock()
-        cachedOutgoingSimHint = (subID, simLabel)
+        if !isDemoMode, let line {
+            cachedOutgoingSimHint = (line.id, line.displayLabel)
+        } else if !isDemoMode, sims.isEmpty, let saved, saved.subID == selectedDialSubID {
+            // System redial may start before the first snapshot. Android checks
+            // this exact subscription ID and rejects it if no longer present.
+            cachedOutgoingSimHint = (saved.subID, saved.slot.map { "SIM\($0)" } ?? "SIM")
+        } else {
+            cachedOutgoingSimHint = nil
+        }
         simHintLock.unlock()
     }
 
@@ -1334,7 +1360,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         let ts = sms.timestamp_ms?.value ?? Int64(Date().timeIntervalSince1970 * 1000)
         let line = SMSRouting.lines(sims).first { $0.id == sms.sub_id }
         let slot = sms.slot_index ?? line?.slotIndex ?? 0
-        LocalBridgeStore.shared.upsertInboundSMS(
+        guard LocalBridgeStore.shared.upsertInboundSMS(
             msgId: sms.msg_id,
             subId: sms.sub_id ?? -1,
             slotIndex: slot,
@@ -1342,7 +1368,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             sender: sms.sender,
             body: sms.body,
             timestampMs: ts
-        )
+        ) else { return }
 
         // Send SMS ACK back to Server so SQLite marks message delivered to iOS
         var ack = BridgeEnvelope(type: "sms.ack")

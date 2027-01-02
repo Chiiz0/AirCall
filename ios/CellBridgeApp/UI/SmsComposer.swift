@@ -91,7 +91,7 @@ struct SMSComposer: View {
         .onChange(of: lines, initial: true) {
             if lines.isEmpty { choosingLine = false }
             if draft.subID == nil, !lines.isEmpty {
-                draft.subID = lines.first(where: { $0.id == state.selectedDialSubID })?.id ?? lines.first?.id
+                draft.subID = state.simPreferences.smsID() ?? state.selectedDialSubID
             }
         }
         .alert("短信未能加入发送队列", isPresented: $sendFailed) {
@@ -143,6 +143,7 @@ struct SMSComposer: View {
         let active = line.id == draft.subID
         return Button {
             draft.subID = line.id
+            state.rememberLine(.sms, subID: line.id, slot: line.slot)
             choosingLine = false
         } label: {
             HStack(spacing: 12) {
@@ -243,6 +244,25 @@ struct NewSmsComposeSheet: View {
         #endif
     }
 
+    @ViewBuilder private func recipientDetails(suggestions: [SMSThreadSummary]) -> some View {
+        if let number = SMSRouting.recipient(recipient) {
+            let peer = PhoneNumberNormalizer.normalize(number)
+            // An exact match already shows this information in the selectable row.
+            if !suggestions.contains(where: { $0.peerNumber == peer }) {
+                let name = state.displayName(for: number)
+                let region = PhoneRegion.label(for: number)
+                if name != nil || region != nil {
+                    SMSPeerMetadata(primary: name, region: region)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, height == .compact ? 4 : 8)
+                }
+            }
+        }
+    }
+
     private var composeForm: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -274,8 +294,9 @@ struct NewSmsComposeSheet: View {
                 .padding(.leading, 18)
                 .padding(.trailing, 6)
                 .padding(.vertical, height == .compact ? 0 : 4)
-                Divider()
                 let suggestions = editingRecipient ? self.suggestions : []
+                recipientDetails(suggestions: suggestions)
+                Divider()
                 if !suggestions.isEmpty {
                     List {
                         Section(recipient.isEmpty ? "最近会话" : "匹配的会话") {
@@ -284,10 +305,14 @@ struct NewSmsComposeSheet: View {
                                     HStack(spacing: 12) {
                                         SMSAvatar(name: thread.peerDisplayName, size: 38)
                                         VStack(alignment: .leading, spacing: 2) {
-                                            if let name = thread.peerDisplayName { Text(name).font(.headline) }
-                                            Text(thread.peerNumber)
+                                            Text(thread.peerDisplayName ?? thread.peerNumber)
+                                                .font(.headline)
+                                            SMSPeerMetadata(primary: thread.peerDisplayName == nil ? nil : thread.peerNumber,
+                                                            region: PhoneRegion.label(for: thread.peerNumber))
+                                                .font(.subheadline)
+                                                .foregroundStyle(.secondary)
                                         }
-                                        Spacer()
+                                        Spacer(minLength: 0)
                                     }
                                     .contentShape(Rectangle())
                                 }
@@ -298,9 +323,6 @@ struct NewSmsComposeSheet: View {
                     .listStyle(.plain)
                     .scrollDismissesKeyboard(.interactively)
                 } else {
-                    if let number = SMSRouting.recipient(recipient), let name = state.displayName(for: number) {
-                        Text(name).font(.subheadline).foregroundStyle(.secondary).padding(.top, 12)
-                    }
                     Color.clear.contentShape(Rectangle()).onTapGesture { editingBody = true }
                 }
                 SMSComposer(state: state, recipient: recipient, draft: $draft, focused: $editingBody) { number, subID in

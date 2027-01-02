@@ -224,6 +224,7 @@ private struct SMSThreadRow: View {
     }
 
     var body: some View {
+        let region = PhoneRegion.label(for: thread.peerNumber)
         VStack(alignment: .leading, spacing: 0) {
             Button(action: open) {
                 HStack(spacing: 0) {
@@ -257,6 +258,12 @@ private struct SMSThreadRow: View {
                                     .accessibilityHidden(true)
                             }
                         }
+                        if let region {
+                            SMSPeerMetadata(primary: thread.peerDisplayName == nil ? nil : thread.peerNumber,
+                                            region: region)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         if typeSize.isAccessibilitySize { dateLabel }
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
                             if draft != nil {
@@ -267,7 +274,8 @@ private struct SMSThreadRow: View {
                             }
                             Text(draft ?? thread.previewBody)
                                 .foregroundStyle(.secondary)
-                                .lineLimit(2, reservesSpace: !typeSize.isAccessibilitySize && preview.extractedOtp == nil)
+                                .lineLimit(2, reservesSpace: region == nil && !typeSize.isAccessibilitySize
+                                           && preview.extractedOtp == nil)
                         }
                         .font(.subheadline)
                     }
@@ -291,6 +299,24 @@ private struct SMSThreadRow: View {
             .font(.subheadline)
             .foregroundStyle(.secondary)
             .fixedSize()
+    }
+}
+
+/// The first line already shows either the contact or the number. Keep the
+/// remaining information together without repeating an unknown sender's number.
+struct SMSPeerMetadata: View {
+    let primary: String?
+    let region: String?
+
+    var body: some View {
+        let parts = [primary, region].compactMap { $0 }.filter { !$0.isEmpty }
+        if !parts.isEmpty {
+            let spoken = [primary, region.map { "号码归属地 \($0)" }].compactMap { $0 }
+            Text(parts.joined(separator: " · "))
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
+                .accessibilityLabel(spoken.joined(separator: "，"))
+        }
     }
 }
 

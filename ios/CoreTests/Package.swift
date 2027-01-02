@@ -14,6 +14,7 @@ let package = Package(
         .target(
             name: "CellBridgeCore",
             path: "Sources/CellBridgeCore",
+            resources: [.copy("PhoneRegions.idx")],
             linkerSettings: [
                 .linkedLibrary("sqlite3")
             ]

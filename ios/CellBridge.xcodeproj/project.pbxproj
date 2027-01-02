@@ -56,6 +56,12 @@
 		AA11BB22CC33DD44EE550001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE550002; };
 		CB18FA91D43E8E5B71C2DA20 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8D68D730C11AC60919428AC0; };
 		AA11BB22CC33DD44EE550003 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE550004; };
+		CB1200000000000000000003 /* PhoneRegion.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1200000000000000000000; };
+		CB1200000000000000000006 /* PhoneRegion.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1200000000000000000000; };
+		CB1200000000000000000004 /* PhoneRegions.idx in Resources */ = {isa = PBXBuildFile; fileRef = CB1200000000000000000001; };
+		CB1200000000000000000007 /* PhoneRegions.idx in Resources */ = {isa = PBXBuildFile; fileRef = CB1200000000000000000001; };
+		CB1200000000000000000005 /* PhoneRegions-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = CB1200000000000000000002; };
+		CB1200000000000000000008 /* PhoneRegions-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = CB1200000000000000000002; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -130,6 +136,9 @@
 		3000347B5C865CCDA14EDC38 /* libsqlite3.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = "libsqlite3.tbd"; path = "usr/lib/libsqlite3.tbd"; sourceTree = SDKROOT; };
 		2B80C119D6461AE332CBBBB5 /* CellBridgeApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CellBridgeApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		3ACC656D391A1CB7FE685AB3 /* NotificationServiceExt.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = NotificationServiceExt.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		CB1200000000000000000000 /* PhoneRegion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PhoneRegion.swift"; path = "CellBridgeApp/Shared/PhoneRegion.swift"; sourceTree = "<group>"; };
+		CB1200000000000000000001 /* PhoneRegions.idx */ = {isa = PBXFileReference; lastKnownFileType = file; name = "PhoneRegions.idx"; path = "CellBridgeApp/Resources/PhoneRegions.idx"; sourceTree = "<group>"; };
+		CB1200000000000000000002 /* PhoneRegions-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = "PhoneRegions-LICENSE.txt"; path = "CellBridgeApp/Resources/PhoneRegions-LICENSE.txt"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -195,6 +204,9 @@
 				BB55C0DE0000000000000107,
 				BB55C0DE0000000000000108,
 				BB55C0DE0000000000000109,
+				CB1200000000000000000002,
+				CB1200000000000000000001,
+				CB1200000000000000000000,
 				5C2A39BFBA89E7509E7FA1BB,
 				5AF28E5BDDB050E05EF4934B,
 				AA11BB22CC33DD44EE550004,
@@ -316,8 +328,8 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		48788FDBAB4F70C431AC7EDB = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (AA11BB22CC33DD44EE550001, CB18FA91D43E8E5B71C2DA20, ); runOnlyForDeploymentPostprocessing = 0; };
-		C9971DA2411EAF50F11E2237 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (AA11BB22CC33DD44EE550003, ); runOnlyForDeploymentPostprocessing = 0; };
+		48788FDBAB4F70C431AC7EDB = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (AA11BB22CC33DD44EE550001, CB1200000000000000000005, CB1200000000000000000004, CB18FA91D43E8E5B71C2DA20, ); runOnlyForDeploymentPostprocessing = 0; };
+		C9971DA2411EAF50F11E2237 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (AA11BB22CC33DD44EE550003, CB1200000000000000000008, CB1200000000000000000007, ); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -332,6 +344,7 @@
 				2A561E8A30CA869A6F2CFDA7,
 				F01FCE3EFE8D01283ADC014E,
 				5548A58041B57D52F6D0D8E4,
+				CB1200000000000000000003,
 				C0A7AC101122334455667788,
 				9A04D498982D0ED8EF2AF783,
 				A769230EB8A55ABDF3F5A6B1,
@@ -375,6 +388,7 @@
 				F2680A21038DD3E87B033666,
 				7F29E72F684050E84309FC41,
 				2B72D3F23ED01A7C044E845C,
+				CB1200000000000000000006,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

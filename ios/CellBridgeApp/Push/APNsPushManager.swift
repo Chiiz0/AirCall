@@ -7,8 +7,8 @@ import UserNotifications
 public final class APNsPushManager: NSObject, UNUserNotificationCenterDelegate {
     public static let shared = APNsPushManager()
 
-    public static let categoryOTP = "CELLBRIDGE_OTP_SMS"
-    public static let categoryPlainSMS = "CELLBRIDGE_PLAIN_SMS"
+    public static let categoryOTP = SMSNotification.otp
+    public static let categoryPlainSMS = SMSNotification.plain
     public static let actionCopyOTP = "COPY_OTP_ACTION"
     public static let actionQuickReply = "QUICK_REPLY_ACTION"
 
@@ -16,6 +16,8 @@ public final class APNsPushManager: NSObject, UNUserNotificationCenterDelegate {
     public var onForegroundNotificationArrived: (() -> Void)?
     public var onNotificationTappedForThread: ((_ peerNumber: String, _ subID: Int32?) -> Void)?
     public var onQuickReplySubmitted: ((_ recipient: String, _ subID: Int32, _ body: String) async -> Void)?
+    private var updatingBadge = false
+    private var needsBadgeRefresh = false
 
     private override init() {
         super.init()
@@ -56,6 +58,32 @@ public final class APNsPushManager: NSObject, UNUserNotificationCenterDelegate {
             guard granted else { return }
             DispatchQueue.main.async {
                 UIApplication.shared.registerForRemoteNotifications()
+                APNsPushManager.shared.refreshSMSBadge()
+            }
+        }
+    }
+
+    /// Serialize writes and recheck SQLite after each completion. An extension
+    /// can receive another SMS while a previous badge write is in flight.
+    func refreshSMSBadge() {
+        needsBadgeRefresh = true
+        guard !updatingBadge else { return }
+        updatingBadge = true
+        Task { @MainActor in
+            defer { updatingBadge = false }
+            while needsBadgeRefresh {
+                needsBadgeRefresh = false
+                guard let unread = LocalBridgeStore.shared.unreadInboundCountIfAvailable() else { return }
+                do {
+                    try await UNUserNotificationCenter.current().setBadgeCount(unread)
+                } catch {
+                    // Permission can still be pending at launch. A grant or the
+                    // next foreground refresh will retry with a fresh count.
+                    continue
+                }
+                if let latest = LocalBridgeStore.shared.unreadInboundCountIfAvailable(), latest != unread {
+                    needsBadgeRefresh = true
+                }
             }
         }
     }
@@ -63,6 +91,30 @@ public final class APNsPushManager: NSObject, UNUserNotificationCenterDelegate {
     public func didRegisterForRemoteNotifications(deviceToken: Data) {
         let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
         onAlertTokenUpdated?(hex)
+    }
+
+    /// Passing no IDs reconciles late alerts after the app returns to the foreground.
+    /// Only an explicit deletion lets us remove an alert without a matching database row.
+    func removeDeliveredSMS(_ messageIDs: Set<String>? = nil) {
+        guard messageIDs?.isEmpty != true else { return }
+        UNUserNotificationCenter.current().getDeliveredNotifications { notifications in
+            let identifiers = notifications.compactMap { notification -> String? in
+                let request = notification.request
+                let content = request.content
+                guard let id = SMSNotification.messageID(category: content.categoryIdentifier, userInfo: content.userInfo),
+                      messageIDs?.contains(id) != false else { return nil }
+                // Fetching delivered notifications is asynchronous. Respect a
+                // subsequent "mark unread" and keep alerts if the store is offline.
+                switch LocalBridgeStore.shared.inboundState(id) {
+                case .read, .deleted: return request.identifier
+                case .missing: return messageIDs == nil ? nil : request.identifier
+                case .unread, .unavailable: return nil
+                }
+            }
+            if !identifiers.isEmpty {
+                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: identifiers)
+            }
+        }
     }
 
     // MARK: - UNUserNotificationCenterDelegate
@@ -75,6 +127,15 @@ public final class APNsPushManager: NSObject, UNUserNotificationCenterDelegate {
         Task { @MainActor in
             APNsPushManager.shared.onForegroundNotificationArrived?()
         }
+        let content = notification.request.content
+        if let id = SMSNotification.messageID(category: content.categoryIdentifier, userInfo: content.userInfo) {
+            let state = LocalBridgeStore.shared.inboundState(id)
+            if state == .read || state == .deleted {
+                completionHandler([])
+                return
+            }
+        }
+        // Foreground delivery uses the current SQLite count via refreshSMSBadge().
         completionHandler([.banner, .list, .sound])
     }
 

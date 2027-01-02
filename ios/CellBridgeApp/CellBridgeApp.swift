@@ -11,6 +11,15 @@ public final class CellBridgeAppDelegate: NSObject, UIApplicationDelegate {
         if ProcessInfo.processInfo.environment["AIRCALL_DIAGNOSE_QUALITY"] == "1" {
             DispatchQueue.global(qos: .utility).async { LocalBridgeStore.shared.printRecentQuality() }
         }
+        // Compare the same relay receipt before/after reconnect without logging private data.
+        if let id = ProcessInfo.processInfo.environment["AIRCALL_DIAGNOSE_SMS"], UUID(uuidString: id) != nil {
+            for delay in [0, 4] {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(delay)) {
+                    let store = LocalBridgeStore.shared
+                    print("SMS check +\(delay)s inbound=\(store.inboundState(id)) unread=\(store.unreadInboundCount())")
+                }
+            }
+        }
         #endif
         return true
     }
@@ -46,6 +55,7 @@ public struct CellBridgeApp: App {
                         }
                         if !appState.isDemoMode {
                             appState.reloadMessagesFromSQLite()
+                            APNsPushManager.shared.removeDeliveredSMS()
                             appState.reloadCallsFromSQLite()
                             appState.wsClient.ensureConnectedNow()
                         }

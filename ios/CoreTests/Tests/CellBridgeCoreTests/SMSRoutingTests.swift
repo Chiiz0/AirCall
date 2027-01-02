@@ -4,6 +4,64 @@ import Testing
 
 @Suite("SMS addressing and line selection")
 struct SMSRoutingTests {
+    @Test("Calls and SMS share a first choice, then restore independent defaults across launches")
+    func rememberedLines() throws {
+        let suite = "CellBridgeTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var choices = SIMPreferences.load(from: defaults)
+        #expect(choices.dialChoice == nil)
+        #expect(choices.smsID() == nil)
+        choices.select(.call, subID: 42, slot: 2)
+        choices.save(to: defaults)
+        choices = SIMPreferences.load(from: defaults)
+        #expect(choices.dialChoice?.subID == 42)
+        #expect(choices.dialChoice?.slot == 2)
+        #expect(choices.smsID() == 42)
+
+        choices.select(.sms, subID: 42, slot: 2)
+        choices.select(.call, subID: 0, slot: 1)
+        choices.save(to: defaults)
+        let restored = SIMPreferences.load(from: defaults)
+        #expect(restored.dialChoice?.subID == 0)
+        #expect(restored.smsID() == 42)
+        SIMPreferences().save(to: defaults)
+        #expect(SIMPreferences.load(from: defaults) == SIMPreferences())
+    }
+
+    @Test("Partial snapshots, removed or moved SIMs never make the displayed slot a routing ID")
+    func changingGatewayLines() {
+        let first = SMSLine(id: 7, slot: 1, carrier: "A", phoneNumber: nil)
+        let second = SMSLine(id: 42, slot: 2, carrier: "B", phoneNumber: nil)
+        let replacement = SMSLine(id: 55, slot: 2, carrier: "C", phoneNumber: nil)
+        let moved = SMSLine(id: 42, slot: 1, carrier: "B", phoneNumber: nil)
+        var choices = SIMPreferences()
+        #expect(choices.dialID(lines: [], blocked: []) == nil)
+        #expect(choices.dialID(lines: [first, second], blocked: [7]) == 42)
+        choices.select(.sms, subID: 42, slot: 2)
+        for lines in [[], [first], [first, replacement], [second, first], [moved, replacement]] {
+            #expect(choices.dialID(lines: lines, blocked: [42]) == 42)
+            #expect(choices.smsID() == 42)
+        }
+        choices.select(.sms, subID: -1, slot: 1)
+        #expect(choices.dialChoice?.subID == 42)
+        choices.select(.call, subID: 7, slot: 1)
+        #expect(choices.dialID(lines: [first, replacement], blocked: []) == 7)
+        #expect(choices.smsID() == 42)
+    }
+
+    @Test("Draft and explicit SMS lines take precedence over preferences and thread history")
+    func replyLine() {
+        var choices = SIMPreferences()
+        #expect(choices.smsID(recent: 7) == 7)
+        choices.select(.sms, subID: 42, slot: 2)
+        #expect(choices.smsID(recent: 7) == 42)
+        #expect(choices.smsID(requested: 7, recent: 42) == 7)
+        #expect(choices.smsID(draft: 0, requested: 7, recent: 42) == 0)
+        choices.select(.sms, subID: 42, slot: nil)
+        #expect(choices.dialChoice?.slot == 2)
+    }
+
     @Test("A contact number keeps its international dialing prefix and short codes stay intact")
     func numbers() {
         #expect(SMSRouting.recipient(" 10086\n") == "10086")

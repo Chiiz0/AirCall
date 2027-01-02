@@ -126,6 +126,14 @@ public struct RootTabView: View {
                     .foregroundStyle(.white)
                     .lineLimit(1)
 
+                if let region = PhoneRegion.label(for: call.remoteNumber) {
+                    Text(region)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(1)
+                        .layoutPriority(-1)
+                }
+
                 Spacer(minLength: 0)
 
                 if call.isOnHold {
@@ -508,9 +516,18 @@ private struct ActiveCallOverlayView: View {
                     .frame(height: min(108, availableHeight * 0.24))
                     .accessibilityHidden(true)
             }
-            callStatusSubtitle
-                .font(.headline.monospacedDigit())
-                .foregroundStyle(.white.opacity(0.78))
+            HStack(spacing: 8) {
+                callStatusSubtitle
+                    .font(.headline.monospacedDigit())
+                if let region = PhoneRegion.label(for: call.remoteNumber) {
+                    Text(region)
+                        .font(.subheadline)
+                        .lineLimit(1)
+                        .layoutPriority(-1)
+                        .accessibilityLabel("号码归属地 \(region)")
+                }
+            }
+            .foregroundStyle(.white.opacity(0.78))
             Text(typing ? String(dtmfHistory.suffix(15)) : name ?? number)
                 .font(showKeypad ? .title : .largeTitle.weight(.semibold))
                 .multilineTextAlignment(.center)

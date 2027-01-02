@@ -15,7 +15,9 @@ public struct SmsChatDetailView: View {
         self.state = state
         self.target = target
         var initial = state.smsDrafts[target.peer] ?? SMSDraft()
-        initial.subID = initial.subID ?? target.subID ?? state.messages(for: target.peer).last?.subId
+        initial.subID = state.simPreferences.smsID(
+            draft: initial.subID, requested: target.subID, recent: state.messages(for: target.peer).last?.subId
+        )
         _draft = State(initialValue: initial)
     }
 
@@ -60,6 +62,7 @@ public struct SmsChatDetailView: View {
     @ToolbarContentBuilder private var contactTitle: some ToolbarContent {
         let title = ToolbarItem(placement: .principal) {
             let name = state.displayName(for: target.peer)
+            let region = PhoneRegion.label(for: target.peer)
             Menu {
                 Button("复制号码", systemImage: "doc.on.doc") {
                     UIPasteboard.general.string = target.peer
@@ -69,7 +72,9 @@ public struct SmsChatDetailView: View {
                     SMSAvatar(name: name, size: 32)
                     VStack(alignment: .leading, spacing: 0) {
                         Text(name ?? target.peer).font(.subheadline.weight(.semibold))
-                        if name != nil { Text(target.peer).font(.caption2).foregroundStyle(.secondary) }
+                        SMSPeerMetadata(primary: name == nil ? nil : target.peer, region: region)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)

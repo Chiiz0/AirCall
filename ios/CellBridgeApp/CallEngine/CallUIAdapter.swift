@@ -67,6 +67,7 @@ public protocol CallUIAdapter: AnyObject, Sendable {
         displayName: String,
         completion: @escaping @Sendable ((any Error)?) -> Void
     )
+    func updateDisplayName(uuid: UUID, number: String, displayName: String)
     func reportOutgoingCallConnecting(uuid: UUID)
     func reportOutgoingCallConnected(uuid: UUID)
     func reportRemoteCallEnded(uuid: UUID, isCancelledBeforeAnswer: Bool)

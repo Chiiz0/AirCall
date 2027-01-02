@@ -268,7 +268,7 @@ public struct DualSimDialerView: View {
             onSelect: { selectedNumber, subID in
                 DialerFeedbackEngine.shared.playSelectionTick()
                 dialedNumber = selectedNumber
-                if let subID { state.selectedDialSubID = subID }
+                if let subID { state.selectDialLine(subID) }
                 showHistorySheet = false
             },
             onOpenSms: { selectedNumber, subID in
@@ -363,19 +363,14 @@ public struct DualSimDialerView: View {
 
             layout {
                 if state.sims.isEmpty {
-                    ForEach([Int32(1), Int32(2)], id: \.self) { fallbackSub in
+                    ForEach(1...2, id: \.self) { slot in
                         compactSimPill(
-                            slotNumber: Int(fallbackSub),
+                            slotNumber: slot,
                             carrierTitle: "待同步",
                             signal: .unknown,
-                            selected: state.selectedDialSubID == fallbackSub
-                        ) {
-                            guard state.selectedDialSubID != fallbackSub else { return }
-                            DialerFeedbackEngine.shared.playSelectionTick()
-                            withAnimation(.snappy(duration: 0.2)) {
-                                state.selectedDialSubID = fallbackSub
-                            }
-                        }
+                            selected: state.simPreferences.dialChoice?.slot == slot
+                        ) {}
+                        .disabled(true)
                     }
                 } else {
                     ForEach(Array(state.sims.enumerated()), id: \.element.id) { idx, sim in
@@ -389,17 +384,22 @@ public struct DualSimDialerView: View {
                             signal: sim.signal,
                             selected: state.selectedDialSubID == sim.sub_id
                         ) {
-                            guard state.selectedDialSubID != sim.sub_id else { return }
                             DialerFeedbackEngine.shared.playSelectionTick()
                             withAnimation(.snappy(duration: 0.2)) {
-                                state.selectedDialSubID = sim.sub_id
+                                state.selectDialLine(sim.sub_id)
                             }
                         }
+                        .disabled(sim.sub_id < 0)
                     }
                 }
             }
             .padding(4)
             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 26))
+            if !state.sims.isEmpty, !state.sims.contains(where: { $0.sub_id == state.selectedDialSubID }) {
+                Text("原 SIM 卡不可用，请重新选卡")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(.horizontal, 12)
     }
@@ -482,7 +482,7 @@ public struct DualSimDialerView: View {
                 }
 
             // Reserve the suggestion row so typing never moves the keys.
-            Group {
+            HStack(spacing: 8) {
                 if !dialedNumber.isEmpty, let exactName = state.displayName(for: dialedNumber) {
                     HStack(spacing: 5) {
                         Image(systemName: "person.crop.circle.fill")
@@ -513,9 +513,15 @@ public struct DualSimDialerView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                } else {
-                    Text(" ")
+                }
+                if !dialedNumber.isEmpty, let region = PhoneRegion.label(for: dialedNumber) {
+                    Text(region)
                         .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .layoutPriority(-1)
+                        .accessibilityLabel("号码归属地 \(region)")
                 }
             }
             .frame(minHeight: 44)
