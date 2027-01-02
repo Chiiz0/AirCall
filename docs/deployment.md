@@ -6,7 +6,7 @@
 
 ## 1. 服务器与防火墙要求
 
-AirCall 服务端为纯 Go 静态编译二进制，资源占用极低（空闲内存 `< 30 MB`，1 核 512 MB 内存的轻量云主机或家庭软路由即可满载运行）。
+AirCall 服务端可部署在云服务器或家庭主机上。两台手机都需要能访问中继，家庭宽带用户还需确认公网地址和端口转发。
 
 请在云厂商安全组与系统防火墙（`ufw` / `nftables` / `iptables`）放行以下端口：
 
@@ -23,23 +23,21 @@ AirCall 服务端为纯 Go 静态编译二进制，资源占用极低（空闲�
 
 ## 2. 单节点部署方式
 
-### 2.1 Docker Compose 零配置部署（推荐）
+### 2.1 用 Docker Compose 从源码启动
 
-仓库根目录提供了开箱即用的 [`docker-compose.yml`](../docker-compose.yml)：
+将示例 IP 换成服务器公网 IPv4。仓库中的 [Compose 配置](../docker-compose.yml) 会将证书、配对状态和历史记录保存在 `cellbridge_data` 卷中。
 
 ```bash
 git clone https://github.com/Chiiz0/AirCall.git
 cd AirCall
-
-# 启动服务（首次启动自动在 cellbridge_data 卷生成全套 PKI 证书与端到端加密密钥）
-CELLBRIDGE_PUBLIC_IP=203.0.113.10 \
-CELLBRIDGE_PUBLIC_HOST=bridge.example.com \
-CELLBRIDGE_PUSH_RELAY_URL=https://push.cellbridge.app \
-docker compose up -d
-
-# 查看自动生成的 24 小时初始配对码与终端二维码
-docker compose logs cellbridge-server
+export CELLBRIDGE_PUBLIC_IP=203.0.113.10
+docker compose up -d --build
+docker compose logs --no-log-prefix cellbridge-server
 ```
+
+首次启动时，日志中的配对码有效期为 24 小时，安卓与 iPhone 各可使用一次。请妥善保管二维码、链接和日志。补发配对码可运行 `docker compose exec cellbridge-server /usr/local/bin/cellbridge-server enroll`，默认有效期为 30 分钟。
+
+建议把 `CELLBRIDGE_PUBLIC_IP` 写入仓库根目录的本地 `.env`。如有域名，另设 `CELLBRIDGE_PUBLIC_HOST=bridge.example.com` 并替换为已解析的域名。锁屏来电和短信推送需另行完成[第 6 节](#6-苹果推送服务配置二选一)的配置。
 
 ### 2.2 Linux 一键安装脚本
 
@@ -55,7 +53,6 @@ curl -fsSL https://raw.githubusercontent.com/Chiiz0/AirCall/main/server/deploy/i
 curl -fsSL https://raw.githubusercontent.com/Chiiz0/AirCall/main/server/deploy/install.sh \
   | sudo CELLBRIDGE_INSTALL_DIR=/opt/cellbridge \
          CELLBRIDGE_PUBLIC_HOST=bridge.example.com \
-         CELLBRIDGE_PUSH_RELAY_URL=https://push.cellbridge.app \
          bash
 ```
 
@@ -76,7 +73,6 @@ sudo install -m 0755 cellbridge-server-linux-amd64 /usr/local/bin/cellbridge-ser
 sudo tee /opt/cellbridge/.env >/dev/null <<'EOF'
 CELLBRIDGE_PUBLIC_IP=203.0.113.10
 CELLBRIDGE_PUBLIC_HOST=bridge.example.com
-CELLBRIDGE_PUSH_RELAY_URL=https://push.cellbridge.app
 EOF
 sudo chmod 0600 /opt/cellbridge/.env
 sudo chown cellbridge:cellbridge /opt/cellbridge/.env
@@ -177,14 +173,13 @@ shred -u cluster-bundle.json 2>/dev/null || rm -f cluster-bundle.json
   CELLBRIDGE_PUBLIC_HOST=global.example.com
   CELLBRIDGE_ALT_PUBLIC_HOST=cn.example.com:8443
   CELLBRIDGE_PEER_URL=wss://cn.example.com:8443/ws/peer
-  CELLBRIDGE_PUSH_RELAY_URL=https://push.cellbridge.app
   ```
   > 任一节点配置 `CELLBRIDGE_PEER_URL` 即可发起连接。两端互指时会自动去重。国际节点配置 `CELLBRIDGE_PUSH_RELAY_URL` 或 `.p8` 直连后，国内节点可委托它发送来电与短信的 APNs 推送。
 
 ### 步骤 4　签发双节点配对码并在 iPhone 上选择连接方式
 
 ```bash
-docker exec cellbridge-server cellbridge-server enroll \
+docker exec cellbridge-server /usr/local/bin/cellbridge-server enroll \
   --data-dir /data \
   --host cn.example.com \
   --alt-host global.example.com:8443
@@ -222,12 +217,18 @@ cellbridge-server devices unrevoke <device_id> --data-dir /data
 
 ## 6. 苹果推送服务配置（二选一）
 
-### 模式 A：接入无状态零知识盲推送网关（普通用户推荐）
-只需在 `cellbridge-server` 设置环境变量：
+单节点默认关闭推送。在中继的 `/healthz` 响应中查看 `push_mode`。未配置时为 `disabled`，直连为 `direct_p8`，使用推送中继为 `zero_knowledge_relay`。该字段只反映配置状态，实际送达需在配对的 iPhone 上锁屏验证。
+
+### 模式 A　使用兼容的推送中继
+
+确认服务方能为你的应用签名、Bundle ID 和 APNs 环境发送推送。将示例地址替换成实际服务地址，写入 `.env` 后重新运行 `docker compose up -d --build`。
+
 ```env
-CELLBRIDGE_PUSH_RELAY_URL=https://push.cellbridge.app
+CELLBRIDGE_PUSH_RELAY_URL=https://push.example.com
 ```
-若你运营自己的团队内部 App Store / TestFlight 分发，也可在任意具备 Apple 网络连通性的主机上独立启动官方同款无状态盲转发网关：
+
+如需为团队自行部署推送服务，在可连接 APNs 的主机上用自己的密钥和主应用 Bundle ID 启动转发进程，并为外部访问配置 HTTPS。
+
 ```bash
 cellbridge-server push-relay \
   --listen :8444 \
@@ -239,14 +240,28 @@ cellbridge-server push-relay \
   --rate-per-token 20
 ```
 
-### 模式 B：自备 Apple Developer `.p8` 密钥直连 APNs（自编译 Xcode 用户）
-若你使用自己的 Apple Developer 账号修改了 Bundle ID 并通过 Xcode / TestFlight 自签安装 iOS 端，可直接在 `cellbridge-server` 配置直连（无需 `push-relay`）：
-```env
-CELLBRIDGE_APNS_P8_PATH=/data/AuthKey_XXXXXXXXXX.p8
-CELLBRIDGE_APNS_KEY_ID=XXXXXXXXXX
-CELLBRIDGE_APNS_TEAM_ID=YYYYYYYYYY
-CELLBRIDGE_APNS_BUNDLE_ID=com.yourname.aircall
-# 若通过 Xcode Debug 直接连线安装到真机，客户端会自动上报 sandbox 环境，服务端也会自动匹配 Sandbox/Production APNs 端点
+### 模式 B　使用自己的 Apple Developer 密钥直连 APNs
+
+将下方的文件路径、Key ID、Team ID 和主应用 Bundle ID 替换为自己的值。密钥放在仓库外，仅授权服务进程读取。使用二进制或 systemd 运行时，直接给服务设置这四个环境变量，`CELLBRIDGE_APNS_P8_PATH` 指向主机上的密钥文件。
+
+使用仓库中的 Docker Compose 时，需将密钥挂载到容器内，并显式传入环境变量。确认容器用户（默认 UID 65532）可读取密钥。在仓库根目录新建 `compose.apns.yaml`。
+
+```yaml
+services:
+  cellbridge-server:
+    environment:
+      CELLBRIDGE_APNS_P8_PATH: /run/secrets/apns.p8
+      CELLBRIDGE_APNS_KEY_ID: "XXXXXXXXXX"
+      CELLBRIDGE_APNS_TEAM_ID: "YYYYYYYYYY"
+      CELLBRIDGE_APNS_BUNDLE_ID: com.yourname.aircall
+    volumes:
+      - /etc/aircall/AuthKey_XXXXXXXXXX.p8:/run/secrets/apns.p8:ro
+```
+
+确认已设置 `CELLBRIDGE_PUBLIC_IP` 并清空 `CELLBRIDGE_PUSH_RELAY_URL`。之后每次重建容器时都带上这两个配置文件。
+
+```bash
+docker compose -f docker-compose.yml -f compose.apns.yaml up -d --build
 ```
 
 ---
@@ -288,7 +303,7 @@ CELLBRIDGE_APNS_BUNDLE_ID=com.yourname.aircall
 | `CELLBRIDGE_REQUIRE_ANDROID_MTLS` | `--require-android-mtls` | 启用 TLS+CA 时默认 `true` | 是否强制安卓端出示 mTLS 客户端证书 |
 | `CELLBRIDGE_INSECURE_WS` | `--insecure-ws` | `false` | 允许明文 WS（仅限 WireGuard / Tailscale 隧道内使用） |
 | `CELLBRIDGE_TRUSTED_PROXIES` | `--trusted-proxies` | 空 | 逗号分隔的可信反向代理 IP/CIDR（用于读取真实客户端 IP 限流） |
-| `CELLBRIDGE_PUSH_RELAY_URL` | `--push-relay-url` | 空 | 零知识盲转发推送网关 URL（如 `https://push.cellbridge.app`） |
+| `CELLBRIDGE_PUSH_RELAY_URL` | `--push-relay-url` | 空 | 零知识盲转发推送网关 URL（如 `https://push.example.com`） |
 | `CELLBRIDGE_SMS_AES_KEY_B64` | `--sms-aes-key-b64` | 自动生成 | Base64 编码的 32 字节 `AES-256-GCM` 端到端推送密钥 |
 | `CELLBRIDGE_APNS_P8_PATH` | `--apns-p8` | 空 | 直连模式下的 Apple APNs `.p8` 私钥路径 |
 | `CELLBRIDGE_APNS_KEY_ID` | `--apns-key-id` | 空 | Apple 10 位 APNs Key ID |
