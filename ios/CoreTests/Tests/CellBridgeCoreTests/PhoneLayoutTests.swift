@@ -4,6 +4,29 @@ import Testing
 
 @Suite("Adaptive phone layout")
 struct PhoneLayoutTests {
+    @Test("Adding the region leaves the caller on the first line")
+    func callerAndRegion() {
+        let number = "139 1234 5678"
+        let initial = CallerIdentity(number: number, name: nil)
+        #expect(initial.systemDisplayName == number)
+        let caller = CallerIdentity(number: number, name: "+86 13912345678", region: PhoneRegion.label(for: number))
+        #expect(caller.title == number)
+        #expect(caller.name == nil)
+        #expect(caller.region == "江苏 常州")
+        #expect(caller.systemDisplayName == "139 1234 5678\n江苏 常州")
+    }
+
+    @Test("Contact names cannot displace the region or add extra lines")
+    func callerContact() {
+        let caller = CallerIdentity(number: "02155550103", name: " 林夏\r\n公司 ", region: " 上海\n")
+        #expect(caller.title == "林夏 公司")
+        #expect(caller.systemDisplayName == "林夏 公司 · 02155550103\n上海")
+        let service = CallerIdentity(number: "10086", name: " \n", region: PhoneRegion.label(for: "10086"))
+        #expect(service.region == nil)
+        #expect(service.systemDisplayName == "10086")
+        #expect(CallerIdentity(number: "10086", name: "客服", region: "  ").systemDisplayName == "客服 · 10086")
+    }
+
     @Test("The call button moves clear of the tab bar in short landscape panes")
     func shortLandscape() {
         let pane = CGSize(width: 667, height: 240)

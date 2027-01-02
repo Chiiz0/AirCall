@@ -69,6 +69,7 @@ public struct RootTabView: View {
                     }
                 )
                 .id(call.uuid)
+                .preferredColorScheme(.dark)
                 .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
                 .zIndex(10)
             }
@@ -103,9 +104,7 @@ public struct RootTabView: View {
 
     private func minimizedCallStatusBar(call: ActiveCallSession) -> some View {
         let simInfo = CallLineDisplay(subID: call.subID, label: call.simLabel, sims: state.sims)
-        let title = call.remoteDisplayName
-            ?? state.displayName(for: call.remoteNumber)
-            ?? DualSimDialerView.formatDialedDisplay(call.remoteNumber)
+        let identity = call.identity(in: state)
 
         return Button {
             DialerFeedbackEngine.shared.playSelectionTick()
@@ -121,18 +120,19 @@ public struct RootTabView: View {
                 SIMSlotBadge(slot: simInfo.slotNumber)
                     .environment(\.colorScheme, .dark)
 
-                Text(title)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-
-                if let region = PhoneRegion.label(for: call.remoteNumber) {
-                    Text(region)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.85))
-                        .lineLimit(1)
-                        .layoutPriority(-1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(identity.title)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.white)
+                    if let region = identity.region {
+                        Text(region)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.85))
+                            .accessibilityLabel("号码归属地 \(region)")
+                    }
                 }
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
 
                 Spacer(minLength: 0)
 
@@ -148,7 +148,7 @@ public struct RootTabView: View {
                             .foregroundStyle(.white)
                     }
                 } else {
-                    Text(call.state == .alerting ? "振铃中…" : "正在呼叫…")
+                    Text(!call.isOutgoing ? "来电" : call.state == .alerting ? "振铃中…" : "正在呼叫…")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.92))
                 }
@@ -300,6 +300,16 @@ private struct StatusPlacement: ViewModifier {
 }
 
 // MARK: - Native iOS In-Call Fullscreen Experience
+
+private extension ActiveCallSession {
+    @MainActor func identity(in state: BridgeAppState) -> CallerIdentity {
+        CallerIdentity(
+            number: remoteNumber.count <= 6 ? remoteNumber : DualSimDialerView.formatDialedDisplay(remoteNumber),
+            name: remoteDisplayName ?? state.displayName(for: remoteNumber),
+            region: PhoneRegion.label(for: remoteNumber)
+        )
+    }
+}
 
 private struct ActiveCallOverlayView: View {
     @Bindable var state: BridgeAppState
@@ -503,8 +513,7 @@ private struct ActiveCallOverlayView: View {
     }
 
     private func callerIdentityHeader(availableHeight: CGFloat) -> some View {
-        let name = call.remoteDisplayName ?? state.displayName(for: call.remoteNumber)
-        let number = DualSimDialerView.formatDialedDisplay(call.remoteNumber)
+        let identity = call.identity(in: state)
         let typing = showKeypad && !dtmfHistory.isEmpty
         return VStack(spacing: 7) {
             if availableHeight >= 320 && !showKeypad {
@@ -516,29 +525,28 @@ private struct ActiveCallOverlayView: View {
                     .frame(height: min(108, availableHeight * 0.24))
                     .accessibilityHidden(true)
             }
-            HStack(spacing: 8) {
-                callStatusSubtitle
-                    .font(.headline.monospacedDigit())
-                if let region = PhoneRegion.label(for: call.remoteNumber) {
-                    Text(region)
-                        .font(.subheadline)
-                        .lineLimit(1)
-                        .layoutPriority(-1)
-                        .accessibilityLabel("号码归属地 \(region)")
-                }
-            }
-            .foregroundStyle(.white.opacity(0.78))
-            Text(typing ? String(dtmfHistory.suffix(15)) : name ?? number)
+            callStatusSubtitle
+                .font(.headline.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.78))
+            Text(typing ? String(dtmfHistory.suffix(15)) : identity.title)
                 .font(showKeypad ? .title : .largeTitle.weight(.semibold))
                 .multilineTextAlignment(.center)
-                .lineLimit(showKeypad ? 1 : 2)
+                .lineLimit(showKeypad || identity.name == nil ? 1 : 2)
                 .minimumScaleFactor(0.62)
-            if name != nil && !showKeypad {
-                Text(number)
+            if identity.name != nil && !showKeypad && !identity.number.isEmpty {
+                Text(identity.number)
                     .font(.body)
                     .foregroundStyle(.white.opacity(0.7))
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
+            }
+            if !typing, let region = identity.region {
+                Text(region)
+                    .font(.body)
+                    .foregroundStyle(.white.opacity(0.78))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .accessibilityLabel("号码归属地 \(region)")
             }
         }
         .padding(.horizontal, 16)

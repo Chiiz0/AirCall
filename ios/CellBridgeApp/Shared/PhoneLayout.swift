@@ -1,5 +1,40 @@
 import Foundation
 
+/// Presentation only. The system phone handle always keeps the original number.
+struct CallerIdentity {
+    let number: String
+    let name: String?
+    let region: String?
+
+    init(number: String, name: String?, region: String? = nil) {
+        let number = Self.singleLine(number)
+        self.number = number
+        self.name = name.map(Self.singleLine).flatMap { candidate in
+            guard !candidate.isEmpty, candidate != number else { return nil }
+            if candidate.allSatisfy({ $0.isNumber || "+-() ".contains($0) }),
+               PhoneNumberNormalizer.normalize(candidate) == PhoneNumberNormalizer.normalize(number) {
+                return nil
+            }
+            return candidate
+        }
+        self.region = region.map(Self.singleLine).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    var title: String { name ?? number }
+
+    /// CallKit and LiveCommunicationKit expose a single display name. The OS
+    /// decides whether to honor the line break on each presentation surface.
+    var systemDisplayName: String {
+        let firstLine = name.map { number.isEmpty ? $0 : "\($0) · \(number)" } ?? number
+        guard let region, !firstLine.isEmpty else { return firstLine }
+        return "\(firstLine)\n\(region)"
+    }
+
+    private static func singleLine(_ value: String) -> String {
+        value.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+}
+
 /// All sizes are local to a keypad pane, after the system bars and any split.
 struct KeypadMetrics {
     let wide: Bool

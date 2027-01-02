@@ -108,25 +108,21 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         oldAdapter.invalidate()
     }
 
-    private static func systemTitle(number: String, name: String?) -> String {
-        guard let name, !name.isEmpty, name != number else { return number }
-        return "\(name) · \(number)"
-    }
-
     /// Run only after the system has accepted the call. Even the first load of
     /// the offline index must never delay a PushKit report or its completion.
     private func appendRegion(for session: ActiveCallSession, on target: any CallUIAdapter) {
         let number = session.remoteNumber
-        let title = Self.systemTitle(number: number, name: session.remoteDisplayName)
+        let name = session.remoteDisplayName
         let uuid = session.uuid
         let callID = session.callID
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let region = PhoneRegion.label(for: number) else { return }
+            let title = CallerIdentity(number: number, name: name, region: region).systemDisplayName
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.lock.withLock({
                     self.adapter === target && self.sessionsByUUID[uuid]?.callID == callID
                 }) else { return }
-                target.updateDisplayName(uuid: uuid, number: number, displayName: "\(title) · \(region)")
+                target.updateDisplayName(uuid: uuid, number: number, displayName: title)
             }
         }
     }
@@ -147,7 +143,7 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         let resolvedName = (callerName?.isEmpty == false)
             ? callerName
             : ContactResolver.shared.displayName(for: callerNumber)
-        let displayTitle = Self.systemTitle(number: callerNumber, name: resolvedName)
+        let displayTitle = CallerIdentity(number: callerNumber, name: resolvedName).systemDisplayName
 
         lock.lock()
         pruneEndedLocked()
@@ -273,8 +269,9 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         notifySessionLocked()
         lock.unlock()
 
-        let title = Self.systemTitle(number: calleeNumber, name: resolvedName)
-        let displayTitle = PhoneRegion.label(for: calleeNumber).map { "\(title) · \($0)" } ?? title
+        let displayTitle = CallerIdentity(
+            number: calleeNumber, name: resolvedName, region: PhoneRegion.label(for: calleeNumber)
+        ).systemDisplayName
         currentAdapter.startOutgoingCall(
             uuid: uuid,
             calleeNumber: calleeNumber,
