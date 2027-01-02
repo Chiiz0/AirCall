@@ -190,6 +190,34 @@ private struct AdaptiveTabBar: ViewModifier {
 }
 #endif
 
+extension View {
+    /// On tall windows the sidebar overlays the destination. On wide windows
+    /// keep both columns in place as the user moves between rows.
+    func adaptiveColumns<Selection: Equatable>(
+        _ visibility: Binding<NavigationSplitViewVisibility>, selection: Selection?
+    ) -> some View {
+        navigationSplitViewStyle(.balanced)
+            .modifier(SplitColumns(visibility: visibility, selection: selection))
+    }
+}
+
+private struct SplitColumns<Selection: Equatable>: ViewModifier {
+    @Binding var visibility: NavigationSplitViewVisibility
+    let selection: Selection?
+    @State private var tall = false
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: Bool.self) { $0.size.height > $0.size.width } action: { isTall in
+                tall = isTall
+                visibility = isTall && selection != nil ? .automatic : .all
+            }
+            .onChange(of: selection) { _, destination in
+                visibility = tall && destination != nil ? .automatic : .all
+            }
+    }
+}
+
 struct AirCallBanner: View {
     let message: String
 

@@ -253,10 +253,7 @@ public struct GatewaySettingsView: View {
         } detail: {
             detail
         }
-        .navigationSplitViewStyle(.balanced)
-        .onChange(of: selection) { _, destination in
-            columns = destination == nil ? .all : .automatic
-        }
+        .adaptiveColumns($columns, selection: selection)
         .onChange(of: hasGateway) { _, paired in
             if !paired && selection != .advanced { selection = nil }
         }

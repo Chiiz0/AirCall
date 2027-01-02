@@ -89,10 +89,7 @@ public struct CallShieldView: View {
                 })?.id ?? 0)
             }
         }
-        .navigationSplitViewStyle(.balanced)
-        .onChange(of: selection) { _, destination in
-            columns = destination == nil ? .all : .automatic
-        }
+        .adaptiveColumns($columns, selection: selection)
         .onChange(of: filter) {
             if case .intercept = selection { selection = nil }
         }

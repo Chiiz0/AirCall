@@ -45,17 +45,14 @@ public struct SmsConversationsView: View {
                 }
             }
         }
-        .navigationSplitViewStyle(.balanced)
+        .adaptiveColumns($columns, selection: selection)
         .sheet(isPresented: $composing, onDismiss: openPendingThread) {
             NewSmsComposeSheet(state: state) { number, subID in
                 state.openSMS(to: number, subID: subID)
             }
         }
         .onChange(of: compactColumn) {
-            if compactColumn == .sidebar, width == .compact {
-                selection = nil
-                columns = .all
-            }
+            if compactColumn == .sidebar, width == .compact { selection = nil }
         }
         // App activation, notifications and the socket already refresh the store.
         // Switching tabs or folding must not reread the inbox on the main thread.
@@ -149,14 +146,12 @@ public struct SmsConversationsView: View {
 
     private func open(_ target: SMSDestination) {
         selection = target
-        columns = .automatic
         compactColumn = .detail
     }
 
     private func closeIfSelected(_ thread: SMSThreadSummary) {
         if selection?.peer == thread.peerNumber {
             selection = nil
-            columns = .all
             compactColumn = .sidebar
         }
     }
