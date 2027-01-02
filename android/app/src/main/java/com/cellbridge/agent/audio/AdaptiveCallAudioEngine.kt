@@ -60,11 +60,13 @@ class AdaptiveCallAudioEngine(private val context: Context) {
 
     private val phase0Active = AtomicBoolean(false)
     @Volatile private var phase = CellularPhase.ENDED
+    @Volatile private var incoming = false
     @Volatile private var routes = CallRouteHealth()
     val callPhase: String get() = phase.wire
     val isCellularConnected: Boolean get() = phase.canSend
     val routeSwitches: Int get() = routes.switches
     val routeSwitchMaxMs: Int get() = routes.maxMs
+    internal val lastRouteDecision: RouteDecision? get() = routes.lastDecision
     private val totalFramesDelivered = AtomicLong(0L)
     private val health = DownlinkHealth()
     private val ringbackRoute = TelecomRingbackRoute(context)
@@ -112,6 +114,7 @@ class AdaptiveCallAudioEngine(private val context: Context) {
     }
 
     fun notifyIncomingRinging() {
+        incoming = true
         phase = CellularPhase.RINGING
     }
 
@@ -314,6 +317,8 @@ class AdaptiveCallAudioEngine(private val context: Context) {
         auto: Boolean, sessionRoutes: CallRouteHealth
     ) {
         watchdogJob?.cancel()
+        val protectStartup = CallRoutePolicy.protectIncomingRx(DeviceProfile.model, auto, incoming, phase) &&
+            initial.strategyName == GatewayConfig.STRATEGY_CALL_REDIRECT
         watchdogJob = scope.launch {
             var current = initial
             val recovery = RedirectRecovery()
@@ -336,24 +341,49 @@ class AdaptiveCallAudioEngine(private val context: Context) {
                     lastCount = countNow
                 }
 
-                val readStalled = current.consecutiveReadErrors >= 25 || stalledPolls >= 5 // >= 2.5s zero reads
+                val guarded = protectStartup && current === initial && isCellularConnected
+                val missingRx = guarded && current.missingDownlink
+                val readErrors = current.consecutiveReadErrors >= 25
+                val readStalled = readErrors || stalledPolls >= 5 || missingRx
                 val earlyDirect = DownlinkHealth.needsEarlyDirectRoute(
                     DeviceProfile.model, auto, phase == CellularPhase.RINGING,
                     alertingSilentFrames.get(), hasEarlyMedia.get()
                 )
+                val txFailed = isCellularConnected && current.uplinkFailed
+                val routed = isCellularConnected && current.isRoutedToTelephony
+                val silenced = if (guarded) current.clientSilenced else null
+                val quiet = health.quietCount()
+                fun record(action: RouteDecision.Action) {
+                    sessionRoutes.lastDecision = RouteDecision(action, quiet, routed, silenced)
+                }
                 val action = when {
-                    earlyDirect || (isCellularConnected && current.uplinkFailed) -> DownlinkHealth.Recovery.FALLBACK
-                    isCellularConnected && !readStalled -> health.recovery(
-                        current.isRoutedToTelephony, preferDirect = auto && DeviceProfile.model.equals("PHB110", true)
+                    earlyDirect || txFailed || readStalled -> DownlinkHealth.Recovery.FALLBACK
+                    guarded -> health.incomingRecovery(routed, silenced)
+                    isCellularConnected -> health.recovery(
+                        routed, preferDirect = auto && DeviceProfile.model.equals("PHB110", true)
                     )
                     else -> DownlinkHealth.Recovery.NONE
                 }
-                if (action == DownlinkHealth.Recovery.REOPEN_RX || action == DownlinkHealth.Recovery.DIRECT_RX) {
-                    Log.w(TAG, "No connected RX signal: $action (${current.routedSummary})")
-                    current.reopenDownlink(direct = auto && action == DownlinkHealth.Recovery.DIRECT_RX)
+                if (action == DownlinkHealth.Recovery.WAIT_FOR_SPEECH) {
+                    if (sessionRoutes.lastDecision == null) record(RouteDecision.Action.WAIT_SPEECH)
                     continue
                 }
-                if (auto && (readStalled || action == DownlinkHealth.Recovery.FALLBACK)) {
+                if (action == DownlinkHealth.Recovery.REOPEN_RX || action == DownlinkHealth.Recovery.DIRECT_RX) {
+                    val direct = auto && action == DownlinkHealth.Recovery.DIRECT_RX
+                    current.reopenDownlink(direct) {
+                        if (activeTap !== current || routes !== sessionRoutes || !isCellularConnected) {
+                            return@reopenDownlink false
+                        }
+                        if (guarded && !health.claimIncoming(action, current.isRoutedToTelephony, current.clientSilenced)) {
+                            return@reopenDownlink false
+                        }
+                        record(if (direct) RouteDecision.Action.DIRECT_RX else RouteDecision.Action.REOPEN_RX)
+                        Log.w(TAG, "No connected RX signal: $action (routed=$routed, quietFrames=$quiet)")
+                        true
+                    }
+                    continue
+                }
+                if (auto && action == DownlinkHealth.Recovery.FALLBACK) {
                     val switched = synchronized(this@AdaptiveCallAudioEngine) {
                         if (activeTap !== current || routes !== sessionRoutes || session.draining || closed) return@launch
                         // A new signal or answer while we waited for the engine
@@ -361,6 +391,18 @@ class AdaptiveCallAudioEngine(private val context: Context) {
                         if (earlyDirect && !readStalled &&
                             (phase != CellularPhase.RINGING || hasEarlyMedia.get())) return@synchronized false
                         val hardFailure = readStalled || (isCellularConnected && current.uplinkFailed)
+                        if (guarded && !hardFailure) {
+                            if (!isCellularConnected) return@synchronized false
+                            // Mute verification can block on AudioService. Do it before
+                            // committing a silence-only repair and consuming a retry.
+                            if (!protectHandset()) {
+                                session.owner?.let { onMediaFailure?.invoke(it) }
+                                return@launch
+                            }
+                            if (!health.claimIncoming(action, current.isRoutedToTelephony, current.clientSilenced)) {
+                                return@synchronized false
+                            }
+                        }
                         when (recovery.decide(phase, hardFailure)) {
                             RedirectRecovery.Action.WAIT -> return@synchronized false
                             RedirectRecovery.Action.FAIL -> {
@@ -370,13 +412,21 @@ class AdaptiveCallAudioEngine(private val context: Context) {
                             }
                             RedirectRecovery.Action.SWITCH -> Unit
                         }
+                        record(when {
+                            missingRx -> RouteDecision.Action.RX_OPEN_FAILED
+                            readErrors -> RouteDecision.Action.READ_ERRORS
+                            readStalled -> RouteDecision.Action.READ_STALL
+                            txFailed -> RouteDecision.Action.TX_FAILED
+                            earlyDirect -> RouteDecision.Action.EARLY_DIRECT
+                            else -> RouteDecision.Action.SILENT_FALLBACK
+                        })
                         Log.w(TAG, "Redirect anomaly (readErrors=${current.consecutiveReadErrors}, stalledPolls=$stalledPolls, " +
-                            "action=$action, alerting=$earlyDirect, route=${current.routedSummary}); probing Strategy B TYPE_TELEPHONY")
+                            "action=$action, alerting=$earlyDirect, routed=$routed, silenced=$silenced); probing Strategy B TYPE_TELEPHONY")
                         sessionRoutes.repair {
                             val fallbackB = TelephonyDeviceAudioStrategy(context, routes = sessionRoutes)
                             // Closing A releases mode 5 to Telecom. Protect both handset
                             // transducers BEFORE releasing it, including while B opens.
-                            if (!protectHandset()) {
+                            if ((!guarded || hardFailure) && !protectHandset()) {
                                 session.owner?.let { onMediaFailure?.invoke(it) }
                                 return@repair
                             }
@@ -433,6 +483,7 @@ class AdaptiveCallAudioEngine(private val context: Context) {
     @Synchronized
     fun stopCallBridge() {
         phase = CellularPhase.ENDED
+        incoming = false
         val previous = routes
         val idle = CallRouteHealth()
         routes = idle

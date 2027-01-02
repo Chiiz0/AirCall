@@ -210,4 +210,40 @@ struct AudioRouteTests {
         input.captureDuration = .infinity
         #expect(sample() == nil)
     }
+
+    @Test("Clock fill, physical capture and output backlog are distinct in export and UI")
+    func deviceCounters() throws {
+        var row = CallQuality(call_id: "private", source: "ios", sampled_at_ms: 100)
+        #expect(LocalAudioSummary(QualitySeries([row])) == nil)
+        row.phase = "active"
+        row.mic_samples = 36_480
+        row.mic_fill_samples = 14_400
+        row.mic_gap_ms = 326
+        row.speaker_gap_ms = 320
+        row.speaker_queue_peak_samples = 16_800
+        row.speaker_compressed_samples = 480
+        row.speaker_discard_samples = 0
+        row.audio_io_errors = 0
+        var next = row
+        next.sampled_at_ms = 1100
+        next.mic_gap_ms = 20
+        next.mic_fill_samples = 0
+        next.speaker_compressed_samples = 4_800
+        let summary = try #require(LocalAudioSummary(QualitySeries([row,next])))
+        #expect(summary.inputGap == 326 && summary.outputGap == 320)
+        #expect(summary.peakQueue == 350 && summary.fill == 300)
+        #expect(summary.compressed == 110 && summary.discarded == 0)
+        let inPhase = try #require(LocalAudioSummary(QualitySeries([row,next], phase: .active)))
+        #expect(inPhase.inputGap == 20 && inPhase.fill == 0)
+        let raw = try JSONEncoder().encode(CallQualityExport(callID: "private", samples: [row]))
+        let object = try #require(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+        let sample = try #require((object["samples"] as? [[String: Any]])?.first)
+        #expect(sample["mic_samples"] as? Int == 36480)
+        #expect(sample["mic_fill_samples"] as? Int == 14400)
+        #expect(sample["speaker_queue_peak_samples"] as? Int == 16800)
+        #expect(sample["speaker_discard_samples"] as? Int == 0)
+        #expect(sample["call_id"] == nil)
+        row.source = "android"
+        #expect(LocalAudioSummary(QualitySeries([row])) == nil)
+    }
 }

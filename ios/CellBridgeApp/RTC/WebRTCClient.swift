@@ -175,7 +175,10 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         #if canImport(WebRTC)
         ManualAudioSessionController.shared.configureManualLockAtLaunch()
         RTCInitializeSSL()
-        self.factory = RTCPeerConnectionFactory()
+        self.factory = RTCPeerConnectionFactory(
+            encoderFactory: nil, decoderFactory: nil,
+            audioDevice: ManualAudioSessionController.shared.device
+        )
         #endif
         super.init()
         startNetworkHandoffMonitor()
@@ -227,6 +230,9 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         #if canImport(WebRTC)
         lock.lock()
         guard activeCallID == callID else { lock.unlock(); return }
+        let device = ManualAudioSessionController.shared.device
+        device.muted = muted
+        device.held = onHold
         watchdog.onHold = onHold
         if onHold { qualityMeter.pause() }
         let track = localAudioTrack
@@ -560,6 +566,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         }
         peerConnection = newPC
         localAudioTrack = newTrack
+        ManualAudioSessionController.shared.device.inCall = true
         lock.unlock()
         sampleInboundAudio(generation: expectedGen, initialLogs: 20)
         return newPC
@@ -603,7 +610,11 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
                                                     now: now, checks: reading.checks)
                 let sample: CallQuality?
                 if active {
-                    sample = self.qualityMeter.sample(reading, callID: callID)
+                    var row = self.qualityMeter.sample(reading, callID: callID)
+                    if row != nil {
+                        row?.addAudioWindow(ManualAudioSessionController.shared.device.takeWindow())
+                    }
+                    sample = row
                 } else {
                     self.qualityMeter.pause()
                     sample = nil
@@ -824,6 +835,26 @@ extension WebRTCClient: RTCPeerConnectionDelegate {
                 sdp_mline_index: candidate.sdpMLineIndex
             )
         )
+    }
+}
+#endif
+
+#if canImport(WebRTC)
+private extension CallQuality {
+    mutating func addAudioWindow(_ window: CBVoiceWindow) {
+        mic_samples = Int(window.micSamples)
+        mic_fill_samples = Int(window.padding)
+        mic_discard_samples = Int(window.inputDiscard)
+        mic_gap_ms = Int(window.inputGap)
+        speaker_gap_ms = Int(window.outputGap)
+        speaker_compressed_samples = Int(window.compressed)
+        speaker_discard_samples = Int(window.speakerDiscard)
+        speaker_starved_samples = Int(window.starved)
+        speaker_queue_peak_samples = Int(window.queuePeak)
+        audio_tick_gap_ms = Int(window.tickGap)
+        audio_io_errors = Int(window.errors)
+        audio_io_restarts = Int(window.restarts)
+        audio_io_status = Int(window.lastStatus)
     }
 }
 #endif

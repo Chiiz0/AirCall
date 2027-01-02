@@ -1,6 +1,7 @@
 package media
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +37,8 @@ type legDiagnostics struct {
 	maxGap           atomic.Pointer[rtpGap]
 	maxLag           atomic.Pointer[rtpLag]
 	maxLagStep       atomic.Pointer[rtpLag]
+	longGapMu        sync.Mutex
+	longGaps         longRTPGaps
 	readErrors       atomic.Uint64
 	writeAttempts    atomic.Uint64
 	writesBeforePair atomic.Uint64
@@ -136,6 +139,67 @@ type rtpLag struct {
 	StepMs      int64 `json:"step_ms"`
 }
 
+// Count only gaps of at least six 20 ms frames between consecutive, in-order
+// packets. Aligned gaps are compatible with silence suppression. A positive
+// step can also come from network delay: it does not prove a capture outage.
+// Keep the first and two most recent positions per class, independently of
+// the maxima. This bounds both the session state and the 4 KiB summary.
+type longRTPGaps struct {
+	AlignedCount        uint64      `json:"aligned_count"`
+	AlignedFirstAtMs    int64       `json:"aligned_first_at_ms,omitempty"`
+	AlignedPreviousAtMs int64       `json:"aligned_previous_at_ms,omitempty"`
+	AlignedLastAtMs     int64       `json:"aligned_last_at_ms,omitempty"`
+	LagCount            uint64      `json:"lag_count"`
+	LagFirstAtMs        int64       `json:"lag_first_at_ms,omitempty"`
+	LagPrevious         longLagStep `json:"lag_previous,omitzero"`
+	LagLast             longLagStep `json:"lag_last,omitzero"`
+	OtherCount          uint64      `json:"other_count"`
+}
+
+type longLagStep struct {
+	AtMs   int64 `json:"at_ms"`
+	GapMs  int64 `json:"gap_ms"`
+	StepMs int64 `json:"step_ms"`
+}
+
+// Multiple track readers can contribute to one leg. Ordinary traffic never
+// takes this lock. Classify before rounding to milliseconds for the export.
+func (l *legDiagnostics) recordLongGap(at, gap, delta time.Duration) {
+	l.longGapMu.Lock()
+	defer l.longGapMu.Unlock()
+	g := &l.longGaps
+	ms := at.Milliseconds()
+	switch {
+	case delta >= 100*time.Millisecond:
+		g.LagCount++
+		if g.LagCount == 1 || ms < g.LagFirstAtMs {
+			g.LagFirstAtMs = ms
+		}
+		event := longLagStep{
+			AtMs: ms, GapMs: gap.Round(time.Millisecond).Milliseconds(),
+			StepMs: delta.Round(time.Millisecond).Milliseconds(),
+		}
+		if ms >= g.LagLast.AtMs {
+			g.LagPrevious, g.LagLast = g.LagLast, event
+		} else if ms > g.LagPrevious.AtMs {
+			g.LagPrevious = event
+		}
+	case delta >= -40*time.Millisecond && delta <= 40*time.Millisecond:
+		g.AlignedCount++
+		if g.AlignedCount == 1 || ms < g.AlignedFirstAtMs {
+			g.AlignedFirstAtMs = ms
+		}
+		if ms >= g.AlignedLastAtMs {
+			g.AlignedPreviousAtMs, g.AlignedLastAtMs = g.AlignedLastAtMs, ms
+		} else if ms > g.AlignedPreviousAtMs {
+			g.AlignedPreviousAtMs = ms
+		}
+	default:
+		// Partial or excessive clock advance, including a burst catching up.
+		g.OtherCount++
+	}
+}
+
 // Each track reader follows at most two immutable snapshots. A different
 // reader or a new peak can replace either while this reader waits for a sample.
 type lagWatch struct {
@@ -229,6 +293,9 @@ func (t *rtpTiming) observe(l *legDiagnostics, at time.Duration, ssrc uint32, se
 	before := t.transit - t.minimum
 	interval := at - t.newest.at
 	delta := interval - step
+	if interval >= 120*time.Millisecond && inOrder && seq-t.newest.seq == 1 {
+		l.recordLongGap(at, interval, delta)
+	}
 	t.transit += delta
 	if t.transit <= t.minimum {
 		t.minimum, t.baselineAt = t.transit, at
@@ -295,6 +362,7 @@ type legSummary struct {
 	MaxRTPLagMs      int64        `json:"max_rtp_lag_ms"`
 	MaxRTPLag        rtpLag       `json:"max_rtp_lag,omitzero"`
 	MaxRTPLagStep    rtpLag       `json:"max_rtp_lag_step,omitzero"`
+	LongRTPGaps      longRTPGaps  `json:"long_rtp_gaps,omitzero"`
 	ReadErrors       uint64       `json:"read_errors"`
 	WriteAttempts    uint64       `json:"write_attempts"`
 	WritesBeforePair uint64       `json:"writes_before_pair"`
@@ -318,6 +386,9 @@ func (l *legDiagnostics) summary() legSummary {
 	if gap := l.maxGap.Load(); gap != nil {
 		s.MaxRTPGap = *gap
 	}
+	l.longGapMu.Lock()
+	s.LongRTPGaps = l.longGaps
+	l.longGapMu.Unlock()
 	if pair := l.lastPair.Load(); pair != nil {
 		s.LastPair = *pair
 	}

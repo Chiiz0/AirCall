@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -296,20 +297,108 @@ func TestRTPLagFollowUpHoldsOriginalBaseline(t *testing.T) {
 	}
 }
 
+func TestRTPLongGapsByClockAdvance(t *testing.T) {
+	var l legDiagnostics
+	var timing rtpTiming
+	var ts uint32 = 0xfffffe00
+	var seq uint16 = 65535
+	var at time.Duration
+	timing.observe(&l, at, 1, seq, ts)
+	arrive := func(gap, media int) {
+		at += time.Duration(gap) * time.Millisecond
+		ts += uint32(media * 48)
+		seq++
+		timing.observe(&l, at, 1, seq, ts)
+	}
+	arrive(404, 400) // DTX-like, wraps both clocks
+	arrive(20, 20)
+	arrive(326, 20) // smaller wall gap, much larger step
+	arrive(21, 0)   // another peak, too short to count
+	s := l.summary()
+	g := s.LongRTPGaps
+	if s.MaxRTPGap.GapMs != 404 || s.MaxRTPLagStep.StepMs != 306 || s.MaxRTPLag.AtMs != 771 ||
+		g.AlignedCount != 1 || g.AlignedFirstAtMs != 404 || g.AlignedLastAtMs != 404 ||
+		g.LagCount != 1 || g.LagFirstAtMs != 750 || g.LagLast != (longLagStep{AtMs: 750, GapMs: 326, StepMs: 306}) {
+		t.Fatalf("lost shorter gap or conflated clock advance: %+v", s)
+	}
+	arrive(120, 20)  // exact lower bounds
+	arrive(200, 120) // ambiguous advance
+	arrive(200, 260) // media advances faster than arrivals
+	arrive(200, 240) // aligned, negative edge
+	arrive(200, 160) // aligned, positive edge
+	arrive(140, 0)   // new sequence, stalled timestamp
+	g = l.summary().LongRTPGaps
+	if g.AlignedCount != 3 || g.AlignedFirstAtMs != 404 || g.AlignedPreviousAtMs != 1491 ||
+		g.AlignedLastAtMs != 1691 || g.LagCount != 3 || g.LagFirstAtMs != 750 ||
+		g.LagPrevious != (longLagStep{AtMs: 891, GapMs: 120, StepMs: 100}) ||
+		g.LagLast != (longLagStep{AtMs: 1831, GapMs: 140, StepMs: 140}) || g.OtherCount != 2 {
+		t.Fatalf("unexpected long gap timeline: %+v", g)
+	}
+}
+
+func TestRTPLongGapsExcludeDiscontinuities(t *testing.T) {
+	var l legDiagnostics
+	var timing rtpTiming
+	const ms = time.Millisecond
+	timing.observe(&l, 0, 1, 1, 0)
+	timing.observe(&l, 120*ms-1, 1, 2, 960) // would round to 120 ms
+	timing.observe(&l, 500*ms, 1, 4, 1920)  // missing packet
+	timing.observe(&l, 800*ms, 1, 4, 1920)  // duplicate
+	timing.observe(&l, 1100*ms, 1, 3, 1440) // reordering
+	timing.observe(&l, 1400*ms, 1, 5, 2880) // previous read was late
+	timing.observe(&l, 1700*ms, 1, 6, 0)    // clock restart
+	timing.observe(&l, 2000*ms, 2, 7, 960)  // new stream
+	s := l.summary()
+	if s.LongRTPGaps != (longRTPGaps{}) {
+		t.Fatalf("misclassified discontinuity: %+v", s.LongRTPGaps)
+	}
+	b, err := json.Marshal(s)
+	if err != nil || strings.Contains(string(b), "long_rtp_gaps") {
+		t.Fatalf("non-empty gap data: %s (%v)", b, err)
+	}
+}
+
+func TestRTPLongGapsConcurrentReaders(t *testing.T) {
+	var l legDiagnostics
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Go(func() {
+			var timing rtpTiming
+			base := time.Duration(i) * time.Second
+			timing.observe(&l, base, 1, 1, 0)
+			timing.observe(&l, base+200*time.Millisecond, 1, 2, 9600)
+			timing.observe(&l, base+500*time.Millisecond, 1, 3, 10560)
+			_ = l.summary()
+		})
+	}
+	wg.Wait()
+	g := l.summary().LongRTPGaps
+	if g.AlignedCount != 4 || g.AlignedFirstAtMs != 200 || g.AlignedPreviousAtMs != 2200 || g.AlignedLastAtMs != 3200 ||
+		g.LagCount != 4 || g.LagFirstAtMs != 500 || g.LagPrevious.AtMs != 2500 || g.LagLast.AtMs != 3500 {
+		t.Fatalf("interleaved reader timeline: %+v", g)
+	}
+}
+
 func TestRTPDiagnosticSummaryBudget(t *testing.T) {
 	// Exercise the wider-than-realistic limits of every counter on both legs.
 	const m, n = math.MaxInt64, math.MaxUint64
 	gap := rtpGap{GapMs: m, AtMs: m, RTPAdvanceMs: -m, SeqAdvance: math.MinInt16, LagAfter1sMs: m, FollowupMs: m}
 	peak := rtpLag{rtpGap: gap, BaselineMs: m, LagBeforeMs: m, LagMs: m, StepMs: m}
+	step := longLagStep{AtMs: m, GapMs: m, StepMs: m}
 	leg := legSummary{
 		LastPair: icePairEvent{Leg: "android", ElapsedMs: m, LocalType: "unknown", RemoteType: "unknown",
 			LocalProtocol: "unknown", RemoteProtocol: "unknown"},
 		PairSelections: n, ICEAddErrors: n, RTPReceived: n, FirstRTPMs: m, LastRTPMs: m,
 		MaxRTPGap: gap, MaxRTPLagMs: m, MaxRTPLag: peak, MaxRTPLagStep: peak,
+		LongRTPGaps: longRTPGaps{
+			AlignedCount: n, AlignedFirstAtMs: m, AlignedPreviousAtMs: m, AlignedLastAtMs: m,
+			LagCount: n, LagFirstAtMs: m, LagPrevious: step, LagLast: step, OtherCount: n,
+		},
 		ReadErrors: n, WriteAttempts: n, WritesBeforePair: n, WriteErrors: n,
 	}
 	data, err := json.Marshal(mediaSummary{DurationMs: m, Android: leg, IOS: leg})
-	if err != nil || len(data) > 4096 || strings.Count(string(data), `"max_rtp_lag_step"`) != 2 {
+	if err != nil || len(data) > 4096 || strings.Count(string(data), `"max_rtp_lag_step"`) != 2 ||
+		strings.Count(string(data), `"long_rtp_gaps"`) != 2 {
 		t.Fatalf("invalid summary (%d bytes): %v", len(data), err)
 	}
 	t.Logf("maximum media summary size: %d bytes", len(data))

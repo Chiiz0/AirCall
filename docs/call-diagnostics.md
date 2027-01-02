@@ -46,6 +46,24 @@ python3 server/deploy/merge-call-trace.py --trace "$TRACE" \
 | 国内与香港之间 | `peer_control`、`peer_path`、`peer_interval` 及 `peer_audio` 的两个方向。结合 QUIC 实发实收、序号缺口、乱序、过期和断线丢弃。手机的 udp 标签不能单独确认 QUIC。最后的 `quic` 布尔值仅表示结算时可用性。短通话可能没有完整探测窗口。长期趋势见[周期评估](peer-audio-report.md)。 |
 | 安卓上行短缺或接听方卡顿 | 对齐中继 `android_quality`、`relay_android_quality`、`relay_ios_quality`，iPhone 的丢包、隐藏率与缓冲，以及安卓的 `tx.window`、阶段切换和 `call.end`。对比回调、供帧、写入最大间隔和真实蜂窝 AudioTrack 欠载增量。不能从欠载次数或单次间隔直接推断对方听到的静音时长。 |
 
+### 区分音频设备停顿和媒体时钟停顿
+
+iPhone 在系统激活且通话需要音频时使用 VoiceProcessingIO，硬件与 WebRTC 之间有两个有界队列。媒体线程按 48 kHz 单声道、每 10 ms 480 个样本收发。听筒转免提时，若检测到近期人声，最多等 160 ms 寻找停顿。关闭免提不等待。整机中断、保持和挂断时停用此通路。音频队列只驻留内存，诊断仅保留下列数字。
+
+- **麦克风**。切换时缺少的硬件样本用静音补齐，不能恢复原声。此时 `capture_ms` 包括送进 WebRTC 的静音。用 `mic_samples` 看真实输入，`mic_fill_samples` 看补零，`mic_discard_samples` 看过期或过量输入，`mic_gap_ms` 看相邻硬件回调的最大间隔。主动静音时不把禁麦时间算作硬件短缺。
+- **播放**。WebRTC 接收等待之外还需看 `speaker_queue_peak_samples` 和 `speaker_gap_ms`。恢复时优先缩短静音，语音用波形匹配和重叠相加逐步追帧。`speaker_compressed_samples` 计追帧，`speaker_starved_samples` 计播放缺数，`speaker_discard_samples` 计长时间阻塞溢出。不要只凭 NetEq 低等待判断声音已播出。
+- **时钟**。查看 `audio_tick_gap_ms`、`audio_io_errors`、`audio_io_status` 和 `audio_io_restarts`。样本计数除以 48 得毫秒。间隔和排队取本窗口峰值，其余计数自上次读取后结算。首个窗口可能包含设备启动。首次启动、路由变化的硬件缺口和本机线程调度延迟要分别判断。
+- **中继**。每个媒体方向的 `long_rtp_gaps` 统计同一流中连续、顺序到达、序号加一且间隔至少 120 ms 的包。到包间隔减媒体推进量的绝对值不超过 40 ms 记入 `aligned_count`，差值至少 100 ms 记入 `lag_count`，其余计入 `other_count`。保留首次和最近两次位置。间隔可能来自静音省包或网络变化，必须结合手机样本。中继保持原始 RTP 时间戳。
+
+在仓库根目录用以下命令复现合成波形和音频时钟测试，无需访问麦克风、设备或中继。
+
+```sh
+build_dir=$(mktemp -d)
+for test in SpeechCatchUp AudioTimeline; do
+  clang++ -O2 -std=c++17 -pthread "ios/tools/${test}Tests.cpp" -o "$build_dir/$test" && "$build_dir/$test"
+done
+```
+
 ## 保留与失效边界
 
 - 每台中继在数据目录的 `diagnostics/calls.sqlite` 单独存储，目录 0700，文件 0600。默认 7 天、每台最多 72,000 条事件，启动及每小时清理过期行，写入时控制总量。通过 `--diagnostic-days` 或 `CELLBRIDGE_DIAGNOSTIC_DAYS` 设置 1–365 天，0 会停止采集和定时清理，已有记录不会因此删除。系统日志保留周期由主机另外配置。

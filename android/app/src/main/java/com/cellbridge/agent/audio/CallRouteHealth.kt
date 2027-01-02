@@ -11,6 +11,9 @@ internal enum class CellularPhase(val wire: String) {
 }
 
 internal object CallRoutePolicy {
+    fun protectIncomingRx(model: String, auto: Boolean, incoming: Boolean, phase: CellularPhase): Boolean =
+        auto && incoming && phase == CellularPhase.ACTIVE && model.equals("PHB110", ignoreCase = true)
+
     // On PHB110, playing to TELEPHONY_TX before a cellular call exists causes
     // repeated AudioFlinger invalidations, even if no PCM has been written.
     // Leave inbound, explicit strategies and the stand-alone audio probe alone.
@@ -29,6 +32,17 @@ internal object CallRoutePolicy {
     // Route verification occurs after startRecording. PHB110 has a verified
     // dedicated downlink, so never request a mic-capable fallback on this ROM.
     fun allowPinnedRecognition(model: String): Boolean = !model.equals("PHB110", ignoreCase = true)
+}
+
+/** Fixed numeric codes keep local diagnostics free of device names and identifiers. */
+internal data class RouteDecision(
+    val action: Action, val quietFrames: Int, val routed: Boolean, val silenced: Boolean?,
+    val atMs: Long = System.currentTimeMillis()
+) {
+    enum class Action(val code: Int) {
+        WAIT_SPEECH(1), REOPEN_RX(2), DIRECT_RX(3), SILENT_FALLBACK(4), READ_ERRORS(5),
+        READ_STALL(6), TX_FAILED(7), EARLY_DIRECT(8), RX_OPEN_FAILED(9)
+    }
 }
 
 /** One instance per bridge. A late recovery can only account to its own call.
@@ -52,6 +66,7 @@ internal class CallRouteHealth(private val nowNs: () -> Long = System::nanoTime)
         private set
     @Volatile var maxMs: Int = 0
         private set
+    @Volatile var lastDecision: RouteDecision? = null
 
     fun <T> repair(block: () -> T): T {
         val start = nowNs()

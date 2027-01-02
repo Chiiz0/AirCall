@@ -1,5 +1,6 @@
 package com.cellbridge.agent.rtc
 
+import com.cellbridge.agent.audio.RouteDecision
 import com.cellbridge.agent.proto.v1.CallQuality
 import org.junit.Assert.*
 import org.junit.Rule
@@ -12,6 +13,21 @@ import java.util.concurrent.Executor
 class CallJournalTest {
     @get:Rule val tmp = TemporaryFolder()
     private val hour = 3_600_000L
+
+    @Test fun watchdogDecisionIsNumericAndUnobservedSilencingIsOmitted() {
+        val window = TxWindows(0).sample(1_000_000L, null, CallEvent.ACTIVE)
+        val state = RouteDecision(RouteDecision.Action.DIRECT_RX, 100, true, null, 90)
+        fun row(decision: RouteDecision?) = CallRecord.encode(
+            100, "private-call", CallEvent.TX, "active", null, null, window, route = decision
+        )
+        val line = row(state)
+        assertTrue(line.contains("\"route_decision_at_ms\":90,\"route_decision\":3"))
+        assertTrue(line.contains("\"route_quiet_frames\":100,\"route_telephony\":true"))
+        assertFalse(line.contains("route_client_silenced"))
+        assertFalse(line.contains("private-call"))
+        assertFalse(row(null).contains("route_decision"))
+        assertTrue(row(state.copy(silenced = false)).contains("\"route_client_silenced\":false"))
+    }
 
     @Test fun traceIsTruncatedSha256OfExactUtf8AndNoUntrustedStringsSurvive() {
         val id = "Abc-通话-1"

@@ -567,7 +567,8 @@ class WebRtcBridgeEngine(
                 if (event == CallEvent.TX && interval !== windows.timing) return
                 val tx = windows.sample(System.nanoTime(), reading, event)
                 if (event == CallEvent.END) uplinkPcmQueue.diagnostics = null
-                journal.record(id, event, if (event == CallEvent.END) "ended" else audioEngine.callPhase, tx = tx)
+                journal.record(id, event, if (event == CallEvent.END) "ended" else audioEngine.callPhase,
+                    tx = tx, route = audioEngine.lastRouteDecision)
             }
         }
     }

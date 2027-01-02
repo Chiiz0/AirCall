@@ -56,6 +56,7 @@ private struct QualityPoint: Identifiable {
 // in the plot so a short burst is still visible in a long call.
 private struct QualityLeg {
     let summary: CallQualitySummary
+    let localAudio: LocalAudioSummary?
     let peakQueue: Int?
     let peakTX: Int?
     let points: [QualityMetric: [QualityPoint]]
@@ -64,6 +65,7 @@ private struct QualityLeg {
         let selection = QualitySeries(samples, phase: phase)
         let rows = selection.rows
         summary = CallQualitySummary(series: selection)
+        localAudio = samples.first?.source == "ios" ? LocalAudioSummary(selection) : nil
         peakQueue = rows.compactMap(\.queue_ms).max()
         peakTX = rows.compactMap(\.tx_queue_ms).max()
         var series: [QualityMetric: [QualityPoint]] = [:]
@@ -139,6 +141,7 @@ struct CallQualityView: View {
                         if report.start > 0 {
                             trend(report)
                             receivers(report)
+                            if let local = report.phone.localAudio { phoneAudio(local) }
                             if report.crossNode { trunk(report) }
                             if report.gateway.summary.latest != nil { gatewayAudio(report.gateway) }
                         } else {
@@ -218,6 +221,24 @@ struct CallQualityView: View {
                  : metric == .loss
                     ? "曲线按相邻样本的收包与丢包增量计算。下方列出累计丢包率。"
                     : "横轴为首次采样后的秒数，可能包含振铃。往返时间分段测量，无法直接代表听到声音的延迟。")
+        }
+    }
+
+    private func phoneAudio(_ audio: LocalAudioSummary) -> some View {
+        Section {
+            LabeledContent("麦克风最大回调间隔", value: time(audio.inputGap))
+            LabeledContent("播放最大回调间隔", value: time(audio.outputGap))
+            LabeledContent("本地播放排队峰值", value: time(audio.peakQueue))
+            LabeledContent("麦克风累计补静音", value: time(audio.fill))
+            LabeledContent("播放累计追帧", value: time(audio.compressed))
+            LabeledContent("播放累计丢弃", value: time(audio.discarded))
+            if let errors = audio.errors, errors > 0 {
+                LabeledContent("音频设备错误", value: count(errors))
+            }
+        } header: {
+            Text("iPhone 音频设备").textCase(nil)
+        } footer: {
+            Text("这里单独统计系统音频回调和本地播放队列。切换免提时可能短暂补静音或加快播放，累计值无法直接换算成听到的卡顿时长。")
         }
     }
 

@@ -58,6 +58,20 @@ public struct CallQuality: Codable, Equatable, Sendable {
     public var main_delay_ms: Int?
     public var capture_ms: Int?
     public var capture_muted: Bool?
+    // Actual hardware and software-clock counters, mono samples at 48 kHz.
+    public var mic_samples: Int?
+    public var mic_fill_samples: Int?
+    public var mic_discard_samples: Int?
+    public var mic_gap_ms: Int?
+    public var speaker_gap_ms: Int?
+    public var speaker_compressed_samples: Int?
+    public var speaker_discard_samples: Int?
+    public var speaker_starved_samples: Int?
+    public var speaker_queue_peak_samples: Int?
+    public var audio_tick_gap_ms: Int?
+    public var audio_io_errors: Int?
+    public var audio_io_restarts: Int?
+    public var audio_io_status: Int?
     // Separate event rows keep route transitions out of RTP delta calculations.
     public var route_at_ms: Int64?
     public var route_event: Int?
@@ -135,6 +149,11 @@ struct CallQualityExport: Encodable, Sendable {
         case buffer_ms, buffer_target_ms, concealment_pct, accelerated_pct, queue_ms, tx_queue_ms
         case dropped, tx_dropped, write_errors, rx_errors, route_switches, route_switch_max_ms
         case tx_write_max_ms, rx_gap_ms, rx_fill_frames, tx_skipped
+        case mic_samples, mic_fill_samples, mic_discard_samples
+        case mic_gap_ms, speaker_gap_ms, speaker_compressed_samples
+        case speaker_discard_samples, speaker_starved_samples, speaker_queue_peak_samples
+        case audio_tick_gap_ms, audio_io_errors, audio_io_restarts
+        case audio_io_status
         case stats_report_ms, stats_at_ms, stats_window_ms, main_delay_ms, capture_ms, capture_muted
         case route_at_ms, route_event, route_reason, speaker_requested, speaker_active, sample_rate_hz
         case io_buffer_us, input_channels, output_channels, route_apply_ms
@@ -171,6 +190,19 @@ struct CallQualityExport: Encodable, Sendable {
                 try row.encodeIfPresent(s.main_delay_ms, forKey: .main_delay_ms)
                 try row.encodeIfPresent(s.capture_ms, forKey: .capture_ms)
                 try row.encodeIfPresent(s.capture_muted, forKey: .capture_muted)
+                try row.encodeIfPresent(s.mic_samples, forKey: .mic_samples)
+                try row.encodeIfPresent(s.mic_fill_samples, forKey: .mic_fill_samples)
+                try row.encodeIfPresent(s.mic_discard_samples, forKey: .mic_discard_samples)
+                try row.encodeIfPresent(s.mic_gap_ms, forKey: .mic_gap_ms)
+                try row.encodeIfPresent(s.speaker_gap_ms, forKey: .speaker_gap_ms)
+                try row.encodeIfPresent(s.speaker_compressed_samples, forKey: .speaker_compressed_samples)
+                try row.encodeIfPresent(s.speaker_discard_samples, forKey: .speaker_discard_samples)
+                try row.encodeIfPresent(s.speaker_starved_samples, forKey: .speaker_starved_samples)
+                try row.encodeIfPresent(s.speaker_queue_peak_samples, forKey: .speaker_queue_peak_samples)
+                try row.encodeIfPresent(s.audio_tick_gap_ms, forKey: .audio_tick_gap_ms)
+                try row.encodeIfPresent(s.audio_io_errors, forKey: .audio_io_errors)
+                try row.encodeIfPresent(s.audio_io_restarts, forKey: .audio_io_restarts)
+                try row.encodeIfPresent(s.audio_io_status, forKey: .audio_io_status)
             }
             try row.encodeIfPresent(CallQuality.safeTransport(s.transport), forKey: .transport)
             try row.encodeIfPresent(s.rtt_ms, forKey: .rtt_ms)
@@ -243,6 +275,33 @@ struct QualitySeries {
         }
         rows = selected
         boundaries = starts
+    }
+}
+
+/// Device counters are deltas since the last sample. A silence-filled block
+/// advances the WebRTC clock but is not evidence of hardware capture.
+struct LocalAudioSummary {
+    let inputGap, outputGap, peakQueue, fill, compressed, discarded, errors: Int?
+
+    init?(_ series: QualitySeries) {
+        let rows = series.rows.enumerated().compactMap { index, row -> CallQuality? in
+            guard row.source == "ios", !series.boundaries.contains(index),
+                  row.mic_samples != nil else { return nil }
+            return row
+        }
+        guard !rows.isEmpty else { return nil }
+        func sum(_ key: KeyPath<CallQuality, Int?>) -> Int? {
+            let values = rows.compactMap { counter($0[keyPath: key]) }
+            return values.isEmpty ? nil : values.reduce(0,+)
+        }
+        func ms(_ samples: Int?) -> Int? { samples.map { ($0 + 24) / 48 } }
+        inputGap = rows.compactMap { counter($0.mic_gap_ms) }.max()
+        outputGap = rows.compactMap { counter($0.speaker_gap_ms) }.max()
+        peakQueue = ms(rows.compactMap { counter($0.speaker_queue_peak_samples) }.max())
+        fill = ms(sum(\.mic_fill_samples))
+        compressed = ms(sum(\.speaker_compressed_samples))
+        discarded = ms(sum(\.speaker_discard_samples))
+        errors = sum(\.audio_io_errors)
     }
 }
 

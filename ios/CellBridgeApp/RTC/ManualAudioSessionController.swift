@@ -149,6 +149,9 @@ public final class ManualAudioSessionController: @unchecked Sendable {
     private static let preferredDuration = 0.020
     private static let options: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP]
     private let routeQueue = DispatchQueue(label: "com.cellbridge.ios.audio.route", qos: .userInitiated)
+    #if canImport(WebRTC)
+    let device = CBVoiceDevice()
+    #endif
     private var state = SpeakerRouteState()
     private var journal: AudioRouteJournal?
     private var consumer: (@Sendable (CallQuality) -> Void)?
@@ -160,6 +163,11 @@ public final class ManualAudioSessionController: @unchecked Sendable {
     }
 
     private init() {
+        #if canImport(WebRTC)
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil
+        ) { [weak self] _ in self?.device.resetHardware() }
+        #endif
         NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil
         ) { [weak self] note in self?.handleRouteChange(note) }
@@ -173,6 +181,12 @@ public final class ManualAudioSessionController: @unchecked Sendable {
             consumer = deliver
             guard journal?.callID != callID else { return nil }
             if let journal, journal.callID != callID { state.invalidate(deactivate: false) }
+            #if canImport(WebRTC)
+            device.inCall = false
+            device.held = false
+            device.muted = false
+            _ = device.takeWindow()
+            #endif
             journal = AudioRouteJournal(callID: callID)
             return state.activatedAt.map { ($0, state.generation) }
         }
@@ -185,6 +199,9 @@ public final class ManualAudioSessionController: @unchecked Sendable {
         lock.withLock {
             guard journal?.callID == callID else { return }
             state.invalidate(deactivate: false)
+            #if canImport(WebRTC)
+            device.inCall = false
+            #endif
             journal = nil
             consumer = nil
         }
@@ -234,6 +251,8 @@ public final class ManualAudioSessionController: @unchecked Sendable {
         }
         rtc.unlockForConfiguration()
         rtc.isAudioEnabled = true
+        device.interrupted = false
+        device.systemActive = true
         #else
         try? audioSession.setCategory(.playAndRecord, mode: .voiceChat, options: Self.options)
         try? audioSession.setPreferredIOBufferDuration(Self.preferredDuration)
@@ -252,6 +271,7 @@ public final class ManualAudioSessionController: @unchecked Sendable {
         defer { lifecycleLock.unlock() }
         lock.withLock { state.invalidate(deactivate: true) }
         #if canImport(WebRTC)
+        device.systemActive = false
         let rtc = RTCAudioSession.sharedInstance()
         rtc.isAudioEnabled = false
         rtc.audioSessionDidDeactivate(audioSession)
@@ -263,6 +283,7 @@ public final class ManualAudioSessionController: @unchecked Sendable {
         defer { lifecycleLock.unlock() }
         lock.withLock { state.invalidate(deactivate: true) }
         #if canImport(WebRTC)
+        device.systemActive = false
         RTCAudioSession.sharedInstance().isAudioEnabled = false
         #endif
     }
@@ -283,6 +304,19 @@ public final class ManualAudioSessionController: @unchecked Sendable {
     private func apply(_ action: SpeakerRouteState.Request, generation: UInt64) {
         guard lock.withLock({ state.request == action }) else { return }
         let session = AVAudioSession.sharedInstance()
+        // A speaker override can rebuild both hardware paths. Prefer a
+        // pause in conversation. Never delay a move away from speaker,
+        // an accessory handoff, or a newer user choice.
+        #if canImport(WebRTC)
+        if action.enabled && !Self.speaker(session) &&
+            session.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) {
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.160
+            while device.recentSpeech && ProcessInfo.processInfo.systemUptime < deadline {
+                guard lock.withLock({ state.request == action }) else { return }
+                Thread.sleep(forTimeInterval: 0.010)
+            }
+        }
+        #endif
         let start = ProcessInfo.processInfo.systemUptime
         let result: AudioRouteJournal.Event
         do {
@@ -331,6 +365,9 @@ public final class ManualAudioSessionController: @unchecked Sendable {
               let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
         let at = Self.now
         let began = type == .began
+        #if canImport(WebRTC)
+        device.interrupted = began
+        #endif
         let (generation, request) = lock.withLock { (state.generation, state.interrupt(began)) }
         scheduleObservation(began ? .interruptionBegan : .interruptionEnded, at: at, generation: generation)
         if let request { schedule(request, generation: generation) }

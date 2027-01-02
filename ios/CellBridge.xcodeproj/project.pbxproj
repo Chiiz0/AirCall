@@ -6,6 +6,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		48761D1559514E52ACFF3011 /* CBVoiceDevice.mm in Sources */ = {isa = PBXBuildFile; fileRef = 48761D1559514E52ACFF3012; };
 		A6DE0F51FC732494CBC6C03C /* CellBridgeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08E4C5BF05D4B73D60CADEBE; };
 		5BEA30DFA26C8B098A4342E6 /* BridgeModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7AD29519FF43B167A7F47B06; };
 		7CE144089B514A70B0533062 /* CallQuality.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B4C8D249E2A4CFDA12C082F; };
@@ -92,6 +93,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		48761D1559514E52ACFF3012 /* CBVoiceDevice.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = "CellBridgeApp/RTC/CBVoiceDevice.mm"; sourceTree = "<group>"; };
 		577AF2867618B8A8C95EA2E8 /* CallKitAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CallKitAdapter.swift"; path = "CellBridgeApp/CallEngine/CallKitAdapter.swift"; sourceTree = "<group>"; };
 		8E1C17C13B5948757249553F /* CallUIAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CallUIAdapter.swift"; path = "CellBridgeApp/CallEngine/CallUIAdapter.swift"; sourceTree = "<group>"; };
 		2596A3A7144979AE4EE16ED8 /* CallUIManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CallUIManager.swift"; path = "CellBridgeApp/CallEngine/CallUIManager.swift"; sourceTree = "<group>"; };
@@ -181,6 +183,7 @@
 				8D68D730C11AC60919428AC0,
 				92D670C72BC6BD459149CB97,
 				5F3CB0847E6D73E95C6F8FBA,
+				48761D1559514E52ACFF3012,
 				3B6A27294D18CD36CA8D233D,
 				0E52D7C4F9811DA3BCAA6D31,
 				7AD29519FF43B167A7F47B06,
@@ -359,6 +362,7 @@
 				B1A15E392CAFA8FE51FB2B53,
 				7EA3DAF4CBCF5C0CF304169A,
 				2585C38A1E414828EE2C0041,
+				48761D1559514E52ACFF3011,
 				01CAA0DA85E3EBCCE212299C,
 				411489F58B20C8961256D769,
 				9B883DE5583F6013978ECE76,
@@ -436,6 +440,8 @@
 		967DE5DAE8F9C3546488D3FD /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = CellBridgeApp/CellBridgeApp.entitlements;
+				CLANG_CXX_LANGUAGE_STANDARD = "c++17";
+				SWIFT_OBJC_BRIDGING_HEADER = "CellBridgeApp/RTC/CBVoiceDevice.h";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = BTU9K28V7U;
@@ -454,6 +460,8 @@
 		70A5F3AAC43D0790B57ED51A /* Release */ = {isa = XCBuildConfiguration; buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = CellBridgeApp/CellBridgeApp.entitlements;
+				CLANG_CXX_LANGUAGE_STANDARD = "c++17";
+				SWIFT_OBJC_BRIDGING_HEADER = "CellBridgeApp/RTC/CBVoiceDevice.h";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = BTU9K28V7U;

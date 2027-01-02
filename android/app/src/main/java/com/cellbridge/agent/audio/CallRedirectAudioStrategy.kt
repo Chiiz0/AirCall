@@ -89,12 +89,15 @@ class CallRedirectAudioStrategy internal constructor(
 
     override val downlinkSource: Int?
         get() = downlinkRecord?.audioSource
+    internal val clientSilenced: Boolean?
+        get() = runCatching { downlinkRecord?.activeRecordingConfiguration?.isClientSilenced }.getOrNull()
+    internal val missingDownlink: Boolean get() = running.get() && !rebuilding.get() && downlinkRecord == null
 
     val isRoutedToTelephony: Boolean
-        get() = running.get() &&
-            downlinkRecord?.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY &&
-            ((deferUplink && uplinkTrack == null) ||
-                uplinkTrack?.isTelephonyTx() == true)
+        get() = runCatching {
+            running.get() && downlinkRecord?.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY &&
+                ((deferUplink && uplinkTrack == null) || uplinkTrack?.isTelephonyTx() == true)
+        }.getOrDefault(false)
 
     val routedSummary: String
         get() {
@@ -251,9 +254,10 @@ class CallRedirectAudioStrategy internal constructor(
     // A pre-dial AudioRecord can stay on TELEPHONY_RX but deliver only zeros after
     // the modem switches to an active voice session. Reopen only RX, leaving TX intact.
     @Synchronized
-    fun reopenDownlink(direct: Boolean): Boolean {
+    fun reopenDownlink(direct: Boolean, stillNeeded: () -> Boolean = { true }): Boolean {
         if (!running.get() || !rebuilding.compareAndSet(false, true)) return false
         return try {
+            if (!stillNeeded()) return false
             routes.repair { replaceDownlink(direct) }
         } finally {
             rebuilding.set(false)

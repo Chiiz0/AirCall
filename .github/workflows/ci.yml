@@ -54,6 +54,12 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Replay audio clock stalls and speech recovery
+        run: |
+          for test in SpeechCatchUp AudioTimeline; do
+            clang++ -std=c++17 -pthread -O2 -Wall -Wextra -Werror "ios/tools/${test}Tests.cpp" -o "$RUNNER_TEMP/$test"
+            "$RUNNER_TEMP/$test"
+          done
       - name: Run Swift 6 Core unit tests
         working-directory: ios/CoreTests
         run: swift test

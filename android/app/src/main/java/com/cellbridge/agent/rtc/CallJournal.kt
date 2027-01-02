@@ -1,6 +1,7 @@
 package com.cellbridge.agent.rtc
 
 import android.content.Context
+import com.cellbridge.agent.audio.RouteDecision
 import com.cellbridge.agent.proto.v1.CallQuality
 import org.webrtc.PeerConnection
 import java.io.File
@@ -37,7 +38,7 @@ internal object CallRecord {
     fun encode(
         ts: Long, callId: String, event: CallEvent, phase: String?,
         ice: PeerConnection.IceConnectionState?, quality: CallQuality?, tx: TxWindow?,
-        netEq: NetEqWindow? = null
+        netEq: NetEqWindow? = null, route: RouteDecision? = null
     ): String = buildString {
         append("{\"ts_ms\":").append(ts)
         append(",\"source\":\"android\",\"trace\":\"").append(trace(callId))
@@ -59,6 +60,13 @@ internal object CallRecord {
             }
         }
         if (tx != null) txFields(tx)
+        if (route != null && tx != null) {
+            number("route_decision_at_ms", route.atMs)
+            number("route_decision", route.action.code)
+            number("route_quiet_frames", route.quietFrames)
+            append(",\"route_telephony\":").append(route.routed)
+            route.silenced?.let { append(",\"route_client_silenced\":").append(it) }
+        }
         append('}')
     }
 
@@ -188,12 +196,13 @@ internal class CallJournal(
 
     fun record(
         id: String, event: CallEvent, phase: String? = null, ice: PeerConnection.IceConnectionState? = null,
-        quality: CallQuality? = null, tx: TxWindow? = null, netEq: NetEqWindow? = null
+        quality: CallQuality? = null, tx: TxWindow? = null, netEq: NetEqWindow? = null,
+        route: RouteDecision? = null
     ) {
         if (id.isBlank()) return
         val ts = System.currentTimeMillis()
         submit {
-            val line = CallRecord.encode(ts, id, event, phase, ice, quality, tx, netEq)
+            val line = CallRecord.encode(ts, id, event, phase, ice, quality, tx, netEq, route)
             files.maintain(System.currentTimeMillis(), line)
         }
     }
