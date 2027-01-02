@@ -89,7 +89,7 @@ public struct RootTabView: View {
     }
 
     private func minimizedCallStatusBar(call: ActiveCallSession) -> some View {
-        let simInfo = resolveSimDisplay(for: call)
+        let simInfo = CallLineDisplay(subID: call.subID, label: call.simLabel, sims: state.sims)
         let title = call.remoteDisplayName
             ?? state.displayName(for: call.remoteNumber)
             ?? DualSimDialerView.formatDialedDisplay(call.remoteNumber)
@@ -105,11 +105,8 @@ public struct RootTabView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
 
-                Text("\(simInfo.slotNumber)")
-                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                    .frame(width: 15, height: 14)
-                    .background(Color.white.opacity(0.26), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    .foregroundStyle(.white)
+                SIMSlotBadge(slot: simInfo.slotNumber)
+                    .environment(\.colorScheme, .dark)
 
                 Text(title)
                     .font(.footnote.weight(.semibold))
@@ -152,22 +149,6 @@ public struct RootTabView: View {
         .buttonStyle(.plain)
     }
 
-    private func resolveSimDisplay(for call: ActiveCallSession) -> (slotNumber: Int, carrierName: String, isVoLTE: Bool) {
-        if let matched = state.sims.first(where: { $0.sub_id == call.subID }) {
-            let slotNum = Int((matched.slot_index ?? 0) + 1)
-            let carrier = (matched.carrier_name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
-                $0.isEmpty ? nil : $0
-            } ?? "卡\(slotNum)"
-            return (slotNum, carrier, matched.volte_registered ?? true)
-        }
-        let fallbackSlot = call.simLabel.contains("2") ? 2 : 1
-        let stripped = call.simLabel
-            .replacingOccurrences(of: "SIM1", with: "")
-            .replacingOccurrences(of: "SIM2", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (fallbackSlot, stripped.isEmpty ? "卡\(fallbackSlot)" : stripped, true)
-    }
-
     fileprivate static func formatElapsedDuration(_ seconds: Int) -> String {
         let hrs = seconds / 3600
         let mins = (seconds % 3600) / 60
@@ -208,22 +189,6 @@ private struct ActiveCallOverlayView: View {
         return state.allMessages.reversed().first {
             $0.direction == "inbound" && $0.timestampMs >= cutoffMs && ($0.extractedOtp?.isEmpty == false)
         }?.extractedOtp
-    }
-
-    private var simDisplay: (slotNumber: Int, carrierName: String, isVoLTE: Bool) {
-        if let matched = state.sims.first(where: { $0.sub_id == call.subID }) {
-            let slotNum = Int((matched.slot_index ?? 0) + 1)
-            let carrier = (matched.carrier_name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
-                $0.isEmpty ? nil : $0
-            } ?? "卡\(slotNum)"
-            return (slotNum, carrier, matched.volte_registered ?? true)
-        }
-        let fallbackSlot = call.simLabel.contains("2") ? 2 : 1
-        let stripped = call.simLabel
-            .replacingOccurrences(of: "SIM1", with: "")
-            .replacingOccurrences(of: "SIM2", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (fallbackSlot, stripped.isEmpty ? "卡\(fallbackSlot)" : stripped, true)
     }
 
     var body: some View {
@@ -295,7 +260,8 @@ private struct ActiveCallOverlayView: View {
     // MARK: - Top Minimize & SIM Line Pill
 
     private var topBar: some View {
-        HStack {
+        let simDisplay = CallLineDisplay(subID: call.subID, label: call.simLabel, sims: state.sims)
+        return HStack {
             Button(action: onMinimize) {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 16, weight: .semibold))
@@ -309,11 +275,8 @@ private struct ActiveCallOverlayView: View {
             Spacer()
 
             HStack(spacing: 6) {
-                Text("\(simDisplay.slotNumber)")
-                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .frame(width: 16, height: 15)
-                    .background(Color.white.opacity(0.22), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    .foregroundStyle(.white)
+                SIMSlotBadge(slot: simDisplay.slotNumber)
+                    .environment(\.colorScheme, .dark)
 
                 Text(simDisplay.carrierName)
                     .font(.footnote.weight(.medium))

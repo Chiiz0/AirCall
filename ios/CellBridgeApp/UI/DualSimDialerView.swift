@@ -761,37 +761,13 @@ private struct CallHistorySheetView: View {
                     ForEach(state.recentCalls) { item in
                         HStack(spacing: 12) {
                             Button {
-                                onSelect(item.remote_number ?? "", item.sub_id)
+                                guard let number = item.callableNumber else { return }
+                                onSelect(number, item.sub_id)
                             } label: {
-                                HStack {
-                                    Image(systemName: iconForCall(item))
-                                        .foregroundStyle(colorForCall(item))
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        let num = item.remote_number ?? "未知号码"
-                                        let contactName = state.displayName(for: num)
-                                        Text(contactName.map { "\($0) (\(num))" } ?? num)
-                                            .font(.body.weight(.medium))
-                                            .foregroundStyle(colorForCall(item) == .red ? .red : .primary)
-                                        let durText = BridgeTimestampFormatter.formatCallDuration(
-                                            answeredAtMs: item.answered_at_ms?.value ?? 0,
-                                            endedAtMs: item.ended_at_ms?.value ?? 0
-                                        )
-                                        let reasonText = item.isIntercepted
-                                            ? "已拦截 · \(item.interceptBadgeLabel)"
-                                            : (item.hangup_reason ?? .unspecified).localizedLabel
-                                        Text("\(item.sim_label ?? "SIM") · \(durText.map { "通话 \($0)" } ?? reasonText)")
-                                            .font(.caption2)
-                                            .foregroundStyle(item.isIntercepted ? .orange : .secondary)
-                                    }
-                                    Spacer()
-                                    if let ts = item.started_at_ms?.value, ts > 0 {
-                                        Text(BridgeTimestampFormatter.formatListTimestamp(ms: ts))
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
+                                CallRecordLabel(state: state, item: item)
                             }
                             .buttonStyle(.plain)
+                            .disabled(item.callableNumber == nil)
 
                             if !item.isIntercepted {
                                 Button { qualityCall = item } label: {
@@ -804,7 +780,7 @@ private struct CallHistorySheetView: View {
                                 .accessibilityLabel("通话质量")
                             }
 
-                            if let num = item.remote_number, SMSRouting.recipient(num) != nil {
+                            if let num = item.callableNumber {
                                 Button {
                                     onOpenSms(num, item.sub_id)
                                 } label: {
@@ -817,7 +793,7 @@ private struct CallHistorySheetView: View {
                             }
                         }
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            if let num = item.remote_number, !num.isEmpty, num != "未知号码" {
+                            if let num = item.callableNumber {
                                 Button(role: .destructive) {
                                     state.addToBlacklist(num)
                                 } label: {
@@ -826,7 +802,7 @@ private struct CallHistorySheetView: View {
                                 Button {
                                     state.addToWhitelist(num)
                                 } label: {
-                                    Label("加白", systemImage: "checkmark.shield.fill")
+                                    Label("加入白名单", systemImage: "checkmark.shield.fill")
                                 }
                                 .tint(.green)
                             }
@@ -839,29 +815,6 @@ private struct CallHistorySheetView: View {
                 CallQualityView(state: state, callID: item.call_id, live: false)
             }
         }
-    }
-
-    private func iconForCall(_ item: CallLogEntryWire) -> String {
-        if item.isIntercepted {
-            return "shield.slash.fill"
-        }
-        if item.direction == "outbound" {
-            return "phone.arrow.up.right"
-        }
-        if item.answered_at_ms?.value ?? 0 == 0 {
-            return "phone.arrow.down.left"
-        }
-        return "phone.fill.arrow.down.left"
-    }
-
-    private func colorForCall(_ item: CallLogEntryWire) -> Color {
-        if item.isIntercepted {
-            return .orange
-        }
-        if item.direction == "inbound" && (item.answered_at_ms?.value ?? 0) == 0 {
-            return .red
-        }
-        return .primary
     }
 }
 

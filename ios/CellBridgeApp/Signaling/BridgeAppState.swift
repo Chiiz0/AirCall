@@ -48,6 +48,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     public var isDemoMode: Bool = false {
         didSet {
             if oldValue != isDemoMode { resetSMSNavigation() }
+            if oldValue && !isDemoMode { callShieldPolicy = LocalBridgeStore.shared.loadCallShieldPolicy() }
         }
     }
     public var latestAlerts: [SystemAlertWire] = []
@@ -326,40 +327,22 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     public func updateCallShieldPolicy(_ mutate: (inout CallShieldPolicyWire) -> Void) {
         var next = callShieldPolicy
         mutate(&next)
-        if next.enabled == true {
+        if !isDemoMode, next.enabled == true {
             next.contact_hashes = ContactResolver.shared.allIndexedContactHashes()
         }
         next.updated_at_ms = ProtoInt64(Int64(Date().timeIntervalSince1970 * 1000))
         callShieldPolicy = next
-        LocalBridgeStore.shared.saveCallShieldPolicy(next)
-
         if !isDemoMode {
+            LocalBridgeStore.shared.saveCallShieldPolicy(next)
             var env = BridgeEnvelope(type: "shield.policy_update")
             env.call_shield_policy = next
             wsClient.send(env, queueIfOffline: true)
         }
     }
 
-    /// One-tap activation of cross-ROM smart anti-spam rules across active SIM cards.
+    /// Pausing the shield must not change individual SIM or cloud preferences.
     public func setOneTapSmartShield(enabled: Bool) {
-        updateCallShieldPolicy { pol in
-            pol.enabled = enabled
-            if enabled {
-                if pol.cloud_lookup_enabled == nil { pol.cloud_lookup_enabled = true }
-                if pol.federated_learning_enabled == nil { pol.federated_learning_enabled = true }
-                if (pol.feed_refresh_interval_hours ?? 0) <= 0 { pol.feed_refresh_interval_hours = 12 }
-                for slot in [Int32(0), Int32(1)] {
-                    pol.updateRule(forSlot: slot) { r in
-                        if r.enabled == nil { r.enabled = true }
-                        if r.block_anonymous == nil { r.block_anonymous = true }
-                        if r.block_marketing == nil { r.block_marketing = true }
-                        if r.block_virtual_operators == nil { r.block_virtual_operators = true }
-                        if r.allow_repeated_calls == nil { r.allow_repeated_calls = true }
-                    }
-                }
-            }
-        }
-        pairingBannerMessage = enabled ? "已一键开启系统级智能防骚扰与云端情报联防" : "已暂停全局骚扰拦截"
+        updateCallShieldPolicy { $0.enabled = enabled }
     }
 
     public func addRemoteShieldFeedURL(_ rawURL: String) {
@@ -378,7 +361,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             }
             pol.remote_feed_urls = urls
         }
-        pairingBannerMessage = "已添加云端规则订阅源，服务端正在同步..."
+        pairingBannerMessage = "已添加订阅源"
     }
 
     public func removeRemoteShieldFeedURL(_ url: String) {
@@ -391,14 +374,13 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         var next = callShieldPolicy
         next.updated_at_ms = ProtoInt64(Int64(Date().timeIntervalSince1970 * 1000))
         callShieldPolicy = next
-        LocalBridgeStore.shared.saveCallShieldPolicy(next)
-
         if !isDemoMode {
+            LocalBridgeStore.shared.saveCallShieldPolicy(next)
             var env = BridgeEnvelope(type: "shield.feed_refresh")
             env.call_shield_policy = next
             wsClient.send(env, queueIfOffline: false)
         }
-        pairingBannerMessage = "已请求服务端立即拉取并更新云端规则订阅库..."
+        pairingBannerMessage = "已请求更新订阅源"
     }
 
     public func addToWhitelist(_ rawNumber: String) {
@@ -415,7 +397,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
                 normKeys.isDisjoint(with: PhoneNumberNormalizer.matchKeys(for: $0))
             }
         }
-        pairingBannerMessage = "已将 \(cleaned) 加入白名单 (永不拦截)"
+        pairingBannerMessage = "已将 \(cleaned) 加入白名单"
     }
 
     public func removeFromWhitelist(_ number: String) {
@@ -439,7 +421,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
                 normKeys.isDisjoint(with: PhoneNumberNormalizer.matchKeys(for: $0))
             }
         }
-        pairingBannerMessage = "已将 \(cleaned) 加入黑名单拦截"
+        pairingBannerMessage = "已将 \(cleaned) 加入黑名单"
     }
 
     public func removeFromBlacklist(_ number: String) {

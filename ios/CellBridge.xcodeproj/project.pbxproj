@@ -32,6 +32,11 @@
 		BB55C0DE0000000000000201 /* SMSRouting.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000101; };
 		BB55C0DE0000000000000202 /* SmsComposer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000102; };
 		BB55C0DE0000000000000203 /* SmsChatDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000103; };
+		BB55C0DE0000000000000204 /* CallShieldPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000104; };
+		BB55C0DE0000000000000205 /* ShieldNumbersView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000105; };
+		BB55C0DE0000000000000206 /* ShieldCloudView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000106; };
+		BB55C0DE0000000000000207 /* ShieldRuleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000107; };
+		BB55C0DE0000000000000208 /* CallRecordLabel.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000108; };
 		9527C03327569929DA1D559A /* SmsConversationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C2A39BFBA89E7509E7FA1BB; };
 		66EB470AAC0CC6AE0D53FA98 /* GatewayStatusView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6DA1CF5DF748CC971A67C00; };
 		D4C3B2A10011223344556677 /* CallShieldView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5D4C3B20011223344556688; };
@@ -110,6 +115,11 @@
 		BB55C0DE0000000000000101 /* SMSRouting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SMSRouting.swift"; path = "CellBridgeApp/Shared/SMSRouting.swift"; sourceTree = "<group>"; };
 		BB55C0DE0000000000000102 /* SmsComposer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SmsComposer.swift"; path = "CellBridgeApp/UI/SmsComposer.swift"; sourceTree = "<group>"; };
 		BB55C0DE0000000000000103 /* SmsChatDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SmsChatDetailView.swift"; path = "CellBridgeApp/UI/SmsChatDetailView.swift"; sourceTree = "<group>"; };
+		BB55C0DE0000000000000104 /* CallShieldPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CallShieldPresentation.swift"; path = "CellBridgeApp/Shared/CallShieldPresentation.swift"; sourceTree = "<group>"; };
+		BB55C0DE0000000000000105 /* ShieldNumbersView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ShieldNumbersView.swift"; path = "CellBridgeApp/UI/ShieldNumbersView.swift"; sourceTree = "<group>"; };
+		BB55C0DE0000000000000106 /* ShieldCloudView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ShieldCloudView.swift"; path = "CellBridgeApp/UI/ShieldCloudView.swift"; sourceTree = "<group>"; };
+		BB55C0DE0000000000000107 /* ShieldRuleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ShieldRuleView.swift"; path = "CellBridgeApp/UI/ShieldRuleView.swift"; sourceTree = "<group>"; };
+		BB55C0DE0000000000000108 /* CallRecordLabel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CallRecordLabel.swift"; path = "CellBridgeApp/UI/CallRecordLabel.swift"; sourceTree = "<group>"; };
 		5C2A39BFBA89E7509E7FA1BB /* SmsConversationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SmsConversationsView.swift"; path = "CellBridgeApp/UI/SmsConversationsView.swift"; sourceTree = "<group>"; };
 		5AF28E5BDDB050E05EF4934B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "Info.plist"; path = "NotificationServiceExt/Info.plist"; sourceTree = "<group>"; };
 		AA11BB22CC33DD44EE550004 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "PrivacyInfo.xcprivacy"; path = "NotificationServiceExt/PrivacyInfo.xcprivacy"; sourceTree = "<group>"; };
@@ -177,6 +187,11 @@
 				BB55C0DE0000000000000101,
 				BB55C0DE0000000000000102,
 				BB55C0DE0000000000000103,
+				BB55C0DE0000000000000104,
+				BB55C0DE0000000000000105,
+				BB55C0DE0000000000000106,
+				BB55C0DE0000000000000107,
+				BB55C0DE0000000000000108,
 				5C2A39BFBA89E7509E7FA1BB,
 				5AF28E5BDDB050E05EF4934B,
 				AA11BB22CC33DD44EE550004,
@@ -333,6 +348,11 @@
 				BB55C0DE0000000000000201,
 				BB55C0DE0000000000000202,
 				BB55C0DE0000000000000203,
+				BB55C0DE0000000000000204,
+				BB55C0DE0000000000000205,
+				BB55C0DE0000000000000206,
+				BB55C0DE0000000000000207,
+				BB55C0DE0000000000000208,
 				9527C03327569929DA1D559A,
 				66EB470AAC0CC6AE0D53FA98,
 				D4C3B2A10011223344556677,
