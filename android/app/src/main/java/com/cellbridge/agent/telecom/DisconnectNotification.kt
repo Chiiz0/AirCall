@@ -30,18 +30,7 @@ internal class DisconnectNotification {
             if (submitted && (!active || activeAttempted ||
                     extras?.containsKey(Call.EXTRA_IS_SUPPRESSED_BY_DO_NOT_DISTURB) != true)) return
             if (extras?.getBoolean(Call.EXTRA_IS_SUPPRESSED_BY_DO_NOT_DISTURB) == true) return
-            val account = details.accountHandle?.componentName ?: return
-            if (account.packageName != "com.android.phone" ||
-                !HeadlessDialerController.isCellBridgeDefaultDialer(service)) return
-            val info = service.packageManager.getPackageInfo("com.android.server.telecom", 0)
-            if (info.applicationInfo?.flags?.and(ApplicationInfo.FLAG_SYSTEM) != ApplicationInfo.FLAG_SYSTEM) return
-            val number = details.handle?.takeIf { it.scheme == "tel" }?.schemeSpecificPart
-            if (number.isNullOrBlank()) {
-                if (details.callDirection != Call.Details.DIRECTION_INCOMING) return
-            } else if (number.any { it == '*' || it == '#' } ||
-                service.getSystemService(TelephonyManager::class.java).isEmergencyNumber(number)) return
-            if (!eligible(info.longVersionCode, details.state, details.callProperties,
-                    extras?.keySet().orEmpty(), settings.enabled)) return
+            if (!supportedCall(service, settings, details)) return
             if (active) activeAttempted = true
             call.putExtras(Bundle().apply {
                 putBoolean(Call.EXTRA_IS_SUPPRESSED_BY_DO_NOT_DISTURB, true)
@@ -66,6 +55,22 @@ internal class DisconnectNotification {
         private const val SKIP_PROPERTIES = Call.Details.PROPERTY_EMERGENCY_CALLBACK_MODE or
             Call.Details.PROPERTY_NETWORK_IDENTIFIED_EMERGENCY_CALL or Call.Details.PROPERTY_SELF_MANAGED or
             Call.Details.PROPERTY_CONFERENCE or Call.Details.PROPERTY_IS_EXTERNAL_CALL
+
+        internal fun supportedCall(service: BridgeInCallService, settings: QuietGatewaySettings,
+                                   details: Call.Details): Boolean {
+            if (service !is HeadlessInCallService || !settings.enabled || !settings.hasCallVibration ||
+                details.accountHandle?.componentName?.packageName != "com.android.phone" ||
+                !HeadlessDialerController.isCellBridgeDefaultDialer(service)) return false
+            val info = service.packageManager.getPackageInfo("com.android.server.telecom", 0)
+            if (info.applicationInfo?.flags?.and(ApplicationInfo.FLAG_SYSTEM) != ApplicationInfo.FLAG_SYSTEM) return false
+            val number = details.handle?.takeIf { it.scheme == "tel" }?.schemeSpecificPart
+            if (number.isNullOrBlank()) {
+                if (details.callDirection != Call.Details.DIRECTION_INCOMING) return false
+            } else if (number.any { it == '*' || it == '#' } ||
+                service.getSystemService(TelephonyManager::class.java).isEmergencyNumber(number)) return false
+            return eligible(info.longVersionCode, details.state, details.callProperties,
+                details.extras?.keySet().orEmpty(), settings.enabled)
+        }
 
         // This OEM's generic putExtras path can change these fields even if
         // they are absent from the new bundle. Do not touch such calls.

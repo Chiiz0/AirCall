@@ -229,6 +229,9 @@ open class BridgeInCallService : InCallService() {
             return
         }
         if (state == Call.STATE_ACTIVE) {
+            if (!entry.wasActive && entry.backgroundAnswer != null) {
+                Log.i(TAG, "Gateway background answer reached ACTIVE")
+            }
             entry.wasActive = true
         }
         observer?.onCallStateChanged(
@@ -254,6 +257,7 @@ open class BridgeInCallService : InCallService() {
         val bridgedOutgoing: Boolean,
         @Volatile var wasActive: Boolean,
         @Volatile var answerSubmitted: Boolean = false,
+        @Volatile var backgroundAnswer: BackgroundAnswer? = null,
         val dtmfMutex: Mutex = Mutex(),
         var callback: Call.Callback? = null
     ) {
@@ -411,15 +415,52 @@ open class BridgeInCallService : InCallService() {
             }.getOrDefault(false)
         }
 
+        private fun useBackgroundAnswer(entry: TrackedCall): Boolean {
+            val service = activeInstance ?: return false
+            val details = entry.call.details ?: return false
+            return runCatching {
+                BackgroundAnswer.eligible(
+                    DisconnectNotification.supportedCall(service, service.quietSettings, details),
+                    callById.size == 1 && !hasPendingOutboundCall(), details.videoState, details.state
+                ) && TelecomBackgroundAudio.available
+            }.getOrDefault(false)
+        }
+
         fun answerCall(callId: String): Boolean {
             val entry = resolveTrackedCall(callId) ?: return false
             if (!entry.canAnswer || callById[callId] !== entry) return false
-            runCatching { entry.call.answer(VideoProfile.STATE_AUDIO_ONLY) }
-                .onFailure { Log.w(TAG, "Telecom failed to answer $callId", it) }
-                .getOrElse { return false }
+            val background = useBackgroundAnswer(entry)
+            if (!entry.canAnswer || callById[callId] !== entry) return false
+            // Publish ownership before Binder can deliver a fast state change.
+            if (background) entry.backgroundAnswer = BackgroundAnswer()
             entry.answerSubmitted = true
-            Log.i(TAG, "Submitted cellular answer $callId (STATE_AUDIO_ONLY)")
+            try {
+                if (background) TelecomBackgroundAudio.enter(entry.call)
+                else entry.call.answer(VideoProfile.STATE_AUDIO_ONLY)
+            } catch (e: Exception) {
+                entry.answerSubmitted = false
+                entry.backgroundAnswer = null
+                Log.w(TAG, "Telecom answer failed background=$background", e)
+                return false
+            }
+            Log.i(TAG, "Submitted cellular answer background=$background")
             return true
+        }
+
+        internal fun hasBackgroundAnswer(callId: String) = callById[callId]?.backgroundAnswer != null
+
+        internal fun advanceBackgroundAnswer(
+            callId: String, check: BackgroundAnswer.Check, protect: () -> Boolean, afterFirstExit: () -> Unit
+        ): Boolean {
+            val entry = callById[callId] ?: return true
+            val answer = entry.backgroundAnswer ?: return true
+            return answer.advance(check, liveState = {
+                if (callById[callId] === entry && !entry.wasActive && entry.answerSubmitted)
+                    entry.call.details?.state else null
+            }, protect = protect, afterFirstExit = afterFirstExit, exit = {
+                TelecomBackgroundAudio.promote(entry.call)
+                Log.i(TAG, "Gateway AUDIO_PROCESSING -> ACTIVE requested check=$check")
+            })
         }
 
         internal fun rejectRinging(callId: String): Boolean {

@@ -55,9 +55,11 @@ import com.cellbridge.agent.sms.GatewaySmsReads
 import com.cellbridge.agent.sms.SmsContentObserver
 import com.cellbridge.agent.sms.SmsDeliveryCallbacks
 import com.cellbridge.agent.sms.SmsIngestHub
+import com.cellbridge.agent.telecom.BackgroundAnswer
 import com.cellbridge.agent.telecom.BridgeInCallService
 import com.cellbridge.agent.telecom.CallLifecycleObserver
 import com.cellbridge.agent.telecom.DualSimTelecomController
+import com.cellbridge.agent.telecom.TelecomBackgroundAudio
 import org.webrtc.SessionDescription
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
@@ -269,6 +271,9 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
                 oemHarassmentSync.start()
             }
             displayGuard.checkAccess()
+            if (quietSettings.enabled && quietSettings.hasCallVibration) {
+                Log.i(TAG, "Gateway background answer API available=" + TelecomBackgroundAudio.available)
+            }
             quietSettings.syncInbox()
         }.start()
 
@@ -433,6 +438,12 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
             !BridgeInCallService.isBridgedOutgoing(callId)) return@dispatchCallEvent
 
         val mapped = when (telecomState) {
+            Call.STATE_AUDIO_PROCESSING, Call.STATE_SIMULATED_RINGING -> {
+                // The network has answered but Telecom has not released audio
+                // focus yet. Only a subsequent ACTIVE can start the bridge.
+                advanceBackgroundAnswer(callId, BackgroundAnswer.Check.STATE_CHANGED)
+                return@dispatchCallEvent
+            }
             Call.STATE_CONNECTING -> {
                 acquireCallWakeLock()
                 promoteForegroundCallMode(inCall = true)
@@ -555,7 +566,13 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
                 recheck = audioEngine::recheckBeforeAnswer,
                 submit = { id ->
                     synchronized(submissionLock) { !stopping && BridgeInCallService.answerCall(id) }.also { submitted ->
-                        if (submitted) displayGuard.answered(id) { calls.owns(id) }
+                        if (submitted) {
+                            displayGuard.answered(id) { calls.owns(id) }
+                            if (BridgeInCallService.hasBackgroundAnswer(id)) {
+                                scheduleAnswerCheck(id, BackgroundAnswer.Check.PICKUP_CHECK, 1_200L)
+                                scheduleAnswerCheck(id, BackgroundAnswer.Check.PICKUP_DEADLINE, 5_000L)
+                            }
+                        }
                     }
                 },
                 failed = { callId, detail ->
@@ -759,6 +776,24 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
     fun getSignalingRttMs(): Long? = if (::signalingClient.isInitialized) signalingClient.currentRttMs else null
     fun getActiveRelayNodeSummary(): String =
         if (::signalingClient.isInitialized) signalingClient.activeNodeSummary else ""
+
+    private fun scheduleAnswerCheck(id: String, check: BackgroundAnswer.Check, delayMs: Long) {
+        disconnectChecks.postDelayed({
+            signalingClient.dispatchCallEvent { advanceBackgroundAnswer(id, check) }
+        }, delayMs)
+    }
+
+    private fun advanceBackgroundAnswer(id: String, check: BackgroundAnswer.Check) {
+        if (!calls.owns(id) || audioEngine.waitingForRemoval() == id) return
+        val ok = synchronized(submissionLock) {
+            if (stopping) return
+            BridgeInCallService.advanceBackgroundAnswer(id, check, { audioEngine.recheckBeforeAnswer(id) }) {
+                scheduleAnswerCheck(id, BackgroundAnswer.Check.EXIT_CHECK, 800L)
+                scheduleAnswerCheck(id, BackgroundAnswer.Check.EXIT_DEADLINE, 3_000L)
+            }
+        }
+        if (!ok) failMedia(id, "Gateway background answer did not complete ($check)")
+    }
 
     private fun endBridge(callId: String, disconnect: Boolean = false) {
         if (!calls.end(callId)) return
