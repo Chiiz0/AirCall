@@ -26,6 +26,7 @@ struct CallRecordLabel: View {
     var body: some View {
         let number = item.callableNumber
         let name = number.flatMap { state.displayName(for: $0) }
+        let displayNumber = number.map(PhoneNumberDisplay.grouped)
         let isLarge = typeSize.isAccessibilitySize
         let layout = isLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3)) : AnyLayout(HStackLayout(spacing: 5))
         HStack(spacing: 10) {
@@ -37,10 +38,11 @@ struct CallRecordLabel: View {
                 .accessibilityLabel(item.isIntercepted ? "已拦截" : item.direction == "outbound" ? "去电" : "来电")
             VStack(alignment: .leading, spacing: 4) {
                 layout {
-                    Text(name ?? number ?? "未知号码")
+                    Text(name ?? displayNumber ?? "未知号码")
                         .font(.body.weight(.medium))
                         .foregroundStyle(missed ? Color.red : .primary)
                         .lineLimit(isLarge ? nil : 1)
+                        .minimumScaleFactor(isLarge ? 1 : 0.85)
                         .truncationMode(.middle)
                     if !isLarge { Spacer(minLength: 0) }
                     if let ms = item.started_at_ms?.value, ms > 0 {
@@ -49,8 +51,8 @@ struct CallRecordLabel: View {
                             .layoutPriority(1)
                     }
                 }
-                if name != nil, let number {
-                    Text(number).font(.subheadline).foregroundStyle(.secondary)
+                if name != nil, let displayNumber {
+                    Text(displayNumber).font(.subheadline).foregroundStyle(.secondary)
                 }
                 layout {
                     HStack(spacing: 5) {

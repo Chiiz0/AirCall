@@ -212,7 +212,6 @@ private struct SMSThreadRow: View {
 
     private var textInset: CGFloat { typeSize.isAccessibilitySize ? 20 : (sidebar ? 66 : 80) }
     private var preview: StoredSMSItem { thread.previewMessage }
-    private var name: String { thread.peerDisplayName ?? thread.peerNumber }
     private var timestamp: String {
         let date = Date(timeIntervalSince1970: Double(preview.timestampMs) / 1000)
         if Calendar.current.isDateInToday(date) { return date.formatted(date: .omitted, time: .shortened) }
@@ -224,7 +223,7 @@ private struct SMSThreadRow: View {
     }
 
     var body: some View {
-        let region = thread.peerDisplayName == nil ? PhoneRegion.label(for: thread.peerNumber) : nil
+        let peer = SMSPeerDisplay(thread.peerNumber, name: thread.peerDisplayName)
         VStack(alignment: .leading, spacing: 0) {
             Button(action: open) {
                 HStack(spacing: 0) {
@@ -234,15 +233,15 @@ private struct SMSThreadRow: View {
                         .frame(width: 20)
                         .accessibilityLabel(thread.unreadCount > 0 ? "\(thread.unreadCount) 条未读" : "")
                     if !typeSize.isAccessibilitySize {
-                        SMSAvatar(name: thread.peerDisplayName, size: sidebar ? 38 : 48)
+                        SMSAvatar(name: peer.name, size: sidebar ? 38 : 48)
                             .padding(.trailing, sidebar ? 8 : 12)
                     }
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            Text(name)
+                            Text(peer.title)
                                 .font(.headline)
                                 .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
-                                .truncationMode(thread.peerDisplayName == nil ? .middle : .tail)
+                                .truncationMode(peer.name == nil ? .middle : .tail)
                                 .minimumScaleFactor(0.9)
                             if let draftSlot {
                                 SIMSlotBadge(slot: draftSlot)
@@ -258,7 +257,7 @@ private struct SMSThreadRow: View {
                                     .accessibilityHidden(true)
                             }
                         }
-                        if let region {
+                        if let region = peer.region {
                             SMSPeerMetadata(primary: nil, region: region)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -273,7 +272,7 @@ private struct SMSThreadRow: View {
                             }
                             Text(draft ?? thread.previewBody)
                                 .foregroundStyle(.secondary)
-                                .lineLimit(2, reservesSpace: region == nil && !typeSize.isAccessibilitySize
+                                .lineLimit(2, reservesSpace: peer.region == nil && !typeSize.isAccessibilitySize
                                            && preview.extractedOtp == nil)
                         }
                         .font(.subheadline)

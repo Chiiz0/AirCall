@@ -63,16 +63,6 @@ struct SIMPreferences: Codable, Equatable {
 }
 
 enum SMSRouting {
-    /// Display only. Preserve service IDs, masked senders and the original
-    /// number used for copying, dialing, thread selection and SMS delivery.
-    static func displayNumber(_ raw: String) -> String {
-        guard let match = raw.wholeMatch(of: #/(\+86)?(1[3-9][0-9])([0-9]{4})([0-9]{4})/#) else {
-            return raw
-        }
-        let (_, country, prefix, middle, last) = match.output
-        return "\(country == nil ? "" : "+86 ")\(prefix) \(middle) \(last)"
-    }
-
     /// The notification body and OTP stay separate from the lock-screen title.
     /// Pass only a confirmed, zero-based Android slot index.
     static func notificationTitle(

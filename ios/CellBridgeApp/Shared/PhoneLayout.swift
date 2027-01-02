@@ -1,5 +1,34 @@
 import Foundation
 
+/// Display only. Leave service IDs, masked senders and other countries intact.
+/// Continue to use the original handle for matching, copying, dialing and SMS.
+enum PhoneNumberDisplay {
+    static func grouped(_ raw: String) -> String {
+        guard let match = raw.wholeMatch(of: #/(\+86|0086|86)?(1[3-9][0-9])([0-9]{4})([0-9]{4})/#) else {
+            return raw
+        }
+        let (_, country, prefix, middle, last) = match.output
+        let mobile = "\(prefix) \(middle) \(last)"
+        return country.map { "\($0) \(mobile)" } ?? mobile
+    }
+}
+
+/// The inbox and the open conversation share one sender identity. A saved
+/// name replaces both lines, while the number remains available on demand.
+struct SMSPeerDisplay {
+    let name: String?
+    let number: String
+    let region: String?
+    var title: String { name ?? number }
+
+    init(_ raw: String, name: String?) {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.name = trimmed?.isEmpty == false ? trimmed : nil
+        self.number = PhoneNumberDisplay.grouped(raw)
+        self.region = self.name == nil ? PhoneRegion.label(for: raw) : nil
+    }
+}
+
 /// Presentation only. The system phone handle always keeps the original number.
 struct CallerIdentity: Equatable {
     let number: String

@@ -4,13 +4,30 @@ import Testing
 
 @Suite("SMS addressing and line selection")
 struct SMSRoutingTests {
-    @Test("Chat titles group mainland mobile numbers and preserve other sender IDs")
+    @Test("Inbox and chat share a contact title or a grouped number with an optional region")
+    func peerDisplay() {
+        let contact = SMSPeerDisplay("13912345678", name: " 林夏 ")
+        #expect(contact.title == "林夏")
+        #expect(contact.number == "139 1234 5678")
+        #expect(contact.region == nil)
+        let unknown = SMSPeerDisplay("13912345678", name: " ")
+        #expect(unknown.name == nil)
+        #expect(unknown.title == "139 1234 5678")
+        #expect(unknown.region == "江苏 常州")
+        let bank = SMSPeerDisplay("95555", name: nil)
+        #expect(bank.title == "95555")
+        #expect(bank.region == nil)
+    }
+
+    @Test("Recent calls and SMS group only complete mainland mobile numbers")
     func chatNumberDisplay() {
-        #expect(SMSRouting.displayNumber("13800138000") == "138 0013 8000")
-        #expect(SMSRouting.displayNumber("+8619900010002") == "+86 199 0001 0002")
+        #expect(PhoneNumberDisplay.grouped("13800138000") == "138 0013 8000")
+        #expect(PhoneNumberDisplay.grouped("+8619900010002") == "+86 199 0001 0002")
+        #expect(PhoneNumberDisplay.grouped("008613800138000") == "0086 138 0013 8000")
+        #expect(PhoneNumberDisplay.grouped("8613800138000") == "86 138 0013 8000")
         for address in ["", "+86", "10086", "10690000889", "138****8000", "Bank13800138000",
                         "+14155552671", "+86 138-0013-8000", "138001380001"] {
-            #expect(SMSRouting.displayNumber(address) == address)
+            #expect(PhoneNumberDisplay.grouped(address) == address)
         }
     }
 

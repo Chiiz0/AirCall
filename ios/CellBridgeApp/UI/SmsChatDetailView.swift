@@ -64,11 +64,9 @@ public struct SmsChatDetailView: View {
 
     @ToolbarContentBuilder private var contactTitle: some ToolbarContent {
         let title = ToolbarItem(placement: .topBarLeading) {
-            let name = state.displayName(for: target.peer)
-            let number = SMSRouting.displayNumber(target.peer)
-            let region = name == nil ? PhoneRegion.label(for: target.peer) : nil
+            let peer = SMSPeerDisplay(target.peer, name: state.displayName(for: target.peer))
             let compact = verticalSizeClass == .compact
-            let layout = name != nil || compact
+            let layout = peer.name != nil || compact
                 ? AnyLayout(HStackLayout(spacing: 10))
                 : AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
             Menu {
@@ -77,17 +75,17 @@ public struct SmsChatDetailView: View {
                         UIPasteboard.general.string = target.peer
                     }
                 } header: {
-                    if name != nil { Text(verbatim: number) }
+                    if peer.name != nil { Text(verbatim: peer.number) }
                 }
             } label: {
                 layout {
-                    if let name {
+                    if let name = peer.name {
                         SMSAvatar(name: name, size: compact ? 30 : 36)
                     }
-                    Text(name ?? number)
+                    Text(peer.title)
                         .font(.headline)
-                        .truncationMode(name == nil ? .middle : .tail)
-                    if let region {
+                        .truncationMode(peer.name == nil ? .middle : .tail)
+                    if let region = peer.region {
                         SMSPeerMetadata(primary: nil, region: region)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
@@ -95,7 +93,7 @@ public struct SmsChatDetailView: View {
                 }
                 .lineLimit(1)
                 .minimumScaleFactor(0.82)
-                .dynamicTypeSize(...(region == nil ? DynamicTypeSize.xxxLarge : .xLarge))
+                .dynamicTypeSize(...(peer.region == nil ? DynamicTypeSize.xxxLarge : .xLarge))
                 .foregroundStyle(.primary)
                 // An unbounded name can push both toolbar actions into the overflow menu.
                 .frame(minWidth: 44, maxWidth: compact ? 300 : 192,
@@ -134,6 +132,7 @@ private struct SMSMessageTimeline: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var atEnd: Bool?
+    @State private var followKeyboard = false
     @State private var positioned = false
     @State private var highlightedID: String?
     @State private var deleting: StoredSMSItem?
@@ -221,7 +220,14 @@ private struct SMSMessageTimeline: View {
                 if id != nil { state.markThreadRead(target.peer) }
             }
             .onChange(of: focused) { _, editing in
-                if editing && nearBottom { scrollToEnd(proxy) }
+                followKeyboard = editing && nearBottom && highlightedID == nil
+                if followKeyboard { scrollToEnd(proxy) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                // A short conversation can become scrollable only after the keyboard settles.
+                guard followKeyboard, focused else { return }
+                followKeyboard = false
+                scrollToEnd(proxy)
             }
         }
         .confirmationDialog("从本机删除这条短信？",
