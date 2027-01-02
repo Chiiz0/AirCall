@@ -1,0 +1,235 @@
+import SwiftUI
+
+struct SMSComposer: View {
+    let state: BridgeAppState
+    let recipient: String
+    @Binding var draft: SMSDraft
+    @FocusState.Binding var focused: Bool
+    let onSent: (String, Int32) -> Void
+    @State private var sendFailed = false
+
+    private var lines: [SMSLine] { SMSRouting.lines(state.sims) }
+    private var selected: SMSLine? { lines.first { $0.id == draft.subID } }
+    private var number: String? { SMSRouting.recipient(recipient) }
+    private var hasText: Bool { !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    private var notice: String? {
+        if lines.isEmpty { return "等待网关同步 SIM 卡" }
+        if selected == nil { return "原 SIM 卡不可用，请重新选卡" }
+        if !recipient.isEmpty, number == nil { return "请输入有效的收件人号码" }
+        if state.isDemoMode { return "演示模式，短信不会实际发出" }
+        if !state.serverConnected { return "连接已断开，短信将在重连后发送" }
+        if !state.androidOnline { return "安卓网关离线" }
+        return nil
+    }
+
+    var body: some View {
+        VStack(spacing: 5) {
+            if let notice {
+                Text(notice)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            HStack(alignment: .bottom, spacing: 8) {
+                lineMenu
+                HStack(alignment: .bottom, spacing: 2) {
+                    TextField("短信", text: $draft.text, axis: .vertical)
+                        .focused($focused)
+                        .lineLimit(1...5)
+                        .padding(.leading, 14)
+                        .padding(.vertical, 11)
+                        .frame(minHeight: 44)
+                        .accessibilityLabel("短信内容")
+                        .accessibilityIdentifier("sms.body")
+                    Button {
+                        guard let number, let selected else { return }
+                        guard state.sendSMS(to: number, body: draft.text, subID: selected.id) else {
+                            sendFailed = true
+                            return
+                        }
+                        draft.text = ""
+                        onSent(number, selected.id)
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 32, weight: .semibold))
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(.white, hasText && number != nil && selected != nil ? Color.green : Color(.systemGray3))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!hasText || number == nil || selected == nil)
+                    .accessibilityLabel("发送短信")
+                    .accessibilityHint(selected.map { "使用 SIM 卡 \($0.slot)，\($0.carrier)" } ?? "")
+                    .accessibilityIdentifier("sms.send")
+                }
+                .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 22))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 22).strokeBorder(Color(.separator), lineWidth: 0.8)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.bar)
+        .onChange(of: lines, initial: true) {
+            if draft.subID == nil, !lines.isEmpty {
+                draft.subID = lines.first(where: { $0.id == state.selectedDialSubID })?.id ?? lines.first?.id
+            }
+        }
+        .alert("短信未能加入发送队列", isPresented: $sendFailed) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("已保留短信内容，请检查 SIM 卡和本机存储空间后重试。")
+        }
+    }
+
+    private var lineMenu: some View {
+        Menu {
+            Picker("发送号码", selection: $draft.subID) {
+                if selected == nil {
+                    Text("请选择 SIM 卡").tag(draft.subID).disabled(true)
+                }
+                ForEach(lines) { line in
+                    let suffix = line.phoneNumber.map { "\n\($0)" } ?? ""
+                    Label("\(line.carrier)\(suffix)", systemImage: "\(line.slot).square.fill")
+                        .tag(Optional(line.id))
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 5) {
+                if let selected {
+                    SIMSlotBadge(slot: selected.slot, selected: true)
+                } else {
+                    Image(systemName: "simcard").font(.body)
+                }
+                Image(systemName: "chevron.down").font(.caption2.bold())
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 38)
+            .background(selected == nil ? Color.secondary : Color.accentColor, in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .menuOrder(.fixed)
+        .disabled(lines.isEmpty)
+        .accessibilityLabel("选择发送卡")
+        .accessibilityValue(selected.map { "SIM 卡 \($0.slot)，\($0.carrier)" } ?? "未选择")
+        .accessibilityIdentifier("sms.line")
+        .sensoryFeedback(.selection, trigger: draft.subID)
+    }
+}
+
+struct NewSmsComposeSheet: View {
+    let state: BridgeAppState
+    let onSent: (String, Int32) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var recipient = ""
+    @State private var draft = SMSDraft()
+    @State private var showContacts = false
+    @State private var confirmDiscard = false
+    @FocusState private var editingRecipient: Bool
+    @FocusState private var editingBody: Bool
+
+    private var suggestions: [SMSThreadSummary] {
+        let query = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
+        let number = PhoneNumberNormalizer.normalize(query)
+        return Array(state.threads.lazy.filter { thread in
+            (query.isEmpty || thread.peerNumber.contains(number) || thread.peerDisplayName?.localizedStandardContains(query) == true)
+                && SMSRouting.recipient(thread.peerNumber) != nil
+        }.prefix(8))
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Text("收件人").foregroundStyle(.secondary)
+                    TextField("号码", text: $recipient)
+                        .keyboardType(.phonePad)
+                        .textContentType(.telephoneNumber)
+                        .focused($editingRecipient)
+                        .accessibilityLabel("收件人号码")
+                        .accessibilityIdentifier("sms.recipient")
+                    if !recipient.isEmpty {
+                        Button("清除", systemImage: "xmark.circle.fill") {
+                            recipient = ""
+                            editingRecipient = true
+                        }
+                        .labelStyle(.iconOnly)
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 32, minHeight: 44)
+                    }
+                    Button { showContacts = true } label: {
+                        Image(systemName: "plus.circle").font(.title2)
+                            .frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("从通讯录选择收件人")
+                }
+                .padding(.leading, 18)
+                .padding(.trailing, 6)
+                .padding(.vertical, 4)
+                Divider()
+                let suggestions = editingRecipient ? self.suggestions : []
+                if !suggestions.isEmpty {
+                    List {
+                        Section(recipient.isEmpty ? "最近会话" : "匹配的会话") {
+                            ForEach(suggestions) { thread in
+                                Button { choose(thread.peerNumber) } label: {
+                                    HStack(spacing: 12) {
+                                        SMSAvatar(name: thread.peerDisplayName, size: 38)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            if let name = thread.peerDisplayName { Text(name).font(.headline) }
+                                            Text(thread.peerNumber)
+                                        }
+                                        Spacer()
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollDismissesKeyboard(.interactively)
+                } else {
+                    if let number = SMSRouting.recipient(recipient), let name = state.displayName(for: number) {
+                        Text(name).font(.subheadline).foregroundStyle(.secondary).padding(.top, 12)
+                    }
+                    Color.clear.contentShape(Rectangle()).onTapGesture { editingBody = true }
+                }
+                SMSComposer(state: state, recipient: recipient, draft: $draft, focused: $editingBody) { number, subID in
+                    onSent(number, subID)
+                    dismiss()
+                }
+            }
+            .navigationTitle("新建短信")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        if draft.text.isEmpty { dismiss() } else { confirmDiscard = true }
+                    }
+                }
+            }
+            .confirmationDialog("放弃这条短信？", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                Button("放弃短信", role: .destructive) { dismiss() }
+                Button("继续编辑", role: .cancel) {}
+            }
+            .interactiveDismissDisabled(!draft.text.isEmpty)
+            .task { editingRecipient = true }
+            .sheet(isPresented: $showContacts) {
+                SystemContactPhonePicker { choose($0) }
+            }
+        }
+    }
+
+    private func choose(_ raw: String) {
+        recipient = SMSRouting.recipient(raw) ?? raw
+        editingBody = true
+    }
+}

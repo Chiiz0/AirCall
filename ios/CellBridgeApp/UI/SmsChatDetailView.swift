@@ -1,0 +1,326 @@
+import SwiftUI
+import UIKit
+
+public struct SmsChatDetailView: View {
+    let state: BridgeAppState
+    let target: SMSDestination
+    @State private var draft: SMSDraft
+    @FocusState private var focused: Bool
+
+    public init(state: BridgeAppState, peerNumber: String, initialSubID: Int32) {
+        self.init(state: state, target: SMSDestination(peer: peerNumber, subID: initialSubID))
+    }
+
+    init(state: BridgeAppState, target: SMSDestination) {
+        self.state = state
+        self.target = target
+        var initial = state.smsDrafts[target.peer] ?? SMSDraft()
+        initial.subID = initial.subID ?? target.subID ?? state.messages(for: target.peer).last?.subId
+        _draft = State(initialValue: initial)
+    }
+
+    private var line: SMSLine? { SMSRouting.lines(state.sims).first { $0.id == draft.subID } }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            SMSMessageTimeline(state: state, target: target, focused: $focused)
+            SMSComposer(state: state, recipient: target.peer, draft: $draft, focused: $focused) { _, _ in
+                state.smsDrafts[target.peer] = nil
+            }
+        }
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
+        .toolbarBackground(Color(.systemBackground), for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                let name = state.displayName(for: target.peer)
+                Menu {
+                    Button("复制号码", systemImage: "doc.on.doc") {
+                        UIPasteboard.general.string = target.peer
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        SMSAvatar(name: name, size: 32)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(name ?? target.peer).font(.subheadline.weight(.semibold))
+                            if name != nil { Text(target.peer).font(.caption2).foregroundStyle(.secondary) }
+                        }
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        Image(systemName: "chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
+                    }
+                    .foregroundStyle(.primary)
+                    .frame(minHeight: 44)
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    if let line { state.placeCall(to: target.peer, subID: line.id) }
+                } label: {
+                    Image(systemName: "phone.fill")
+                }
+                .disabled(line == nil || state.activeCall != nil || state.isDemoMode || SMSRouting.recipient(target.peer) == nil)
+                .accessibilityLabel(line.map { "用 SIM 卡 \($0.slot) 拨打电话" } ?? "拨打电话")
+            }
+        }
+        .onChange(of: draft) {
+            if !draft.text.isEmpty || state.smsDrafts[target.peer] != nil {
+                state.smsDrafts[target.peer] = draft.text.isEmpty ? nil : draft
+            }
+        }
+    }
+}
+
+private struct SMSMessageTimeline: View {
+    let state: BridgeAppState
+    let target: SMSDestination
+    @FocusState.Binding var focused: Bool
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var nearBottom = false
+    @State private var highlightedID: String?
+    @State private var laidOut = false
+    @State private var deleting: StoredSMSItem?
+    @State private var retryError = false
+
+    init(state: BridgeAppState, target: SMSDestination, focused: FocusState<Bool>.Binding) {
+        self.state = state
+        self.target = target
+        self._focused = focused
+        self._highlightedID = State(initialValue: target.messageID)
+    }
+
+    var body: some View {
+        let messages = state.messages(for: target.peer)
+        let unread = messages.last { !$0.isRead && $0.direction == "inbound" }
+        let canRead = scenePhase == .active && state.selectedTab == .sms && nearBottom && highlightedID == nil
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
+                        let previous = index == 0 ? nil : messages[index - 1]
+                        let next = index + 1 < messages.count ? messages[index + 1] : nil
+                        SMSBubble(message: message, previous: previous, next: next,
+                                  highlighted: message.id == highlightedID,
+                                  retry: { retryError = !state.retryFailedOutboundSMS(message) },
+                                  delete: { deleting = message })
+                            .id(message.id)
+                    }
+                    Color.clear.frame(height: 10).id("sms.end")
+                }
+                .padding(.horizontal, 14)
+                .onGeometryChange(for: Bool.self) { geometry in
+                    let viewport = geometry.bounds(of: .scrollView)?.height ?? 0
+                    return geometry.frame(in: .scrollView).maxY <= viewport + 64
+                } action: { isAtEnd in
+                    nearBottom = isAtEnd
+                    laidOut = true
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .defaultScrollAnchor(target.messageID == nil ? .bottom : .top)
+            .modifier(ShortThreadAlignment())
+            .overlay {
+                if messages.isEmpty {
+                    ContentUnavailableView("还没有短信", systemImage: "message",
+                                           description: Text("输入内容，开始与\(target.peer)的会话。"))
+                        .allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !nearBottom, !messages.isEmpty {
+                    Button {
+                        scrollToEnd(proxy)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.down")
+                            if unread != nil { Text("新短信") }
+                        }
+                        .font(.subheadline.bold())
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .background(.regularMaterial, in: Capsule())
+                        .shadow(color: .black.opacity(0.1), radius: 4, y: 1)
+                    }
+                    .accessibilityLabel("跳到最新短信")
+                    .padding(12)
+                }
+            }
+            .task(id: laidOut) {
+                // The search keyboard and navigation transition both change the first layout.
+                guard laidOut else { return }
+                await Task.yield()
+                guard let id = highlightedID else {
+                    proxy.scrollTo("sms.end", anchor: .bottom)
+                    return
+                }
+                proxy.scrollTo(id, anchor: .center)
+                try? await Task.sleep(for: .seconds(2.5))
+                if !Task.isCancelled { highlightedID = nil }
+            }
+            .onChange(of: messages.last?.id) { previous, _ in
+                // Deleting the last message must not jump away from the reading position.
+                guard previous == nil || messages.contains(where: { $0.id == previous }) else { return }
+                if nearBottom || messages.last?.direction == "outbound" { scrollToEnd(proxy) }
+            }
+            .onChange(of: canRead ? unread?.id : nil, initial: true) { _, id in
+                if id != nil { state.markThreadRead(target.peer) }
+            }
+            .onChange(of: focused) { _, editing in
+                if editing && nearBottom { scrollToEnd(proxy) }
+            }
+        }
+        .confirmationDialog("从本机删除这条短信？",
+                            isPresented: .init(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                            titleVisibility: .visible, presenting: deleting) { message in
+            Button("删除短信", role: .destructive) { state.deleteSingleMessage(msgId: message.id) }
+            Button("取消", role: .cancel) {}
+        }
+        .alert("无法重新发送", isPresented: $retryError) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("请检查原 SIM 卡是否可用。需要换卡时，可复制短信内容后选择其他卡发送。")
+        }
+    }
+
+    private func scrollToEnd(_ proxy: ScrollViewProxy) {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+            proxy.scrollTo("sms.end", anchor: .bottom)
+        }
+    }
+}
+
+private struct ShortThreadAlignment: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.defaultScrollAnchor(.top, for: .alignment)
+        } else {
+            content
+        }
+    }
+}
+
+private struct SMSBubble: View {
+    let message: StoredSMSItem
+    let previous: StoredSMSItem?
+    let next: StoredSMSItem?
+    let highlighted: Bool
+    let retry: () -> Void
+    let delete: () -> Void
+    @State private var expanded = false
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var outgoing: Bool { message.direction == "outbound" }
+    private var failed: Bool { outgoing && message.deliveryStatus == .failed }
+    private var pending: Bool { outgoing && message.deliveryStatus == .queued }
+    private var timestamp: String { BridgeTimestampFormatter.formatListTimestamp(ms: message.timestampMs) }
+    private var showHeader: Bool { !sameGroup(as: previous) }
+    private var endsRun: Bool { next?.direction != message.direction || !sameGroup(as: next) }
+    private var status: String {
+        switch message.deliveryStatus {
+        case .queued: "等待发送"
+        case .sentToCarrier: "已发送"
+        case .delivered: "已送达"
+        case .failed: "发送失败"
+        case .unspecified: ""
+        }
+    }
+
+    private func sameGroup(as other: StoredSMSItem?) -> Bool {
+        guard let other, other.subId == message.subId, other.slotIndex == message.slotIndex,
+              abs(Double(message.timestampMs) - Double(other.timestampMs)) < 300_000 else { return false }
+        let day = Date(timeIntervalSince1970: Double(message.timestampMs) / 1000)
+        return Calendar.current.isDate(day, inSameDayAs: Date(timeIntervalSince1970: Double(other.timestampMs) / 1000))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if showHeader {
+                HStack(spacing: 6) {
+                    if message.slotIndex >= 0 { SIMSlotBadge(slot: Int(message.slotIndex) + 1) }
+                    Text(timestamp)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 17)
+                .padding(.bottom, 9)
+            }
+            VStack(alignment: outgoing ? .trailing : .leading, spacing: 3) {
+                bubble
+                if expanded {
+                    Text("\(message.simLabel) · \(timestamp)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if failed {
+                    Button(action: retry) {
+                        Label("发送失败，轻点重发", systemImage: "exclamationmark.circle.fill")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.red)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("使用原 SIM 卡重新发送")
+                } else if outgoing, pending || next == nil || expanded, !status.isEmpty {
+                    Text(status).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                }
+                if let otp = message.extractedOtp { CopyOTPButton(code: otp) }
+            }
+            .padding(outgoing ? .leading : .trailing, typeSize.isAccessibilitySize ? 20 : 64)
+            .frame(maxWidth: .infinity, alignment: outgoing ? .trailing : .leading)
+            .padding(.top, showHeader ? 0 : (previous?.direction == message.direction ? 3 : 10))
+        }
+    }
+
+    private var bubble: some View {
+        let shape = SMSBubbleShape(outgoing: outgoing, tail: endsRun)
+        return Text(message.body)
+            .font(.body)
+            .foregroundStyle(outgoing ? Color.white : Color.primary)
+            .multilineTextAlignment(.leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(outgoing ? Color(red: 0.06, green: 0.51, blue: 0.26) : Color(.systemGray5), in: shape)
+            .overlay {
+                if highlighted { shape.stroke(.orange, lineWidth: 2.5) }
+            }
+            .contentShape(.contextMenuPreview, shape)
+            .onTapGesture { expanded.toggle() }
+            .accessibilityLabel("\(outgoing ? "发出" : "收到")，\(message.simLabel)，\(timestamp)，\(message.body)\(outgoing ? "，" + status : "")")
+            .accessibilityHint("轻点查看或隐藏详情")
+            .contextMenu {
+                if let otp = message.extractedOtp {
+                    Button("复制验证码 \(otp)", systemImage: "key") { UIPasteboard.general.string = otp }
+                }
+                Button("复制短信", systemImage: "doc.on.doc") { UIPasteboard.general.string = message.body }
+                if failed { Button("用原卡重发", systemImage: "arrow.clockwise", action: retry) }
+                Button("删除", systemImage: "trash", role: .destructive, action: delete)
+            }
+    }
+}
+
+/// Draw the tail only on the final bubble in a run of messages from one side.
+private struct SMSBubbleShape: Shape {
+    let outgoing: Bool
+    let tail: Bool
+
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width, h = rect.height
+        let r = min(19, min(w, h) / 2)
+        guard tail else { return Path(roundedRect: rect, cornerRadius: r) }
+        var path = Path()
+        path.move(to: CGPoint(x: 0, y: r))
+        path.addArc(tangent1End: .zero, tangent2End: CGPoint(x: w, y: 0), radius: r)
+        path.addArc(tangent1End: CGPoint(x: w, y: 0), tangent2End: CGPoint(x: w, y: h), radius: r)
+        path.addArc(tangent1End: CGPoint(x: w, y: h), tangent2End: CGPoint(x: 0, y: h), radius: r)
+        path.addLine(to: CGPoint(x: r, y: h))
+        path.addQuadCurve(to: CGPoint(x: 8, y: h - 3), control: CGPoint(x: 12, y: h))
+        path.addQuadCurve(to: CGPoint(x: -5, y: h), control: CGPoint(x: 3, y: h + 0.5))
+        path.addQuadCurve(to: CGPoint(x: 0, y: h - 14), control: CGPoint(x: 0, y: h - 4))
+        path.closeSubpath()
+        let x = outgoing ? rect.maxX : rect.minX
+        return path.applying(CGAffineTransform(translationX: x, y: rect.minY).scaledBy(x: outgoing ? -1 : 1, y: 1))
+    }
+}

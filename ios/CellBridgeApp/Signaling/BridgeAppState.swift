@@ -9,16 +9,15 @@ public enum BridgeTab: Hashable, Sendable {
     case gateway
 }
 
-public struct SMSThreadSummary: Identifiable, Hashable, Sendable {
-    public var id: String { peerNumber }
-    public let peerNumber: String
-    public let peerDisplayName: String?
-    public let latestBody: String
-    public let latestSimLabel: String
-    public let latestSubId: Int32
-    public let latestTimestampMs: Int64
-    public let unreadCount: Int
-    public let latestOtp: String?
+struct SMSDestination: Hashable {
+    let peer: String
+    var subID: Int32?
+    var messageID: String?
+}
+
+struct SMSDraft: Equatable {
+    var text = ""
+    var subID: Int32?
 }
 
 @MainActor
@@ -46,9 +45,15 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     public var gatewayCommandPending: Bool { pendingGatewayCommand != nil }
     public var canControlGateway: Bool { serverConnected && androidOnline && !isDemoMode }
     public var pairingBannerMessage: String?
-    public var isDemoMode: Bool = false
+    public var isDemoMode: Bool = false {
+        didSet {
+            if oldValue != isDemoMode { resetSMSNavigation() }
+        }
+    }
     public var latestAlerts: [SystemAlertWire] = []
-    private var contactsVersion: Int = 0
+    private var contactsVersion: Int = 0 {
+        didSet { cachedThreadIndex = nil }
+    }
 
     // Calls, SMS, Shield & Navigation
     public var selectedTab: BridgeTab = .dialer {
@@ -60,7 +65,25 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     }
     public var callShieldPolicy: CallShieldPolicyWire = .defaultPolicy()
     public var unreadInterceptCount: Int = 0
-    public var pendingNavigationSmsPeer: String?
+    var pendingSMS: SMSDestination?
+    var smsDrafts: [String: SMSDraft] = [:]
+
+    private(set) var smsSession = UUID()
+
+    private func resetSMSNavigation() {
+        pendingSMS = nil
+        smsDrafts.removeAll()
+        smsSearchQuery = ""
+        smsSession = UUID()
+    }
+
+    func openSMS(to number: String, subID: Int32?) {
+        let peer = PhoneNumberNormalizer.normalize(number)
+        guard !peer.isEmpty else { return }
+        pendingSMS = SMSDestination(peer: peer, subID: subID)
+        selectedTab = .sms
+    }
+
     public var selectedDialSubID: Int32 = 1 {
         didSet {
             let chosen = sims.first(where: { $0.sub_id == selectedDialSubID }) ?? sims.first
@@ -99,7 +122,10 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             }
         }
     }
-    public var allMessages: [StoredSMSItem] = []
+    public var allMessages: [StoredSMSItem] = [] {
+        didSet { cachedThreadIndex = nil }
+    }
+    @ObservationIgnored private var cachedThreadIndex: SMSThreadIndex?
     public var smsSearchQuery: String = ""
 
     // Push tokens
@@ -174,11 +200,10 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             self?.reloadMessagesFromSQLite()
         }
 
-        APNsPushManager.shared.onNotificationTappedForThread = { [weak self] sender in
+        APNsPushManager.shared.onNotificationTappedForThread = { [weak self] sender, subID in
             guard let self else { return }
             self.reloadMessagesFromSQLite()
-            self.selectedTab = .sms
-            self.pendingNavigationSmsPeer = PhoneNumberNormalizer.normalize(sender)
+            self.openSMS(to: sender, subID: subID)
         }
 
         APNsPushManager.shared.onQuickReplySubmitted = { [weak self] recipient, subID, body in
@@ -273,6 +298,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     }
 
     public func reloadMessagesFromSQLite() {
+        guard !isDemoMode else { return }
         self.allMessages = LocalBridgeStore.shared.loadAllMessages()
         let unread = LocalBridgeStore.shared.unreadInboundCount()
         UNUserNotificationCenter.current().setBadgeCount(unread) { _ in }
@@ -460,70 +486,82 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         contactsVersion &+= 1
     }
 
-    public var threads: [SMSThreadSummary] {
+    private var threadIndex: SMSThreadIndex {
+        // Register both SwiftUI observation dependencies even on cache hits.
+        _ = allMessages
         _ = contactsVersion
-        let grouped = Dictionary(grouping: allMessages) { PhoneNumberNormalizer.normalize($0.peerNumber) }
-        return grouped.compactMap { normPeer, items -> SMSThreadSummary? in
-            guard let last = items.last else { return nil }
-            let unread = items.filter { !$0.isRead && $0.direction == "inbound" }.count
-            let recentOtp = items.reversed().compactMap(\.extractedOtp).first
-            return SMSThreadSummary(
-                peerNumber: normPeer,
-                peerDisplayName: ContactResolver.shared.displayName(for: normPeer),
-                latestBody: last.body,
-                latestSimLabel: last.simLabel,
-                latestSubId: last.subId,
-                latestTimestampMs: last.timestampMs,
-                unreadCount: unread,
-                latestOtp: recentOtp
-            )
-        }
-        .sorted { $0.latestTimestampMs > $1.latestTimestampMs }
+        if let cachedThreadIndex { return cachedThreadIndex }
+        let index = SMSThreadIndex(messages: allMessages, displayName: ContactResolver.shared.displayName(for:))
+        cachedThreadIndex = index
+        return index
     }
 
-    public var filteredThreads: [SMSThreadSummary] {
-        let q = smsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return threads }
-        let normQ = PhoneNumberNormalizer.normalize(q)
-        return threads.filter { thread in
-            thread.peerNumber.localizedCaseInsensitiveContains(q) ||
-                (thread.peerDisplayName?.localizedCaseInsensitiveContains(q) == true) ||
-                (!normQ.isEmpty && thread.peerNumber.contains(normQ)) ||
-                thread.latestBody.localizedCaseInsensitiveContains(q) ||
-                (thread.latestOtp?.contains(q) == true) ||
-                messages(for: thread.peerNumber).contains { $0.body.localizedCaseInsensitiveContains(q) }
-        }
-    }
+    public var threads: [SMSThreadSummary] { threadIndex.threads }
+
+    public var filteredThreads: [SMSThreadSummary] { threadIndex.search(smsSearchQuery) }
+    var verificationThreads: [SMSThreadSummary] { threadIndex.search(smsSearchQuery, codesOnly: true) }
 
     public func messages(for peerNumber: String) -> [StoredSMSItem] {
-        let norm = PhoneNumberNormalizer.normalize(peerNumber)
-        return allMessages.filter { PhoneNumberNormalizer.normalize($0.peerNumber) == norm }
+        threadIndex.messages(for: peerNumber)
     }
 
     public func markThreadRead(_ peerNumber: String) {
+        if isDemoMode {
+            for index in allMessages.indices where allMessages[index].peerNumber == peerNumber {
+                allMessages[index].isRead = true
+            }
+            return
+        }
         LocalBridgeStore.shared.markConversationRead(peerNumber: peerNumber)
         reloadMessagesFromSQLite()
     }
 
+    func markThreadUnread(_ peerNumber: String) {
+        if isDemoMode {
+            if let index = allMessages.lastIndex(where: { $0.peerNumber == peerNumber && $0.direction == "inbound" }) {
+                allMessages[index].isRead = false
+            }
+            return
+        }
+        LocalBridgeStore.shared.markConversationUnread(peerNumber: peerNumber)
+        reloadMessagesFromSQLite()
+    }
+
     public func markAllThreadsRead() {
+        if isDemoMode {
+            for index in allMessages.indices { allMessages[index].isRead = true }
+            return
+        }
         LocalBridgeStore.shared.markAllInboundRead()
         reloadMessagesFromSQLite()
     }
 
     public func deleteThread(_ peerNumber: String) {
+        smsDrafts[peerNumber] = nil
+        if isDemoMode {
+            allMessages.removeAll { $0.peerNumber == peerNumber }
+            return
+        }
         LocalBridgeStore.shared.deleteConversation(peerNumber: peerNumber)
         reloadMessagesFromSQLite()
     }
 
     public func deleteSingleMessage(msgId: String) {
+        if isDemoMode {
+            allMessages.removeAll { $0.msgId == msgId }
+            return
+        }
         LocalBridgeStore.shared.deleteMessage(msgId: msgId)
         reloadMessagesFromSQLite()
     }
 
-    public func retryFailedOutboundSMS(_ item: StoredSMSItem) {
-        guard item.direction == "outbound" else { return }
-        LocalBridgeStore.shared.deleteMessage(msgId: item.msgId)
-        sendSMS(to: item.peerNumber, body: item.body, subID: item.subId)
+    @discardableResult
+    public func retryFailedOutboundSMS(_ item: StoredSMSItem) -> Bool {
+        guard item.direction == "outbound", item.deliveryStatus == .failed,
+              allMessages.contains(where: { $0.msgId == item.msgId && $0.deliveryStatus == .failed }),
+              sendSMS(to: item.peerNumber, body: item.body, subID: item.subId) else { return false }
+        deleteSingleMessage(msgId: item.msgId)
+        return true
     }
 
     public func handlePairingDeepLink(_ url: URL) {
@@ -748,6 +786,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         isDemoMode = false
         clearGatewayStatus()
         wsClient.stop()
+        resetSMSNavigation()
         SharedKeychain.clearAllCredentials()
         qualityQueue.sync { LocalBridgeStore.shared.clearAllLocalData() }
         callShieldPolicy = .defaultPolicy()
@@ -785,42 +824,49 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         wsClient.send(env)
     }
 
-    public func sendSMS(to recipient: String, body: String, subID: Int32? = nil) {
-        guard let env = prepareOutboundSMS(to: recipient, body: body, subID: subID) else { return }
-        wsClient.send(env, queueIfOffline: true)
+    @discardableResult
+    public func sendSMS(to recipient: String, body: String, subID: Int32? = nil) -> Bool {
+        guard let env = prepareOutboundSMS(to: recipient, body: body, subID: subID) else { return false }
+        if !isDemoMode { wsClient.send(env, queueIfOffline: true) }
+        return true
     }
 
     public func sendSMSAndAwaitFlush(to recipient: String, body: String, subID: Int32? = nil) async {
-        guard let env = prepareOutboundSMS(to: recipient, body: body, subID: subID) else { return }
+        // A notification can wake a cold app before the first gateway snapshot.
+        guard !isDemoMode,
+              let env = prepareOutboundSMS(to: recipient, body: body, subID: subID, fromNotification: true) else { return }
         _ = await wsClient.sendAndWait(env, timeoutSeconds: 12.0)
     }
 
-    private func prepareOutboundSMS(to recipient: String, body: String, subID: Int32?) -> BridgeEnvelope? {
-        let peer = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func prepareOutboundSMS(to recipient: String, body: String, subID: Int32?,
+                                    fromNotification: Bool = false) -> BridgeEnvelope? {
         let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !peer.isEmpty, !text.isEmpty else { return nil }
-
+        guard let peer = SMSRouting.recipient(recipient), !text.isEmpty else { return nil }
         let chosenSub = subID ?? selectedDialSubID
-        let simMeta = sims.first(where: { $0.sub_id == chosenSub }) ?? sims.first
-        let resolvedSub = simMeta?.sub_id ?? chosenSub
-        let slotIdx = simMeta?.slot_index ?? 0
-        let simLabel = simMeta?.displayLabel ?? "SIM1"
+        let line = SMSRouting.lines(sims).first { $0.id == chosenSub }
+        // Never silently reroute an unavailable subscription to the first SIM.
+        guard line != nil || (fromNotification && sims.isEmpty && subID != nil) else { return nil }
+        let previous = line == nil ? messages(for: peer).last { $0.subId == chosenSub } : nil
+        let slot = line?.slotIndex ?? previous?.slotIndex ?? -1
+        let label = line?.displayLabel ?? previous?.simLabel ?? "SIM"
         let msgID = UUID().uuidString.lowercased()
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
-        LocalBridgeStore.shared.insertOutboundSMS(
-            msgId: msgID,
-            subId: resolvedSub,
-            slotIndex: slotIdx,
-            simLabel: simLabel,
-            recipient: peer,
-            body: text,
-            timestampMs: nowMs
-        )
-        reloadMessagesFromSQLite()
-
+        if isDemoMode {
+            allMessages.append(StoredSMSItem(
+                msgId: msgID, direction: "outbound", subId: chosenSub, slotIndex: slot,
+                simLabel: label, peerNumber: PhoneNumberNormalizer.normalize(peer), body: text,
+                deliveryStatus: .delivered, extractedOtp: nil, timestampMs: nowMs, isRead: true
+            ))
+        } else {
+            guard LocalBridgeStore.shared.insertOutboundSMS(
+                msgId: msgID, subId: chosenSub, slotIndex: slot, simLabel: label,
+                recipient: peer, body: text, timestampMs: nowMs
+            ) else { return nil }
+            reloadMessagesFromSQLite()
+        }
         var env = BridgeEnvelope(type: "sms.outbound")
-        env.sms_outbound = SmsOutboundWire(msg_id: msgID, sub_id: resolvedSub, recipient: peer, body: text)
+        env.sms_outbound = SmsOutboundWire(msg_id: msgID, sub_id: chosenSub, recipient: peer, body: text)
         return env
     }
 
@@ -1087,10 +1133,9 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
                 callShieldPolicy = shieldPol
                 LocalBridgeStore.shared.saveCallShieldPolicy(shieldPol)
             }
-            if let unreadList = snap.unread_sms {
-                for sms in unreadList {
-                    ingestInboundSMS(sms)
-                }
+            if let unreadList = snap.unread_sms, !unreadList.isEmpty {
+                for sms in unreadList { ingestInboundSMS(sms) }
+                reloadMessagesFromSQLite()
             }
             if let serverCall = snap.active_call {
                 if serverCall.state == .parkingForIOS || serverCall.state == .iosRinging {
@@ -1213,16 +1258,17 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
         if let inboundSMS = env.sms_inbound {
             ingestInboundSMS(inboundSMS)
+            reloadMessagesFromSQLite()
         }
 
         if let mirroredOut = env.sms_outbound, !mirroredOut.msg_id.isEmpty, !allMessages.contains(where: { $0.msgId == mirroredOut.msg_id }) {
-            let chosenSub = mirroredOut.sub_id > 0 ? mirroredOut.sub_id : selectedDialSubID
-            let simMeta = sims.first(where: { $0.sub_id == chosenSub })
+            let chosenSub = mirroredOut.sub_id
+            let line = SMSRouting.lines(sims).first { $0.id == chosenSub }
             LocalBridgeStore.shared.insertOutboundSMS(
                 msgId: mirroredOut.msg_id,
                 subId: chosenSub,
-                slotIndex: simMeta?.slot_index ?? 0,
-                simLabel: simMeta?.displayLabel ?? "SIM\(chosenSub)",
+                slotIndex: line?.slotIndex ?? -1,
+                simLabel: line?.displayLabel ?? "SIM",
                 recipient: mirroredOut.recipient,
                 body: mirroredOut.body,
                 timestampMs: env.timestamp_ms?.value ?? Int64(Date().timeIntervalSince1970 * 1000)
@@ -1304,16 +1350,17 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
     private func ingestInboundSMS(_ sms: SmsInboundWire) {
         let ts = sms.timestamp_ms?.value ?? Int64(Date().timeIntervalSince1970 * 1000)
+        let line = SMSRouting.lines(sims).first { $0.id == sms.sub_id }
+        let slot = sms.slot_index ?? line?.slotIndex ?? 0
         LocalBridgeStore.shared.upsertInboundSMS(
             msgId: sms.msg_id,
-            subId: sms.sub_id ?? 1,
-            slotIndex: sms.slot_index ?? 0,
-            simLabel: sms.sim_label ?? "SIM1",
+            subId: sms.sub_id ?? -1,
+            slotIndex: slot,
+            simLabel: sms.sim_label ?? (line?.slotIndex == slot ? line?.displayLabel : nil) ?? "SIM\(Int(slot) + 1)",
             sender: sms.sender,
             body: sms.body,
             timestampMs: ts
         )
-        reloadMessagesFromSQLite()
 
         // Send SMS ACK back to Server so SQLite marks message delivered to iOS
         var ack = BridgeEnvelope(type: "sms.ack")

@@ -3,386 +3,284 @@ import UIKit
 
 public struct SmsConversationsView: View {
     @Bindable var state: BridgeAppState
-    @State private var navPath: [String] = []
-    @State private var showComposeSheet = false
-    @State private var copiedOtpBanner: String?
+    @State private var path: [SMSDestination] = []
+    @State private var composing = false
+    @State private var filter = InboxFilter.all
+    @State private var deleting: SMSThreadSummary?
+
+    private enum InboxFilter: String, CaseIterable {
+        case all = "全部短信"
+        case unread = "未读短信"
+        case codes = "验证码"
+    }
+
+    private var results: [SMSThreadSummary] {
+        switch filter {
+        case .all: state.filteredThreads
+        case .unread: state.filteredThreads.filter { $0.unreadCount > 0 }
+        case .codes: state.verificationThreads
+        }
+    }
 
     public var body: some View {
-        NavigationStack(path: $navPath) {
-            Group {
-                if state.threads.isEmpty {
-                    ContentUnavailableView(
-                        "暂无短信会话",
-                        systemImage: "bubble.left.and.bubble.right",
-                        description: Text("安卓网关收到的双卡短信与验证码会通过 AES-256-GCM 端到端加密实时推送至此。")
-                    )
-                } else if state.filteredThreads.isEmpty {
-                    ContentUnavailableView.search(text: state.smsSearchQuery)
-                } else {
-                    List(state.filteredThreads) { thread in
-                        NavigationLink(value: thread.peerNumber) {
-                            HStack(alignment: .top, spacing: 12) {
-                                Circle()
-                                    .fill(thread.unreadCount > 0 ? Color.blue : Color.clear)
-                                    .frame(width: 9, height: 9)
-                                    .padding(.top, 6)
-
-                                VStack(alignment: .leading, spacing: 5) {
-                                    HStack {
-                                        Text(thread.peerDisplayName ?? thread.peerNumber)
-                                            .font(.headline)
-                                        if thread.peerDisplayName != nil {
-                                            Text(thread.peerNumber)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        Text(thread.latestSimLabel)
-                                            .font(.caption2.weight(.semibold))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.secondary.opacity(0.15), in: Capsule())
-                                        Spacer()
-                                        Text(BridgeTimestampFormatter.formatListTimestamp(ms: thread.latestTimestampMs))
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-
-                                    Text(thread.latestBody)
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
-
-                                    if let otp = thread.latestOtp {
-                                        Button {
-                                            UIPasteboard.general.string = otp
-                                            copiedOtpBanner = otp
-                                        } label: {
-                                            Label("复制验证码 \(otp)", systemImage: "doc.on.doc.fill")
-                                                .font(.caption.weight(.semibold))
-                                                .padding(.horizontal, 10)
-                                                .padding(.vertical, 4)
-                                                .background(Color.blue.opacity(0.14), in: Capsule())
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                            }
-                        }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button(role: .destructive) {
-                                state.deleteThread(thread.peerNumber)
-                            } label: {
-                                Label("删除", systemImage: "trash")
-                            }
-                            if thread.unreadCount > 0 {
-                                Button {
-                                    state.markThreadRead(thread.peerNumber)
-                                } label: {
-                                    Label("已读", systemImage: "envelope.open")
-                                }
-                                .tint(.blue)
-                            }
-                        }
+        NavigationStack(path: $path) {
+            let results = self.results
+            let lines = SMSRouting.lines(state.sims)
+            List(results) { thread in
+                let draft = filter != .codes && state.smsSearchQuery.isEmpty ? state.smsDrafts[thread.peerNumber] : nil
+                let draftSlot = lines.first { $0.id == draft?.subID }?.slot
+                SMSThreadRow(thread: thread, draft: draft?.text, draftSlot: draftSlot) {
+                    path.append(SMSDestination(peer: thread.peerNumber, messageID: thread.matchedMessage?.id))
+                }
+                .listRowInsets(EdgeInsets(top: 10, leading: 6, bottom: 10, trailing: 16))
+                .swipeActions(edge: .leading) {
+                    if thread.hasInbound { readButton(thread) }
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    deleteButton(thread)
+                }
+                .contextMenu {
+                    if thread.hasInbound { readButton(thread) }
+                    Button("复制号码", systemImage: "doc.on.doc") {
+                        UIPasteboard.general.string = thread.peerNumber
                     }
-                    .listStyle(.plain)
+                    deleteButton(thread)
                 }
             }
-            .navigationTitle("短信会话")
-            .navigationDestination(for: String.self) { peer in
-                let sub = state.threads.first(where: { $0.peerNumber == peer })?.latestSubId ?? state.selectedDialSubID
-                SmsChatDetailView(state: state, peerNumber: peer, initialSubID: sub)
+            .listStyle(.plain)
+            .scrollDismissesKeyboard(.immediately)
+            .overlay {
+                if results.isEmpty { emptyState }
             }
-            .onChange(of: state.pendingNavigationSmsPeer) { _, targetPeer in
-                guard let targetPeer, !targetPeer.isEmpty else { return }
-                navPath = [targetPeer]
-                state.pendingNavigationSmsPeer = nil
+            .navigationTitle(filter == .all ? "短信" : filter.rawValue)
+            .navigationDestination(for: SMSDestination.self) { target in
+                SmsChatDetailView(state: state, target: target)
+                    .id(target)
             }
-            .searchable(text: $state.smsSearchQuery, prompt: "搜索号码、短信内容或验证码")
+            .searchable(text: $state.smsSearchQuery, placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: "搜索联系人、号码或短信")
             .toolbar {
-                if state.threads.contains(where: { $0.unreadCount > 0 }) {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button("全部已读") {
-                            state.markAllThreadsRead()
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        Picker("筛选短信", selection: $filter) {
+                            ForEach(InboxFilter.allCases, id: \.self) { item in
+                                Text(item.rawValue).tag(item)
+                            }
                         }
-                        .font(.subheadline)
+                        if state.threads.contains(where: { $0.unreadCount > 0 }) {
+                            Button("全部标为已读", systemImage: "envelope.open") {
+                                state.markAllThreadsRead()
+                            }
+                        }
+                    } label: {
+                        Image(systemName: filter == .all ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
                     }
+                    .accessibilityLabel("筛选短信")
+                    .accessibilityValue(filter.rawValue)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showComposeSheet = true
-                    } label: {
-                        Image(systemName: "square.and.pencil")
-                    }
+                    Button("新建短信", systemImage: "square.and.pencil") { composing = true }
                 }
             }
-            .overlay(alignment: .top) {
-                if let copied = copiedOtpBanner {
-                    Text("已复制验证码：\(copied)")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.top, 6)
-                        .task {
-                            try? await Task.sleep(for: .seconds(1.8))
-                            copiedOtpBanner = nil
-                        }
-                }
+            .confirmationDialog("删除与\(deleting?.peerDisplayName ?? deleting?.peerNumber ?? "")的所有短信？",
+                                isPresented: .init(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                                titleVisibility: .visible, presenting: deleting) { thread in
+                Button("删除会话", role: .destructive) { state.deleteThread(thread.peerNumber) }
+                Button("取消", role: .cancel) {}
+            } message: { _ in
+                Text("此操作会删除本机上的会话记录和草稿，无法撤销。")
             }
-            .sheet(isPresented: $showComposeSheet) {
-                NewSmsComposeSheet(state: state)
-            }
-            .onAppear {
-                state.reloadMessagesFromSQLite()
-                if let targetPeer = state.pendingNavigationSmsPeer, !targetPeer.isEmpty {
-                    navPath = [targetPeer]
-                    state.pendingNavigationSmsPeer = nil
-                }
-            }
-        }
-    }
-}
-
-public struct SmsChatDetailView: View {
-    @Bindable var state: BridgeAppState
-    let peerNumber: String
-
-    @State private var draftText: String = ""
-    @State private var replySubID: Int32
-
-    public init(state: BridgeAppState, peerNumber: String, initialSubID: Int32) {
-        self.state = state
-        self.peerNumber = peerNumber
-        self._replySubID = State(initialValue: initialSubID)
-    }
-
-    public var body: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 10) {
-                        ForEach(state.messages(for: peerNumber)) { msg in
-                            messageBubble(msg)
-                                .id(msg.id)
-                        }
-                    }
-                    .padding(14)
-                }
-                .onAppear {
-                    if let lastID = state.messages(for: peerNumber).last?.id {
-                        proxy.scrollTo(lastID, anchor: .bottom)
-                    }
-                }
-                .onChange(of: state.messages(for: peerNumber).count) { _, _ in
-                    if let lastID = state.messages(for: peerNumber).last?.id {
-                        withAnimation {
-                            proxy.scrollTo(lastID, anchor: .bottom)
-                        }
-                    }
-                }
-            }
-
-            Divider()
-
-            VStack(spacing: 8) {
-                HStack {
-                    Text("发送卡槽:")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Picker("SIM", selection: $replySubID) {
-                        if state.sims.isEmpty {
-                            Text("SIM1").tag(Int32(1))
-                            Text("SIM2").tag(Int32(2))
-                        } else {
-                            ForEach(state.sims) { sim in
-                                Text(sim.displayLabel).tag(sim.sub_id)
-                            }
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                }
-
-                HStack(spacing: 10) {
-                    TextField("iMessage 风格双卡短信回复...", text: $draftText, axis: .vertical)
-                        .textFieldStyle(.roundedBorder)
-                        .lineLimit(1...4)
-
-                    Button {
-                        let body = draftText
-                        draftText = ""
-                        state.sendSMS(to: peerNumber, body: body, subID: replySubID)
-                    } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 30))
-                            .foregroundStyle(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .gray : .blue)
-                    }
-                    .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(Color(.systemBackground))
-        }
-        .navigationTitle(state.displayName(for: peerNumber) ?? peerNumber)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    state.placeCall(to: peerNumber, subID: replySubID)
-                } label: {
-                    Image(systemName: "phone.fill")
+            .sheet(isPresented: $composing, onDismiss: openPendingThread) {
+                NewSmsComposeSheet(state: state) { number, subID in
+                    state.openSMS(to: number, subID: subID)
                 }
             }
         }
         .onAppear {
-            state.markThreadRead(peerNumber)
+            state.reloadMessagesFromSQLite()
+            openPendingThread()
         }
+        .onChange(of: state.pendingSMS) { openPendingThread() }
     }
 
-    private func messageBubble(_ msg: StoredSMSItem) -> some View {
-        let isOut = (msg.direction == "outbound")
-        return HStack {
-            if isOut { Spacer(minLength: 48) }
-            VStack(alignment: isOut ? .trailing : .leading, spacing: 4) {
-                Text(msg.body)
-                    .font(.body)
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 9)
-                    .background(isOut ? Color.blue : Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
-                    .foregroundStyle(isOut ? Color.white : Color.primary)
-                    .contextMenu {
-                        Button {
-                            UIPasteboard.general.string = msg.body
-                        } label: {
-                            Label("复制短信全文", systemImage: "doc.on.doc")
-                        }
-                        if let otp = msg.extractedOtp {
-                            Button {
-                                UIPasteboard.general.string = otp
-                            } label: {
-                                Label("复制验证码 \(otp)", systemImage: "key.horizontal")
-                            }
-                        }
-                        if isOut && msg.deliveryStatus == .failed {
-                            Button {
-                                state.retryFailedOutboundSMS(msg)
-                            } label: {
-                                Label("重新发送", systemImage: "arrow.clockwise")
-                            }
-                        }
-                        Button(role: .destructive) {
-                            state.deleteSingleMessage(msgId: msg.msgId)
-                        } label: {
-                            Label("删除此条消息", systemImage: "trash")
-                        }
-                    }
+    private func openPendingThread() {
+        guard !composing, let target = state.pendingSMS else { return }
+        state.pendingSMS = nil
+        state.smsSearchQuery = ""
+        filter = .all
+        path = [target]
+    }
 
-                HStack(spacing: 6) {
-                    Text(msg.simLabel)
-                    Text(BridgeTimestampFormatter.formatListTimestamp(ms: msg.timestampMs))
-                    if isOut {
-                        Text(deliveryStatusLabel(msg.deliveryStatus))
-                            .foregroundStyle(msg.deliveryStatus == .failed ? .red : .secondary)
-                        if msg.deliveryStatus == .failed {
-                            Button("重发") {
-                                state.retryFailedOutboundSMS(msg)
-                            }
-                            .fontWeight(.semibold)
-                            .foregroundStyle(.red)
-                        }
-                    }
-                    if let otp = msg.extractedOtp {
-                        Button("复制 \(otp)") {
-                            UIPasteboard.general.string = otp
-                        }
-                        .fontWeight(.semibold)
-                    }
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+    @ViewBuilder private var emptyState: some View {
+        if !state.smsSearchQuery.isEmpty {
+            ContentUnavailableView.search(text: state.smsSearchQuery)
+        } else if filter != .all {
+            ContentUnavailableView {
+                Label(filter == .unread ? "没有未读短信" : "暂无验证码", systemImage: filter == .unread ? "envelope.open" : "key")
+            } actions: {
+                Button("查看全部短信") { filter = .all }
             }
-            if !isOut { Spacer(minLength: 48) }
+        } else {
+            ContentUnavailableView {
+                Label("暂无短信", systemImage: "bubble.left.and.bubble.right")
+            } description: {
+                Text("网关收到的短信会显示在这里。")
+            } actions: {
+                Button("新建短信") { composing = true }
+            }
         }
     }
 
-    private func deliveryStatusLabel(_ status: SmsDeliveryStatusWire) -> String {
-        switch status {
-        case .queued: "排队中"
-        case .sentToCarrier: "已发往运营商 ✓"
-        case .delivered: "对方已送达 ✓✓"
-        case .failed: "发送失败 ✕"
-        case .unspecified: ""
+    private func readButton(_ thread: SMSThreadSummary) -> some View {
+        let unread = thread.unreadCount > 0
+        return Button(unread ? "标为已读" : "标为未读", systemImage: unread ? "envelope.open.fill" : "envelope.badge.fill") {
+            if unread { state.markThreadRead(thread.peerNumber) }
+            else { state.markThreadUnread(thread.peerNumber) }
         }
+        .tint(.blue)
+    }
+
+    private func deleteButton(_ thread: SMSThreadSummary) -> some View {
+        Button("删除", systemImage: "trash", role: .destructive) { deleting = thread }
     }
 }
 
-private struct NewSmsComposeSheet: View {
-    @Bindable var state: BridgeAppState
-    @Environment(\.dismiss) private var dismiss
+private struct SMSThreadRow: View {
+    let thread: SMSThreadSummary
+    let draft: String?
+    let draftSlot: Int?
+    let open: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
 
-    @State private var recipient = ""
-    @State private var bodyText = ""
-    @State private var selectedSub: Int32 = 1
-    @State private var showContactPicker = false
+    private var preview: StoredSMSItem { thread.previewMessage }
+    private var name: String { thread.peerDisplayName ?? thread.peerNumber }
+    private var timestamp: String {
+        let date = Date(timeIntervalSince1970: Double(preview.timestampMs) / 1000)
+        if Calendar.current.isDateInToday(date) { return date.formatted(date: .omitted, time: .shortened) }
+        if Calendar.current.isDateInYesterday(date) { return "昨天" }
+        if Calendar.current.isDate(date, equalTo: .now, toGranularity: .year) {
+            return date.formatted(.dateTime.month(.defaultDigits).day())
+        }
+        return date.formatted(date: .numeric, time: .omitted)
+    }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section("目标号码与发送 SIM 卡") {
-                    HStack {
-                        TextField("收件人号码 (如 10086 / +86138...)", text: $recipient)
-                            .keyboardType(.phonePad)
-                        Button {
-                            showContactPicker = true
-                        } label: {
-                            Image(systemName: "person.crop.circle.badge.plus")
-                                .font(.title3)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("从通讯录选择收件人")
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: open) {
+                HStack(spacing: 0) {
+                    Circle()
+                        .fill(thread.unreadCount > 0 ? Color.blue : Color.clear)
+                        .frame(width: 10, height: 10)
+                        .frame(width: 20)
+                        .accessibilityLabel(thread.unreadCount > 0 ? "\(thread.unreadCount) 条未读" : "")
+                    if !typeSize.isAccessibilitySize {
+                        SMSAvatar(name: thread.peerDisplayName, size: 48)
+                            .padding(.trailing, 12)
                     }
-
-                    Picker("发送 SIM 卡", selection: $selectedSub) {
-                        if state.sims.isEmpty {
-                            Text("SIM1").tag(Int32(1))
-                            Text("SIM2").tag(Int32(2))
-                        } else {
-                            ForEach(state.sims) { sim in
-                                Text(sim.displayLabel).tag(sim.sub_id)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(name)
+                                .font(.headline)
+                                .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+                            if let draftSlot {
+                                SIMSlotBadge(slot: draftSlot)
+                            } else if draft == nil, preview.slotIndex >= 0 {
+                                SIMSlotBadge(slot: Int(preview.slotIndex) + 1)
                             }
+                            Spacer(minLength: 0)
+                            if !typeSize.isAccessibilitySize { dateLabel }
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
                         }
+                        if typeSize.isAccessibilitySize { dateLabel }
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            if draft != nil {
+                                Text("草稿").foregroundStyle(.red)
+                            } else if preview.direction == "outbound", preview.deliveryStatus == .failed {
+                                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
+                                    .accessibilityLabel("发送失败")
+                            }
+                            Text(draft ?? thread.previewBody)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2, reservesSpace: !typeSize.isAccessibilitySize && preview.extractedOtp == nil)
+                        }
+                        .font(.subheadline)
                     }
                 }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("sms.thread.\(thread.peerNumber)")
+            if let otp = preview.extractedOtp, draft == nil {
+                CopyOTPButton(code: otp)
+                    .id(otp)
+                    .padding(.leading, typeSize.isAccessibilitySize ? 20 : 80)
+                    .padding(.bottom, -6)
+            }
+        }
+        .alignmentGuide(.listRowSeparatorLeading) { [typeSize] _ in typeSize.isAccessibilitySize ? 20 : 80 }
+    }
 
-                Section("短信内容") {
-                    TextEditor(text: $bodyText)
-                        .frame(minHeight: 110)
+    private var dateLabel: some View {
+        Text(timestamp)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .fixedSize()
+    }
+}
+
+struct SMSAvatar: View {
+    let name: String?
+    let size: CGFloat
+
+    var body: some View {
+        Circle()
+            .fill(LinearGradient(colors: [Color(.systemGray2), Color(.systemGray)], startPoint: .top, endPoint: .bottom))
+            .frame(width: size, height: size)
+            .overlay {
+                if let first = name?.first {
+                    Text(String(first).uppercased())
+                        .font(.system(size: size * 0.45, weight: .medium))
+                } else {
+                    Image(systemName: "person.fill")
+                        .font(.system(size: size * 0.54))
                 }
             }
-            .navigationTitle("新建短信")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("发送") {
-                        state.sendSMS(to: recipient, body: bodyText, subID: selectedSub)
-                        dismiss()
-                    }
-                    .disabled(recipient.trimmingCharacters(in: .whitespaces).isEmpty || bodyText.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
+            .foregroundStyle(.white)
+            .accessibilityHidden(true)
+    }
+}
+
+struct CopyOTPButton: View {
+    let code: String
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            UIPasteboard.general.string = code
+            copied = true
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                Text(copied ? "已复制" : "复制 \(code)")
             }
-            .onAppear {
-                selectedSub = state.selectedDialSubID
-            }
-            .sheet(isPresented: $showContactPicker) {
-                SystemContactPhonePicker { pickedNumber in
-                    let cleaned = pickedNumber.filter { $0.isNumber || $0 == "+" }
-                    if !cleaned.isEmpty {
-                        recipient = cleaned
-                    }
-                }
-            }
+            .font(.subheadline.weight(.medium).monospacedDigit())
+            .foregroundStyle(.tint)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.tint.opacity(0.10), in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(copied ? "验证码已复制" : "复制验证码 \(code)")
+        .sensoryFeedback(.success, trigger: copied) { _, new in new }
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(1.6))
+            if !Task.isCancelled { copied = false }
         }
     }
 }

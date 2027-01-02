@@ -184,6 +184,7 @@ public final class LocalBridgeStore: @unchecked Sendable {
         pruneMessagesLocked(maxRows: maxRows)
     }
 
+    @discardableResult
     public func insertOutboundSMS(
         msgId: String,
         subId: Int32,
@@ -193,10 +194,10 @@ public final class LocalBridgeStore: @unchecked Sendable {
         body: String,
         timestampMs: Int64,
         maxRows: Int = 5000
-    ) {
+    ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let db else { return }
+        guard let db else { return false }
 
         let normalizedPeer = PhoneNumberNormalizer.normalize(recipient)
         let sql = """
@@ -206,20 +207,20 @@ public final class LocalBridgeStore: @unchecked Sendable {
         ) VALUES (?, 'outbound', ?, ?, ?, ?, ?, ?, NULL, ?, 1);
         """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-
-        sqlite3_bind_text(stmt, 1, msgId, -1, SQLITE_TRANSIENT_CB)
-        sqlite3_bind_int(stmt, 2, subId)
-        sqlite3_bind_int(stmt, 3, slotIndex)
-        sqlite3_bind_text(stmt, 4, simLabel, -1, SQLITE_TRANSIENT_CB)
-        sqlite3_bind_text(stmt, 5, normalizedPeer, -1, SQLITE_TRANSIENT_CB)
-        sqlite3_bind_text(stmt, 6, body, -1, SQLITE_TRANSIENT_CB)
-        sqlite3_bind_text(stmt, 7, SmsDeliveryStatusWire.queued.rawValue, -1, SQLITE_TRANSIENT_CB)
-        sqlite3_bind_int64(stmt, 8, timestampMs)
-        sqlite3_step(stmt)
-        sqlite3_finalize(stmt)
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_bind_text(stmt, 1, msgId, -1, SQLITE_TRANSIENT_CB) == SQLITE_OK,
+              sqlite3_bind_int(stmt, 2, subId) == SQLITE_OK,
+              sqlite3_bind_int(stmt, 3, slotIndex) == SQLITE_OK,
+              sqlite3_bind_text(stmt, 4, simLabel, -1, SQLITE_TRANSIENT_CB) == SQLITE_OK,
+              sqlite3_bind_text(stmt, 5, normalizedPeer, -1, SQLITE_TRANSIENT_CB) == SQLITE_OK,
+              sqlite3_bind_text(stmt, 6, body, -1, SQLITE_TRANSIENT_CB) == SQLITE_OK,
+              sqlite3_bind_text(stmt, 7, SmsDeliveryStatusWire.queued.rawValue, -1, SQLITE_TRANSIENT_CB) == SQLITE_OK,
+              sqlite3_bind_int64(stmt, 8, timestampMs) == SQLITE_OK,
+              sqlite3_step(stmt) == SQLITE_DONE, sqlite3_changes(db) == 1 else { return false }
 
         pruneMessagesLocked(maxRows: maxRows)
+        return true
     }
 
     /// Bounds `local_sms` growth so `NotificationServiceExt` stays well inside Apple's 24MB Jetsam limit,
@@ -273,6 +274,27 @@ public final class LocalBridgeStore: @unchecked Sendable {
 
         sqlite3_bind_text(stmt, 1, peerNumber, -1, SQLITE_TRANSIENT_CB)
         sqlite3_bind_text(stmt, 2, norm, -1, SQLITE_TRANSIENT_CB)
+        sqlite3_step(stmt)
+    }
+
+    public func markConversationUnread(peerNumber: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db else { return }
+
+        let sql = """
+        UPDATE local_sms SET is_read = 0 WHERE rowid = (
+            SELECT rowid FROM local_sms
+            WHERE direction = 'inbound' AND peer_number IN (?, ?)
+            ORDER BY timestamp_ms DESC, rowid DESC LIMIT 1
+        );
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, peerNumber, -1, SQLITE_TRANSIENT_CB)
+        sqlite3_bind_text(stmt, 2, PhoneNumberNormalizer.normalize(peerNumber), -1, SQLITE_TRANSIENT_CB)
         sqlite3_step(stmt)
     }
 
@@ -534,23 +556,18 @@ public final class LocalBridgeStore: @unchecked Sendable {
         return .defaultPolicy()
     }
 
-    public func loadAllMessages(limit: Int = 1000) -> [StoredSMSItem] {
+    public func loadAllMessages(limit: Int = 5000) -> [StoredSMSItem] {
         lock.lock()
         defer { lock.unlock() }
         guard let db else { return [] }
 
-        // Fetch the newest `limit` messages via DESC subquery, then present in chronological ASC order!
+        // Keep equal timestamps in insertion order, including at the window boundary.
         let sql = """
         SELECT msg_id, direction, sub_id, slot_index, sim_label, peer_number,
                body, delivery_status, extracted_otp, timestamp_ms, is_read
-        FROM (
-            SELECT msg_id, direction, sub_id, slot_index, sim_label, peer_number,
-                   body, delivery_status, extracted_otp, timestamp_ms, is_read
-            FROM local_sms
-            ORDER BY timestamp_ms DESC
-            LIMIT ?
-        )
-        ORDER BY timestamp_ms ASC;
+        FROM local_sms
+        ORDER BY timestamp_ms DESC, rowid DESC
+        LIMIT ?;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
@@ -588,7 +605,7 @@ public final class LocalBridgeStore: @unchecked Sendable {
                 )
             )
         }
-        return items
+        return items.reversed()
     }
 
     /// Returns outbound SMS messages still in `SMS_DELIVERY_STATUS_QUEUED` so they can be re-flushed on reconnect.

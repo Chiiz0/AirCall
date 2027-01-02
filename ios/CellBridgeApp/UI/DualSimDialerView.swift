@@ -80,6 +80,24 @@ public final class DialerFeedbackEngine {
     }
 }
 
+/// Slot numbers are one-based for display. Never use them as subscription IDs.
+struct SIMSlotBadge: View {
+    let slot: Int
+    var selected = false
+    @ScaledMetric(relativeTo: .caption) private var size: CGFloat = 16
+
+    var body: some View {
+        Text("\(slot)")
+            .font(.system(size: size * 0.68, weight: .bold, design: .rounded))
+            .frame(minWidth: size, minHeight: size)
+            .background(selected ? Color.white : Color.primary.opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: size * 0.27, style: .continuous))
+            .foregroundStyle(selected ? Color.accentColor : Color.primary.opacity(0.82))
+            .fixedSize()
+            .accessibilityLabel("SIM 卡 \(slot)")
+    }
+}
+
 public struct DualSimDialerView: View {
     @Bindable var state: BridgeAppState
     @State private var dialedNumber: String = ""
@@ -218,10 +236,9 @@ public struct DualSimDialerView: View {
                         }
                         showHistorySheet = false
                     },
-                    onOpenSms: { selectedNumber in
+                    onOpenSms: { selectedNumber, subID in
                         showHistorySheet = false
-                        state.selectedTab = .sms
-                        state.pendingNavigationSmsPeer = PhoneNumberNormalizer.normalize(selectedNumber)
+                        state.openSMS(to: selectedNumber, subID: subID)
                     }
                 )
                 .onAppear {
@@ -303,14 +320,7 @@ public struct DualSimDialerView: View {
     ) -> some View {
         Button(action: onTap) {
             HStack(spacing: 6) {
-                Text("\(slotNumber)")
-                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                    .frame(width: 16, height: 15)
-                    .background(
-                        selected ? Color.white : Color.primary.opacity(0.12),
-                        in: RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                    )
-                    .foregroundStyle(selected ? Color.accentColor : Color.primary.opacity(0.8))
+                SIMSlotBadge(slot: slotNumber, selected: selected)
 
                 Text(carrierTitle)
                     .font(.caption.weight(.semibold))
@@ -483,9 +493,7 @@ public struct DualSimDialerView: View {
             if !dialedNumber.isEmpty {
                 Button {
                     DialerFeedbackEngine.shared.playSelectionTick()
-                    let peer = PhoneNumberNormalizer.normalize(dialedNumber)
-                    state.selectedTab = .sms
-                    state.pendingNavigationSmsPeer = peer
+                    state.openSMS(to: dialedNumber, subID: state.sims.isEmpty ? nil : state.selectedDialSubID)
                 } label: {
                     VStack(spacing: 3) {
                         Image(systemName: "message.fill")
@@ -498,6 +506,7 @@ public struct DualSimDialerView: View {
                     .contentShape(Circle())
                 }
                 .buttonStyle(NativeSubtleActionStyle())
+                .disabled(SMSRouting.recipient(dialedNumber) == nil)
                 .transition(.scale.combined(with: .opacity))
             } else {
                 Button {
@@ -739,7 +748,7 @@ private struct CallHistorySheetView: View {
     @State private var qualityCall: CallLogEntryWire?
     let state: BridgeAppState
     let onSelect: (String, Int32?) -> Void
-    let onOpenSms: (String) -> Void
+    let onOpenSms: (String, Int32?) -> Void
 
     var body: some View {
         NavigationStack {
@@ -793,9 +802,9 @@ private struct CallHistorySheetView: View {
                                 .accessibilityLabel("通话质量")
                             }
 
-                            if let num = item.remote_number, !num.isEmpty {
+                            if let num = item.remote_number, SMSRouting.recipient(num) != nil {
                                 Button {
-                                    onOpenSms(num)
+                                    onOpenSms(num, item.sub_id)
                                 } label: {
                                     Image(systemName: "message.circle.fill")
                                         .font(.title3)

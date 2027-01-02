@@ -18,6 +18,7 @@ public struct RootTabView: View {
                     .tag(BridgeTab.dialer)
 
                 SmsConversationsView(state: state)
+                    .id(state.smsSession)
                     .tabItem {
                         Label("短信会话", systemImage: "message.fill")
                     }
@@ -50,11 +51,7 @@ public struct RootTabView: View {
                     },
                     onOpenCallerSms: {
                         DialerFeedbackEngine.shared.playSelectionTick()
-                        state.selectedTab = .sms
-                        let norm = PhoneNumberNormalizer.normalize(call.remoteNumber)
-                        if !norm.isEmpty {
-                            state.pendingNavigationSmsPeer = norm
-                        }
+                        state.openSMS(to: call.remoteNumber, subID: call.subID)
                         withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                             isCallMinimized = true
                         }

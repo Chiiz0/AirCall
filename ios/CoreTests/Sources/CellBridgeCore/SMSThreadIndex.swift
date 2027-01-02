@@ -1,0 +1,1 @@
+../../../CellBridgeApp/Shared/SMSThreadIndex.swift

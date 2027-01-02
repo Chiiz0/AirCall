@@ -14,7 +14,7 @@ public final class APNsPushManager: NSObject, UNUserNotificationCenterDelegate {
 
     public var onAlertTokenUpdated: ((String) -> Void)?
     public var onForegroundNotificationArrived: (() -> Void)?
-    public var onNotificationTappedForThread: ((_ peerNumber: String) -> Void)?
+    public var onNotificationTappedForThread: ((_ peerNumber: String, _ subID: Int32?) -> Void)?
     public var onQuickReplySubmitted: ((_ recipient: String, _ subID: Int32, _ body: String) async -> Void)?
 
     private override init() {
@@ -86,12 +86,12 @@ public final class APNsPushManager: NSObject, UNUserNotificationCenterDelegate {
         let userInfo = response.notification.request.content.userInfo
         let otp = userInfo["extracted_otp"] as? String
         let sender = (userInfo["sender"] as? String) ?? ""
-        let subID: Int32 = if let num = userInfo["sub_id"] as? NSNumber {
+        let subID: Int32? = if let num = userInfo["sub_id"] as? NSNumber {
             num.int32Value
         } else if let str = userInfo["sub_id"] as? String, let parsed = Int32(str) {
             parsed
         } else {
-            1
+            nil
         }
         let actionID = response.actionIdentifier
         let replyText = (response as? UNTextInputNotificationResponse)?.userText
@@ -117,12 +117,12 @@ public final class APNsPushManager: NSObject, UNUserNotificationCenterDelegate {
                     UIPasteboard.general.string = otp
                 }
             case Self.actionQuickReply:
-                if let replyText, !replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !sender.isEmpty {
+                if let subID, let replyText, !replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !sender.isEmpty {
                     await APNsPushManager.shared.onQuickReplySubmitted?(sender, subID, replyText)
                 }
             case UNNotificationDefaultActionIdentifier:
                 if !sender.isEmpty {
-                    APNsPushManager.shared.onNotificationTappedForThread?(sender)
+                    APNsPushManager.shared.onNotificationTappedForThread?(sender, subID)
                 }
             default:
                 break

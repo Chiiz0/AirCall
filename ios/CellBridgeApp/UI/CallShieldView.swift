@@ -291,14 +291,14 @@ public struct CallShieldView: View {
                     .buttonStyle(.borderless)
 
                     Button {
-                        state.selectedTab = .sms
-                        state.pendingNavigationSmsPeer = PhoneNumberNormalizer.normalize(rawNum)
+                        state.openSMS(to: rawNum, subID: item.sub_id)
                     } label: {
                         Label("发短信", systemImage: "message")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.borderless)
+                    .disabled(SMSRouting.recipient(rawNum) == nil)
                 }
                 .padding(.top, 2)
             }
