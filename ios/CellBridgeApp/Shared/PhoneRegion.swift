@@ -1,8 +1,32 @@
 import Foundation
+import os
 
 /// Geographic numbering areas, never a subscriber's live location. Both the
 /// containing app and the notification extension can look up a number offline.
 enum PhoneRegion {
+    private struct Indexes: Sendable {
+        let gateway: RegionIndex?
+        let bundled: RegionIndex?
+    }
+
+    // Accessing a lazy static while another thread loads it can block. Publish
+    // only complete, immutable indexes through a separate, memory-only path.
+    private static let ready = OSAllocatedUnfairLock<Indexes?>(initialState: nil)
+    private static let loaded: Indexes = {
+        let indexes = Indexes(gateway: gateway, bundled: bundled)
+        ready.withLock { $0 = indexes }
+        return indexes
+    }()
+
+    static func prewarm() {
+        DispatchQueue.global(qos: .userInitiated).async { _ = loaded }
+    }
+
+    static func labelIfReady(for number: String) -> String? {
+        guard let indexes = ready.withLockIfAvailable({ $0 }) ?? nil else { return nil }
+        return lookup(number, primary: indexes.gateway, fallback: indexes.bundled)
+    }
+
     private static let bundled: RegionIndex? = {
         #if SWIFT_PACKAGE
         let resources = Bundle.module
@@ -23,7 +47,7 @@ enum PhoneRegion {
     }()
 
     static func label(for number: String) -> String? {
-        lookup(number, primary: gateway, fallback: bundled)
+        lookup(number, primary: loaded.gateway, fallback: loaded.bundled)
     }
 
     static func lookup(_ raw: String, primary: RegionIndex?, fallback: RegionIndex?) -> String? {

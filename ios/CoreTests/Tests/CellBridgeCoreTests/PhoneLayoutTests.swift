@@ -4,7 +4,7 @@ import Testing
 
 @Suite("Adaptive phone layout")
 struct PhoneLayoutTests {
-    @Test("Adding the region leaves the caller on the first line")
+    @Test("The first system line includes the city while the in-app region stays complete")
     func callerAndRegion() {
         let number = "139 1234 5678"
         let initial = CallerIdentity(number: number, name: nil)
@@ -13,18 +13,46 @@ struct PhoneLayoutTests {
         #expect(caller.title == number)
         #expect(caller.name == nil)
         #expect(caller.region == "江苏 常州")
-        #expect(caller.systemDisplayName == "139 1234 5678\n江苏 常州")
+        #expect(caller.systemDisplayName == "139 1234 5678 · 常州")
     }
 
     @Test("Contact names cannot displace the region or add extra lines")
     func callerContact() {
         let caller = CallerIdentity(number: "02155550103", name: " 林夏\r\n公司 ", region: " 上海\n")
         #expect(caller.title == "林夏 公司")
-        #expect(caller.systemDisplayName == "林夏 公司 · 02155550103\n上海")
+        #expect(caller.systemDisplayName == "林夏 公司 · 02155550103 · 上海")
         let service = CallerIdentity(number: "10086", name: " \n", region: PhoneRegion.label(for: "10086"))
         #expect(service.region == nil)
         #expect(service.systemDisplayName == "10086")
         #expect(CallerIdentity(number: "10086", name: "客服", region: "  ").systemDisplayName == "客服 · 10086")
+    }
+
+    @Test("No fabricated city for shared area codes, long names or international callers")
+    func compactRegion() {
+        for (region, place) in [("陕西 西安", "西安"), ("四川 成都/眉山/资阳", "四川"),
+                                ("云南 大理白族自治州", "云南"), ("内蒙古 呼和浩特", "呼和浩特"),
+                                ("美国", "美国"), ("中国香港", "中国香港")] {
+            let caller = CallerIdentity(number: "1234567", name: nil, region: region)
+            #expect(caller.systemDisplayName == "1234567 · \(place)")
+            #expect(caller.region == region)
+        }
+    }
+
+    @Test("Both PushKit and WebSocket delivery orders preserve the best known caller")
+    func mergingCaller() {
+        let number = "13912345678"
+        let named = CallerIdentity(number: number, name: "林夏")
+        let located = CallerIdentity(number: number, name: nil, region: "江苏 常州")
+        let complete = named.merging(located)
+        #expect(complete == located.merging(named))
+        #expect(complete.systemDisplayName == "林夏 · 13912345678 · 常州")
+        #expect(complete.merging(CallerIdentity(number: "+86 13912345678", name: nil)) == complete)
+        #expect(complete.merging(CallerIdentity(number: "02155550103", name: "其他", region: "上海")) == complete)
+        for text in ["加密来电", "未知号码", ""] {
+            let pending = CallerIdentity(number: text, name: nil)
+            #expect(complete.merging(pending) == complete)
+            #expect(pending.merging(complete) == complete)
+        }
     }
 
     @Test("The call button moves clear of the tab bar in short landscape panes")

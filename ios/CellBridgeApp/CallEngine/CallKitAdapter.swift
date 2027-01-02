@@ -25,6 +25,10 @@ public final class CallKitAdapter: NSObject, CallUIAdapter, CXProviderDelegate, 
         self.provider.setDelegate(self, queue: .main)
     }
 
+    static func alreadyReported(_ error: any Error) -> Bool {
+        (error as? CXErrorCodeIncomingCallError)?.code == .callUUIDAlreadyExists
+    }
+
     public func reportIncomingCall(
         uuid: UUID,
         callerNumber: String,
@@ -71,6 +75,7 @@ public final class CallKitAdapter: NSObject, CallUIAdapter, CXProviderDelegate, 
 
     public func updateDisplayName(uuid: UUID, number: String, displayName: String) {
         let update = CXCallUpdate()
+        update.remoteHandle = CXHandle(type: .phoneNumber, value: number)
         update.localizedCallerName = displayName
         provider.reportCall(with: uuid, updated: update)
     }

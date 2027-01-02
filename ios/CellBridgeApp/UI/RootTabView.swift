@@ -306,7 +306,7 @@ private extension ActiveCallSession {
         CallerIdentity(
             number: remoteNumber.count <= 6 ? remoteNumber : DualSimDialerView.formatDialedDisplay(remoteNumber),
             name: remoteDisplayName ?? state.displayName(for: remoteNumber),
-            region: PhoneRegion.label(for: remoteNumber)
+            region: remoteRegion
         )
     }
 }

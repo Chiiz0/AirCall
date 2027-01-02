@@ -1,7 +1,7 @@
 import Foundation
 
 /// Presentation only. The system phone handle always keeps the original number.
-struct CallerIdentity {
+struct CallerIdentity: Equatable {
     let number: String
     let name: String?
     let region: String?
@@ -22,12 +22,29 @@ struct CallerIdentity {
 
     var title: String { name ?? number }
 
-    /// CallKit and LiveCommunicationKit expose a single display name. The OS
-    /// decides whether to honor the line break on each presentation surface.
+    /// A snapshot or encrypted push may carry only a placeholder. Enrich the
+    /// same call without ever replacing one known number with a different one.
+    func merging(_ incoming: CallerIdentity) -> CallerIdentity {
+        if incoming.number.isEmpty || incoming.number == "未知号码" || incoming.number == "加密来电" { return self }
+        if number.isEmpty || number == "未知号码" || number == "加密来电" { return incoming }
+        guard PhoneNumberNormalizer.normalize(number) == PhoneNumberNormalizer.normalize(incoming.number) else {
+            return self
+        }
+        return CallerIdentity(number: number, name: name ?? incoming.name, region: region ?? incoming.region)
+    }
+
+    /// The lock screen can clip the display name at the first newline.
+    /// Keep the complete region for our own views and only shorten it here.
     var systemDisplayName: String {
-        let firstLine = name.map { number.isEmpty ? $0 : "\($0) · \(number)" } ?? number
-        guard let region, !firstLine.isEmpty else { return firstLine }
-        return "\(firstLine)\n\(region)"
+        let caller = name.map { number.isEmpty ? $0 : "\($0) · \(number)" } ?? number
+        guard let region, !caller.isEmpty else { return caller }
+        let parts = region.split(separator: " ", maxSplits: 1)
+        // A shared area code does not identify one of its cities. A long
+        // prefecture name also fits better as the province on compact banners.
+        let place = parts.count == 2
+            ? String(parts[1].contains("/") || parts[1].count > 4 ? parts[0] : parts[1])
+            : region
+        return "\(caller) · \(place)"
     }
 
     private static func singleLine(_ value: String) -> String {

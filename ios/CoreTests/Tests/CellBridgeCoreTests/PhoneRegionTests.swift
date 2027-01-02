@@ -4,6 +4,13 @@ import Testing
 
 @Suite("Offline phone regions")
 struct PhoneRegionTests {
+    @Test func preparedLookupMatchesOfflineLookup() {
+        for number in ["13912345678", "+86 139-1234-5678", "01088888888", "+1 415 555 0123", "10086"] {
+            let full = PhoneRegion.label(for: number)
+            #expect(PhoneRegion.labelIfReady(for: number) == full)
+        }
+    }
+
     @Test func mainlandMobileAndLandlineFormats() {
         for number in ["13800138000", "+86 138-0013-8000", "008613800138000", "8613800138000", "１３８００１３"] {
             #expect(PhoneRegion.label(for: number) == "北京")

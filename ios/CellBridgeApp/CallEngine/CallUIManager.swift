@@ -5,8 +5,9 @@ import Foundation
 public struct ActiveCallSession: Equatable, Sendable {
     public let uuid: UUID
     public let callID: String
-    public let remoteNumber: String
-    public let remoteDisplayName: String?
+    public fileprivate(set) var remoteNumber: String
+    public fileprivate(set) var remoteDisplayName: String?
+    fileprivate(set) var remoteRegion: String? = nil
     public let simLabel: String
     public let subID: Int32
     public let isOutgoing: Bool
@@ -17,6 +18,10 @@ public struct ActiveCallSession: Equatable, Sendable {
     public var isSpeakerOn: Bool
     public let startedAt: Date
     public var connectedAt: Date?
+
+    fileprivate var caller: CallerIdentity {
+        CallerIdentity(number: remoteNumber, name: remoteDisplayName, region: remoteRegion)
+    }
 }
 
 public protocol CallUIManagerDelegate: AnyObject {
@@ -45,6 +50,7 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
     public var defaultOutgoingSimProvider: (@Sendable () -> (subID: Int32, simLabel: String)?)?
 
     public init(preference: CallUIModePreference = CallUIModePreference(rawValue: SharedKeychain.callUIModeRaw) ?? .auto) {
+        PhoneRegion.prewarm()
         self.preference = preference
         if preference.resolvedBackendIsLiveCommunicationKit() {
             self.adapter = LiveCommunicationKitAdapter()
@@ -108,19 +114,28 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         oldAdapter.invalidate()
     }
 
-    /// Run only after the system has accepted the call. Even the first load of
-    /// the offline index must never delay a PushKit report or its completion.
-    private func appendRegion(for session: ActiveCallSession, on target: any CallUIAdapter) {
+    /// A second delivery can supply the actual caller while the first system
+    /// report is pending. Use the live session, including for late lookups.
+    private func refreshCaller(for reported: ActiveCallSession, on target: any CallUIAdapter, reassert: Bool = false) {
+        let uuid = reported.uuid
+        guard let session = lock.withLock({ adapter === target ? sessionsByUUID[uuid] : nil }),
+              session.callID == reported.callID else { return }
         let number = session.remoteNumber
-        let name = session.remoteDisplayName
-        let uuid = session.uuid
-        let callID = session.callID
+        if reassert || session.caller != reported.caller {
+            target.updateDisplayName(uuid: uuid, number: number, displayName: session.caller.systemDisplayName)
+        }
+        guard session.remoteRegion == nil else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let region = PhoneRegion.label(for: number) else { return }
-            let title = CallerIdentity(number: number, name: name, region: region).systemDisplayName
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.lock.withLock({
-                    self.adapter === target && self.sessionsByUUID[uuid]?.callID == callID
+                guard let self, let title = self.lock.withLock({ () -> String? in
+                    guard self.adapter === target, var current = self.sessionsByUUID[uuid],
+                          current.callID == session.callID, current.remoteNumber == number,
+                          current.remoteRegion == nil else { return nil }
+                    current.remoteRegion = region
+                    self.sessionsByUUID[uuid] = current
+                    self.notifySessionLocked()
+                    return current.caller.systemDisplayName
                 }) else { return }
                 target.updateDisplayName(uuid: uuid, number: number, displayName: title)
             }
@@ -143,7 +158,9 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         let resolvedName = (callerName?.isEmpty == false)
             ? callerName
             : ContactResolver.shared.displayName(for: callerNumber)
-        let displayTitle = CallerIdentity(number: callerNumber, name: resolvedName).systemDisplayName
+        // Never touch disk or wait for prewarming on the PushKit runloop turn.
+        let caller = CallerIdentity(number: callerNumber, name: resolvedName, region: PhoneRegion.labelIfReady(for: callerNumber))
+        let displayTitle = caller.systemDisplayName
 
         lock.lock()
         pruneEndedLocked()
@@ -166,8 +183,15 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
 
         // Case B: Session already registered (e.g. WebSocket arrived milliseconds before PushKit while backgrounded).
         if let existingUUID = uuidByCallID[callID], var existing = sessionsByUUID[existingUUID] {
+            let previous = existing
+            let merged = existing.caller.merging(caller)
+            if merged.number != previous.caller.number { existing.remoteNumber = callerNumber }
+            existing.remoteDisplayName = merged.name
+            existing.remoteRegion = merged.region
             if let sdpOffer, !sdpOffer.isEmpty {
                 existing.pendingSDPOffer = sdpOffer
+            }
+            if existing != previous {
                 sessionsByUUID[existingUUID] = existing
                 notifySessionLocked()
             }
@@ -176,11 +200,15 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
             if isFromVoIPPush {
                 // Invoke reportIncomingCall on the same UUID so iOS PushKit sees the call report on this runloop turn
                 // (CallKit returns callUUIDAlreadyExists harmlessly if already active).
-                currentAdapter.reportIncomingCall(uuid: existingUUID, callerNumber: callerNumber, displayName: displayTitle) { _ in
+                let reported = existing
+                currentAdapter.reportIncomingCall(uuid: existingUUID, callerNumber: reported.remoteNumber,
+                                                  displayName: merged.systemDisplayName) { [weak self] _ in
                     completion()
+                    self?.refreshCaller(for: reported, on: currentAdapter, reassert: true)
                 }
             } else {
                 completion()
+                if previous.caller != merged { refreshCaller(for: previous, on: currentAdapter) }
             }
             return
         }
@@ -189,7 +217,8 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
             uuid: uuid,
             callID: callID,
             remoteNumber: callerNumber,
-            remoteDisplayName: resolvedName,
+            remoteDisplayName: caller.name,
+            remoteRegion: caller.region,
             simLabel: simLabel,
             subID: subID,
             isOutgoing: false,
@@ -213,25 +242,37 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
             callerNumber: callerNumber,
             displayName: displayTitle
         ) { [weak self] error in
+            // PushKit and WebSocket can race to register the same UUID. That
+            // result must not retire a working provider or discard its title.
+            if let error, currentAdapter is CallKitAdapter, CallKitAdapter.alreadyReported(error) {
+                completion()
+                self?.refreshCaller(for: session, on: currentAdapter, reassert: true)
+                return
+            }
             // Automatic China CH/A hardware fallback if CallKit is restricted despite non-CN locale
             if error != nil, let self, currentPref == .auto, currentAdapter is CallKitAdapter {
-                CallUIModePreference.markHardwareCallKitRestricted()
                 self.lock.lock()
+                guard self.adapter === currentAdapter, let latest = self.sessionsByUUID[uuid] else {
+                    self.lock.unlock()
+                    completion()
+                    return
+                }
                 let old = self.adapter
                 old.eventsDelegate = nil
                 let lck = LiveCommunicationKitAdapter()
                 lck.eventsDelegate = self
                 self.adapter = lck
                 self.lock.unlock()
+                CallUIModePreference.markHardwareCallKitRestricted()
                 old.invalidate()
-                lck.reportIncomingCall(uuid: uuid, callerNumber: callerNumber, displayName: displayTitle) { [weak self] error in
+                lck.reportIncomingCall(uuid: uuid, callerNumber: latest.remoteNumber, displayName: latest.caller.systemDisplayName) { [weak self] error in
                     completion()
-                    if error == nil { self?.appendRegion(for: session, on: lck) }
+                    if error == nil { self?.refreshCaller(for: latest, on: lck) }
                 }
                 return
             }
             completion()
-            if error == nil { self?.appendRegion(for: session, on: currentAdapter) }
+            if error == nil { self?.refreshCaller(for: session, on: currentAdapter) }
         }
     }
 
@@ -244,6 +285,7 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
             callID: callID,
             remoteNumber: calleeNumber,
             remoteDisplayName: resolvedName,
+            remoteRegion: PhoneRegion.label(for: calleeNumber),
             simLabel: simLabel,
             subID: subID,
             isOutgoing: true,
@@ -269,9 +311,7 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         notifySessionLocked()
         lock.unlock()
 
-        let displayTitle = CallerIdentity(
-            number: calleeNumber, name: resolvedName, region: PhoneRegion.label(for: calleeNumber)
-        ).systemDisplayName
+        let displayTitle = session.caller.systemDisplayName
         currentAdapter.startOutgoingCall(
             uuid: uuid,
             calleeNumber: calleeNumber,
@@ -557,7 +597,7 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         lock.unlock()
         if let session, shouldDispatch {
             delegate?.callUIManagerDidStartOutgoingCall(session)
-            if isSystemRedial { appendRegion(for: session, on: adapter) }
+            if isSystemRedial { refreshCaller(for: session, on: adapter) }
         }
     }
 
