@@ -852,16 +852,21 @@ private struct CallHistoryList: View {
                 .accessibilityHint("在拨号键盘中填入号码")
 
                 if item.callableNumber != nil || !item.isIntercepted {
-                    Menu {
-                        actions(for: item)
-                    } label: {
-                        Image(systemName: "info.circle")
-                            .font(.title2)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
+                    let icon = Image(systemName: "info.circle")
+                        .font(.title2)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                    Group {
+                        if let number = item.callableNumber, let name = state.displayName(for: number) {
+                            Button { contactRequest = .view(number) } label: { icon }
+                                .accessibilityLabel("查看联系人，\(name)")
+                                .accessibilityHint("轻点可编辑联系人，长按记录可查看更多操作")
+                        } else {
+                            Menu { actions(for: item) } label: { icon }
+                                .accessibilityLabel("更多通话操作")
+                        }
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("更多通话操作")
                     .accessibilityIdentifier("recents.info.\(item.id)")
                 }
             }

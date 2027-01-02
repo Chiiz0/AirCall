@@ -2,10 +2,15 @@ import ContactsUI
 import SwiftUI
 
 struct ContactRequest: Identifiable {
-    enum Kind { case create, append }
+    enum Kind: Equatable { case create, append, card([String]) }
     let id = UUID()
     let kind: Kind
     let number: String
+
+    static func view(_ number: String) -> Self {
+        let ids = ContactResolver.shared.contactIdentifiers(for: number)
+        return Self(kind: .card(ids), number: number)
+    }
 }
 
 /// Capture the original number when the menu opens. Neither a reordered call
@@ -85,14 +90,18 @@ struct ContactActionPresenter: ViewModifier {
                     }
                     .presentationDetents([.medium])
                 default:
-                    ContactController(action: action) { picked in
-                        selection = picked
-                        // The picker dismisses itself. A second dismissal can close
-                        // the recent calls sheet underneath it.
-                        if action.kind == .create { request = nil }
+                    if case .card(let ids) = action.kind {
+                        ContactCard(action: action, identifiers: ids)
+                    } else {
+                        ContactController(action: action) { picked in
+                            selection = picked
+                            // The picker dismisses itself. A second dismissal can close
+                            // the recent calls sheet underneath it.
+                            if action.kind == .create { request = nil }
+                        }
+                        .ignoresSafeArea()
+                        .interactiveDismissDisabled(action.kind == .create)
                     }
-                    .ignoresSafeArea()
-                    .interactiveDismissDisabled(action.kind == .create)
                 }
             }
             .alert("添加到现有联系人？", isPresented: $confirm, presenting: selection) { picked in
@@ -129,26 +138,112 @@ struct ContactActionPresenter: ViewModifier {
     }
 }
 
+private struct ContactCard: View {
+    let action: ContactRequest
+    let identifiers: [String]
+    @Environment(\.dismiss) private var dismiss
+    @State private var matches: [CNContact]?
+    @State private var selected: CNContact?
+
+    var body: some View {
+        ZStack {
+            if let selected {
+                ContactController(action: action, existing: selected) { _ in dismiss() }
+                    .ignoresSafeArea()
+            } else if let matches, !matches.isEmpty {
+                NavigationStack {
+                    List(matches, id: \.identifier) { contact in
+                        let name = CNContactFormatter.string(from: contact, style: .fullName) ?? "联系人"
+                        Button {
+                            selected = contact
+                        } label: {
+                            HStack(spacing: 12) {
+                                ContactAvatar(name: name, size: 40)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(name).font(.headline)
+                                    if !contact.organizationName.isEmpty && contact.organizationName != name {
+                                        Text(contact.organizationName).font(.subheadline).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.bold()).foregroundStyle(.tertiary).accessibilityHidden(true)
+                            }
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .navigationTitle("选择联系人")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("取消") { dismiss() } }
+                }
+            } else if matches != nil {
+                ContentUnavailableView {
+                    Label("未找到联系人", systemImage: "person.crop.circle.badge.questionmark")
+                } description: {
+                    Text("号码可能已更改，或 AirCall 无法访问这位联系人。")
+                } actions: {
+                    Button("关闭") { dismiss() }
+                }
+            } else {
+                ProgressView("正在读取联系人")
+            }
+        }
+        .task {
+            guard matches == nil else { return }
+            let found = await Self.fetch(identifiers, number: action.number,
+                                         keys: [CNContactViewController.descriptorForRequiredKeys()])
+            guard !Task.isCancelled else { return }
+            matches = found
+            if found.count == 1 { selected = found.first }
+        }
+        .onDisappear {
+            Task.detached(priority: .userInitiated) { ContactResolver.shared.reloadIndexNow() }
+        }
+    }
+
+    nonisolated private static func fetch(_ ids: [String], number: String,
+                                          keys: sending [any CNKeyDescriptor]) async -> sending [CNContact] {
+        guard !ids.isEmpty else { return [] }
+        let predicate = CNContact.predicateForContacts(withIdentifiers: ids)
+        let contacts = try? CNContactStore().unifiedContacts(matching: predicate, keysToFetch: keys)
+        return contacts?.filter { contact in
+            contact.phoneNumbers.contains { PhoneNumberDisplay.matchesForContact($0.value.stringValue, number) }
+        } ?? []
+    }
+}
+
 private struct ContactController: UIViewControllerRepresentable {
     let action: ContactRequest
+    var existing: CNContact?
     let finish: (ContactSelection?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     func makeUIViewController(context: Context) -> UIViewController {
-        switch action.kind {
-        case .create:
+        if let existing {
+            let card = CNContactViewController(for: existing)
+            card.contactStore = CNContactStore()
+            card.delegate = context.coordinator
+            card.allowsEditing = true
+            card.allowsActions = false
+            card.navigationItem.leftBarButtonItem = UIBarButtonItem(
+                barButtonSystemItem: .close, target: context.coordinator, action: #selector(Coordinator.close)
+            )
+            return UINavigationController(rootViewController: card)
+        }
+        if action.kind == .create {
             let draft = CNMutableContact()
             draft.phoneNumbers = [.init(label: CNLabelPhoneNumberMobile, value: CNPhoneNumber(stringValue: action.number))]
             let editor = CNContactViewController(forNewContact: draft)
             editor.contactStore = CNContactStore()
             editor.delegate = context.coordinator
             return UINavigationController(rootViewController: editor)
-        case .append:
-            let picker = CNContactPickerViewController()
-            picker.delegate = context.coordinator
-            return picker
         }
+        let picker = CNContactPickerViewController()
+        picker.delegate = context.coordinator
+        return picker
     }
 
     func updateUIViewController(_ controller: UIViewController, context: Context) {}
@@ -159,9 +254,17 @@ private struct ContactController: UIViewControllerRepresentable {
 
         init(parent: ContactController) { self.parent = parent }
 
+        @objc func close() { parent.finish(nil) }
+
+        // Keep cellular calls and SMS on the gateway.
+        func contactViewController(_ viewController: CNContactViewController,
+                                   shouldPerformDefaultActionFor property: CNContactProperty) -> Bool {
+            property.key != CNContactPhoneNumbersKey
+        }
+
         func contactViewController(_ viewController: CNContactViewController, didCompleteWith contact: CNContact?) {
             parent.finish(nil)
-            if contact != nil {
+            if parent.action.kind == .create, contact != nil {
                 Task.detached(priority: .userInitiated) { ContactResolver.shared.reloadIndexNow() }
             }
         }

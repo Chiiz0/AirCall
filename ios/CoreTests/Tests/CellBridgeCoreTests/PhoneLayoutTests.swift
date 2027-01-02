@@ -4,6 +4,19 @@ import Testing
 
 @Suite("Adaptive phone layout")
 struct PhoneLayoutTests {
+    @Test("Contact cards never use foreign suffixes or name-only mappings as record identifiers")
+    func contactCardIdentity() {
+        let resolver = ContactResolver()
+        resolver.registerCustomMappings(["+86 139 1234 5678": "林夏"])
+        resolver.registerCustomMappings(["+44 139 1234 5678": "Aster"])
+        #expect(resolver.displayName(for: "13912345678") == "林夏")
+        #expect(resolver.displayName(for: "0086 139 1234 5678") == "林夏")
+        #expect(resolver.displayName(for: "+4413912345678") == "Aster")
+        #expect(resolver.displayName(for: "+4913912345678") == nil)
+        #expect(resolver.displayName(for: "004913912345678") == nil)
+        #expect(resolver.contactIdentifiers(for: "13912345678").isEmpty)
+    }
+
     @Test("Adding a phone avoids duplicate mainland numbers without matching arbitrary suffixes")
     func contactPhoneMatches() {
         let number = "13912345678"

@@ -71,22 +71,19 @@ public struct SmsChatDetailView: View {
             let layout = peer.name != nil || compact
                 ? AnyLayout(HStackLayout(spacing: 10))
                 : AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
-            Menu {
-                ContactMenuActions(number: target.peer, known: peer.name != nil, request: $contactRequest)
-            } label: {
-                layout {
-                    if let name = peer.name {
-                        ContactAvatar(name: name, size: compact ? 30 : 36)
-                    }
-                    Text(peer.title)
-                        .font(.headline)
-                        .truncationMode(peer.name == nil ? .middle : .tail)
-                    if let region = peer.region {
-                        SMSPeerMetadata(primary: nil, region: region)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
+            let label = layout {
+                if let name = peer.name {
+                    ContactAvatar(name: name, size: compact ? 30 : 36)
                 }
+                Text(peer.title)
+                    .font(.headline)
+                    .truncationMode(peer.name == nil ? .middle : .tail)
+                if let region = peer.region {
+                    SMSPeerMetadata(primary: nil, region: region)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
                 .lineLimit(1)
                 .minimumScaleFactor(0.82)
                 .dynamicTypeSize(...(peer.region == nil ? DynamicTypeSize.xxxLarge : .xLarge))
@@ -94,12 +91,26 @@ public struct SmsChatDetailView: View {
                 // An unbounded name can push both toolbar actions into the overflow menu.
                 .frame(minWidth: 44, maxWidth: compact ? 300 : 192,
                        minHeight: 44, alignment: .leading)
+                // A toolbar Button otherwise shrinks to the avatar's tap target.
+                .fixedSize(horizontal: true, vertical: false)
                 .contentShape(Rectangle())
+            Group {
+                if peer.name != nil {
+                    Button { contactRequest = .view(target.peer) } label: { label }
+                        .contextMenu {
+                            ContactMenuActions(number: target.peer, known: true, request: $contactRequest)
+                        }
+                        .accessibilityHint("轻点查看和编辑联系人，长按可复制号码")
+                } else {
+                    Menu {
+                        ContactMenuActions(number: target.peer, known: false, request: $contactRequest)
+                    } label: { label }
+                    .menuIndicator(.hidden)
+                    .accessibilityHint(SMSRouting.recipient(target.peer) == nil
+                                       ? "轻点可复制号码" : "轻点可添加联系人或复制号码")
+                }
             }
             .buttonStyle(.plain)
-            .menuIndicator(.hidden)
-            .accessibilityHint(peer.name == nil && SMSRouting.recipient(target.peer) != nil
-                                ? "轻点可添加联系人或复制号码" : "轻点可查看和复制号码")
             .accessibilityIdentifier("sms.contact")
         }
         #if compiler(>=6.4) && !AIRCALL_SDK_27_0

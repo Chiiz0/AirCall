@@ -10,6 +10,7 @@ public final class ContactResolver: @unchecked Sendable {
 
     private let lock = NSLock()
     private var nameByNormalizedNumber: [String: String] = [:]
+    private var identifiersByNumber: [String: Set<String>] = [:]
     private var hasIndexed = false
     private var indexingInFlight = false
     public var onContactsUpdated: (@Sendable () -> Void)?
@@ -71,7 +72,18 @@ public final class ContactResolver: @unchecked Sendable {
     public func reloadIndexNow() {
         #if canImport(Contacts)
         let status = CNContactStore.authorizationStatus(for: .contacts)
-        guard Self.isAuthorizedStatus(status) else { return }
+        guard Self.isAuthorizedStatus(status) else {
+            lock.lock()
+            let changed = !nameByNormalizedNumber.isEmpty
+            nameByNormalizedNumber.removeAll()
+            identifiersByNumber.removeAll()
+            hasIndexed = false
+            indexingInFlight = false
+            let cb = onContactsUpdated
+            lock.unlock()
+            if changed { cb?() }
+            return
+        }
 
         let store = CNContactStore()
         let keys: [any CNKeyDescriptor] = [
@@ -80,6 +92,7 @@ public final class ContactResolver: @unchecked Sendable {
         ]
         let req = CNContactFetchRequest(keysToFetch: keys)
         var built: [String: String] = [:]
+        var identifiers: [String: Set<String>] = [:]
 
         try? store.enumerateContacts(with: req) { contact, _ in
             let formatted = CNContactFormatter.string(from: contact, style: .fullName)?
@@ -91,18 +104,33 @@ public final class ContactResolver: @unchecked Sendable {
             for labeled in contact.phoneNumbers {
                 for key in Self.lookupKeys(for: labeled.value.stringValue) {
                     built[key] = displayName
+                    identifiers[key, default: []].insert(contact.identifier)
                 }
             }
         }
 
         lock.lock()
         nameByNormalizedNumber = built
+        identifiersByNumber = identifiers
         hasIndexed = true
         indexingInFlight = false
         let cb = onContactsUpdated
         lock.unlock()
         cb?()
         #endif
+    }
+
+    /// Only candidate IDs. The editor must revalidate the full phone number
+    /// against the current unified contacts before displaying personal data.
+    func contactIdentifiers(for number: String) -> [String] {
+        let keys = Self.lookupKeys(for: number)
+        lock.lock()
+        defer { lock.unlock() }
+        var matches = Set<String>()
+        for key in keys {
+            if let ids = identifiersByNumber[key] { matches.formUnion(ids) }
+        }
+        return Array(matches)
     }
 
     /// Non-blocking synchronous lookup safe for UI rendering and PushKit callbacks.
@@ -140,7 +168,13 @@ public final class ContactResolver: @unchecked Sendable {
     }
 
     public static func lookupKeys(for rawNumber: String) -> [String] {
-        PhoneNumberNormalizer.matchKeys(for: rawNumber)
+        let keys = PhoneNumberNormalizer.matchKeys(for: rawNumber)
+        // +86 and 0086 have already been normalized. Other international
+        // numbers must not overwrite a local contact sharing the last digits.
+        if let full = keys.first, full.hasPrefix("+") || full.hasPrefix("00") {
+            return [full]
+        }
+        return keys
     }
 
     /// Suggests a matching contact `(number, name)` when the user types >= 3 digits on the dialer keypad.
