@@ -470,12 +470,12 @@ class MainActivity : AppCompatActivity() {
                     appendLine("对方接通或挂断时振动  ·  $vibration")
                     if (active) appendLine("网关控制所需的 root 权限  ·  $access\n本机短信通知  ·  $inbox")
                     appendLine()
-                    append("在 iPhone 上接听、拨号和管理短信已读状态。一加保留短信，隐藏「信息通知」并关闭接挂振动。中继确认后，若会话未读均已转发，本机将会话标为已读并清除角标。关闭模式时恢复提醒设置，已读状态不回退。\n\n需要 root 控制听筒、短信提醒和熄屏。来电从振铃起保护听筒和麦克风，无法验证静音时会中止转接。锁屏时仅对系统电话唤醒尝试恢复熄屏。仍可能短暂亮屏并显示系统隐私提示。")
+                    append("在 iPhone 上接听、拨号和管理短信已读状态。一加保留短信，隐藏「信息通知」并关闭接挂振动。中继确认后，若会话未读均已转发，本机将会话标为已读并清除角标。关闭模式时恢复提醒设置，已读状态不回退。\n\n需要 root 控制听筒、短信提醒和熄屏。来电从振铃起保护听筒和麦克风，无法验证静音时会中止转接。普通电话从来电或拨号阶段尝试阻止挂断亮屏，若系统仍唤醒锁屏，则核实来源后恢复熄屏。仍可能短暂亮屏并显示系统隐私提示。")
                 } else {
                     appendLine("Vibrate on answer or disconnect  ·  $vibration")
                     if (active) appendLine("Gateway root access  ·  $access\nLocal SMS notifications  ·  $inbox")
                     appendLine()
-                    append("Use your iPhone for calls and SMS read status. Root hides local Messages alerts until you turn this mode off. SMS stays on the phone. Messages marks a thread read and clears its badge once all unread SMS have relay receipts. Turning off gateway mode does not undo these reads. Root also controls the receiver. Incoming calls mute the receiver and microphone from ringing until disconnect. If isolation cannot be verified, forwarding stops. This mode also turns off answer and disconnect vibration system-wide. Turning it off restores the previous vibration setting unless you changed it. On a locked OnePlus 11, AirCall uses root to check for a Telecom wake on answer or disconnect and restore sleep. Brief wakes and privacy indicators may still occur.")
+                    append("Use your iPhone for calls and SMS read status. Root hides local Messages alerts until you turn this mode off. SMS stays on the phone. Messages marks a thread read and clears its badge once all unread SMS have relay receipts. Turning off gateway mode does not undo these reads. Root also controls the receiver. Incoming calls mute the receiver and microphone from ringing until disconnect. If isolation cannot be verified, forwarding stops. This mode also turns off answer and disconnect vibration system-wide. Turning it off restores the previous vibration setting unless you changed it. On OnePlus 11, AirCall requests a quiet disconnect from ringing or dialing onward. If Telecom wakes a locked screen, AirCall checks the source before restoring sleep. Brief wakes and privacy indicators may still occur.")
                 }
             })
             .setNegativeButton(android.R.string.cancel, null)

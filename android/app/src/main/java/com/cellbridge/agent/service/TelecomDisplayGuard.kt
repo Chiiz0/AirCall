@@ -40,6 +40,9 @@ internal class CallDisplayWatch {
         return ++generation
     }
 
+    @Synchronized fun owns(id: String) = owner == id
+    @Synchronized fun waiting(id: String): Long? = generation.takeIf { owner == id }
+
     fun current(token: Long) = generation == token
 }
 
@@ -132,15 +135,18 @@ internal object TelecomWake {
 
     const val CHANGED = "ACTIVITY_CHANGED"
 
-    fun sleepCommand(sample: Sample, deadlineMs: Long): String {
+    fun sleepCommand(sample: Sample, deadlineMs: Long): String =
+        guardedSleep(sample.wake.toString(), sample.last.toString(), (deadlineMs / 10).toString())
+
+    internal fun guardedSleep(wake: String, last: String, until: String): String {
         // /proc/uptime and elapsedRealtime both include suspend. Compare whole
         // centiseconds immediately before sleep, even if su started very late.
         // Shell builtins avoid two more grep processes on this critical path.
         return "now=\$($POWER); " +
-            "case \"\$now\" in *'mLastWakeTime=${sample.wake} '*) " +
-            "case \"\$now\" in *'lastUserActivityTime=${sample.last} '*) " +
+            "case \"\$now\" in *\"mLastWakeTime=$wake \"*) " +
+            "case \"\$now\" in *\"lastUserActivityTime=$last \"*) " +
             "read -r up rest < /proc/uptime && " +
-            "[ \"\${up%.*}\${up#*.}\" -lt ${deadlineMs / 10} ] && cmd power sleep ;; " +
+            "[ \"\${up%.*}\${up#*.}\" -lt $until ] && cmd power sleep ;; " +
             "*) printf '$CHANGED\\n%s\\n' \"\$now\" ;; esac ;; " +
             "*) false ;; esac"
     }
@@ -152,6 +158,34 @@ internal object DisplayShell {
     private const val DONE = "__AIRCALL_DISPLAY_DONE__"
     private const val FAILED = "__AIRCALL_DISPLAY_FAILED__"
     fun script(command: String) = "{\n$command\n} && printf '\\n$DONE\\n' || printf '\\n$FAILED\\n'"
+
+    // One bounded exchange, with no ability to accept shell commands from
+    // the pipe. Keep the same su process for the final sample and sleep.
+    fun preparedScript(): String {
+        val evidence = TelecomWake.FAST.replace("\$(pidof system_server)", "\$systemPid")
+        val confirm = "read -r -t 1 wake last until || exit 1; " +
+            "for v in \"\$wake\" \"\$last\" \"\$until\"; do " +
+            "case \"\$v\" in ''|*[!0-9]*) exit 1 ;; esac; done; " +
+            TelecomWake.guardedSleep("\$wake", "\$last", "\$until")
+        return "systemPid=\$(pidof system_server) || exit 1; " +
+            "read -r -t 2 request && [ \"\$request\" = sample ] || exit 1; " +
+            script(evidence) + "\n" + script(confirm)
+    }
+
+    fun exchange(process: Process, request: String, deadline: Long): String? = runCatching {
+        process.outputStream.apply {
+            write((request + "\n").toByteArray())
+            flush()
+        }
+        read(process, deadline, SystemClock::elapsedRealtime)
+    }.getOrNull()
+
+    fun close(process: Process) {
+        if (process.isAlive) process.destroyForcibly()
+        runCatching { process.inputStream.close() }
+        runCatching { process.errorStream.close() }
+        runCatching { process.outputStream.close() }
+    }
 
     fun read(process: Process, deadline: Long, now: () -> Long): String? {
         val buffer = ByteArray(4096)
@@ -181,6 +215,39 @@ internal class TelecomDisplayGuard(private val context: Context, private val set
     @Volatile var accessReady: Boolean? = null
         private set
 
+    // Start su off the Telecom and audio threads while the operation is still
+    // being prepared. The helper exits by itself if the operation is cancelled.
+    private class Pending(val id: String, val answer: Boolean) {
+        @Volatile var closed = false
+        val process = java.util.concurrent.CompletableFuture<Process?>()
+        fun close() {
+            closed = true
+            process.thenAccept { it?.let(DisplayShell::close) }
+        }
+    }
+    private val pending = java.util.concurrent.atomic.AtomicReference<Pending?>()
+
+    fun prepare(callId: String, answer: Boolean) {
+        if (!settings.enabled || !settings.hasCallVibration || !watch.owns(callId)) return
+        val existing = pending.get()
+        if (existing?.id == callId && existing.answer == answer) return
+        val next = Pending(callId, answer)
+        pending.getAndSet(next)?.close()
+        thread(name = "AirCall-DisplayPrepare", isDaemon = true) {
+            val process = runCatching {
+                if (next.closed) return@runCatching null
+                ProcessBuilder("su", "-c", DisplayShell.preparedScript()).start()
+            }.getOrNull()
+            next.process.complete(process)
+        }
+    }
+
+    private fun take(callId: String, answer: Boolean): Pending? {
+        val slot = pending.get() ?: return null
+        if (slot.id != callId || slot.answer != answer) return null
+        return slot.takeIf { pending.compareAndSet(slot, null) }
+    }
+
     fun checkAccess() {
         if (!settings.enabled || !settings.hasCallVibration) return
         val ready = runCatching {
@@ -193,27 +260,39 @@ internal class TelecomDisplayGuard(private val context: Context, private val set
     }
 
     fun begin(callId: String, outbound: Boolean) {
+        pending.getAndSet(null)?.close()
         watch.arm(callId.takeIf { settings.enabled && settings.hasCallVibration }, outbound)
     }
 
-    fun cancel() = watch.arm(null)
+    fun cancel() {
+        watch.arm(null)
+        pending.getAndSet(null)?.close()
+    }
+
+    fun waitingCallEnded(activeId: String) {
+        val token = watch.waiting(activeId) ?: return
+        // ColorOS may still post its delayed call-waiting wake after the second
+        // call has been rejected. Never require ending the first call.
+        restore(token, "waiting", null) { BridgeInCallService.isOnlyRemoteCall(activeId) }
+    }
 
     fun answered(callId: String, owns: () -> Boolean) {
         val token = watch.answer(callId) ?: return
-        restore(token, "answer") {
+        restore(token, "answer", take(callId, true)) {
             owns() && BridgeInCallService.isOnlyRemoteCall(callId)
         }
     }
 
     fun removed(callId: String, idle: () -> Boolean) {
         val token = watch.remove(callId) ?: return
-        restore(token, "removed") {
+        take(callId, true)?.close()
+        restore(token, "removed", take(callId, false)) {
             idle() && !BridgeInCallService.hasActiveCalls() &&
                 !context.getSystemService(TelecomManager::class.java).isInCall
         }
     }
 
-    private fun restore(token: Long, edge: String, eligible: () -> Boolean) {
+    private fun restore(token: Long, edge: String, prepared: Pending?, eligible: () -> Boolean) {
         val event = System.currentTimeMillis()
         val start = SystemClock.elapsedRealtime()
         thread(name = "AirCall-DisplayRestore", isDaemon = true) {
@@ -232,7 +311,8 @@ internal class TelecomDisplayGuard(private val context: Context, private val set
                 else -> TelecomWake.Check.READY
             }
 
-            runCatching {
+            try {
+                var warmed = prepared
                 // Wake and Telecom callbacks can arrive in either order. The
                 // answer runs independently of the blocking modem initialization.
                 val attempts = longArrayOf(0, 10, 25, 45, 75, 120, 180, 350, 700, 1_200)
@@ -241,7 +321,14 @@ internal class TelecomDisplayGuard(private val context: Context, private val set
                     var state = check()
                     var retry: TelecomWake.Sample? = null
                     while (state == TelecomWake.Check.READY) {
-                        val fast = root(TelecomWake.FAST, TelecomWake.WINDOW_MS - elapsed()).orEmpty()
+                        val session = warmed?.let {
+                            runCatching { it.process.get(150, java.util.concurrent.TimeUnit.MILLISECONDS) }.getOrNull()
+                        }
+                        warmed = null
+                        val quick = session?.let {
+                            DisplayShell.exchange(it, "sample", SystemClock.elapsedRealtime() + 450)
+                        }?.takeIf { "Waking up from " in it && "onWakeFullnessChanged:" in it }
+                        val fast = quick ?: root(TelecomWake.FAST, TelecomWake.WINDOW_MS - elapsed()).orEmpty()
                         val evidence = if (fast.contains("Waking up from ") || fast.contains("onWakeFullnessChanged:")) {
                             fast
                         } else root(TelecomWake.EVIDENCE, TelecomWake.WINDOW_MS - elapsed())
@@ -259,8 +346,11 @@ internal class TelecomDisplayGuard(private val context: Context, private val set
                         val budget = TelecomWake.WINDOW_MS - maxOf(elapsed(), age)
                         if (budget <= 0) return@thread skipped("EXPIRED")
                         val deadline = SystemClock.elapsedRealtime() + minOf(budget, 1_400L)
-                        val result = root(TelecomWake.sleepCommand(sample, deadline), budget)
-                            ?: return@thread skipped("CHANGED_OR_DENIED")
+                        val result = if (quick != null) {
+                            DisplayShell.exchange(session, "${sample.wake} ${sample.last} ${deadline / 10}", deadline)
+                        } else root(TelecomWake.sleepCommand(sample, deadline), budget)
+                        // Never retry an unconfirmed sleep: it may already have executed.
+                        if (result == null) return@thread skipped("CHANGED_OR_DENIED")
                         if (result.startsWith(TelecomWake.CHANGED)) {
                             // ColorOS can post its userActivity after wakeUp. Require
                             // a fresh attribution and the same updated timestamps once.
@@ -278,12 +368,16 @@ internal class TelecomDisplayGuard(private val context: Context, private val set
                             Thread.sleep(20)
                         }
                         Log.i("AirCallDisplay", "Telecom wake edge=$edge requestMs=$requested " +
-                            "rechecked=${retry != null} interactive=${power.isInteractive} elapsedMs=${elapsed()}")
+                            "prepared=${quick != null} rechecked=${retry != null} interactive=${power.isInteractive} elapsedMs=${elapsed()}")
                         return@thread
                     }
                     if (!state.retry || at == attempts.last()) return@thread skipped(state.name)
                 }
-            }.onFailure { skipped("CHECK_FAILED") }
+            } catch (_: Exception) {
+                skipped("CHECK_FAILED")
+            } finally {
+                prepared?.close()
+            }
         }
     }
 
@@ -294,10 +388,7 @@ internal class TelecomDisplayGuard(private val context: Context, private val set
         return try {
             DisplayShell.read(process, deadline, SystemClock::elapsedRealtime)
         } finally {
-            if (process.isAlive) process.destroyForcibly()
-            runCatching { process.inputStream.close() }
-            runCatching { process.errorStream.close() }
-            runCatching { process.outputStream.close() }
+            DisplayShell.close(process)
         }
     }
 }

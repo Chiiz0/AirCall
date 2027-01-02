@@ -40,6 +40,8 @@ interface CallLifecycleObserver {
         remoteNumber: String
     )
 
+    fun onDisconnecting(callId: String)
+
     fun onCallDisconnected(
         callId: String,
         disconnectCode: Int,
@@ -123,6 +125,10 @@ open class BridgeInCallService : InCallService() {
         val isIncoming = details?.callDirection == Call.Details.DIRECTION_INCOMING ||
             currentState == Call.STATE_RINGING
 
+        // Dedicated gateways have no local answer path. Arm before screening,
+        // rejection or a caller cancelling while iOS is still ringing.
+        val disconnectNotification = DisconnectNotification()
+        disconnectNotification.arm(this, quietSettings, call)
         if (isIncoming) {
             val rawCaller = details?.handle?.schemeSpecificPart.orEmpty()
             if (CallShieldEngine.wasRecentlyIntercepted(slotIndex, rawCaller)) {
@@ -165,6 +171,7 @@ open class BridgeInCallService : InCallService() {
             TrackedCall(
                 callId = outboundId ?: UUID.randomUUID().toString(),
                 call = call,
+                disconnectNotification = disconnectNotification,
                 subId = subId,
                 slotIndex = slotIndex,
                 simLabel = simLabel,
@@ -179,6 +186,10 @@ open class BridgeInCallService : InCallService() {
         val callback = object : Call.Callback() {
             override fun onStateChanged(call: Call, state: Int) {
                 handleTelecomStateChange(entry, state)
+            }
+
+            override fun onDetailsChanged(call: Call, details: Call.Details) {
+                entry.disconnectNotification.observe(details)
             }
         }
         entry.callback = callback
@@ -201,6 +212,13 @@ open class BridgeInCallService : InCallService() {
     }
 
     private fun handleTelecomStateChange(entry: TrackedCall, state: Int) {
+        if (callById[entry.callId] !== entry) return
+        if (state == Call.STATE_DISCONNECTING || state == Call.STATE_DISCONNECTED) {
+            observer?.onDisconnecting(entry.callId)
+        } else {
+            // Some modems first deliver NEW without a usable phone account.
+            entry.disconnectNotification.arm(this, quietSettings, entry.call)
+        }
         if (state == Call.STATE_RINGING && entry.isIncoming) {
             if (callById[entry.callId] !== entry || !entry.canAnswer) return
             if (callById.size == 1 && (this is HeadlessInCallService || quietSettings.enabled)) {
@@ -226,6 +244,7 @@ open class BridgeInCallService : InCallService() {
     private class TrackedCall(
         val callId: String,
         val call: Call,
+        val disconnectNotification: DisconnectNotification,
         val subId: Int,
         val slotIndex: Int,
         val simLabel: String,

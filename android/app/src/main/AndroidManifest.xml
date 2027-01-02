@@ -44,6 +44,7 @@
     <!-- Package visibility for continuous rule & blacklist/whitelist sync with ColorOS & AOSP blockers -->
     <queries>
         <package android:name="com.android.mms" />
+        <package android:name="com.android.server.telecom" />
         <package android:name="com.oplus.blacklistapp" />
         <package android:name="com.ted.number" />
         <provider android:authorities="com.oplus.provider.BlackListProvider" />

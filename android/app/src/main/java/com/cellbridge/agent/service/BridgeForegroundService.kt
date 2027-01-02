@@ -359,7 +359,7 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         if (currentBridged != null && currentBridged != callId) {
             Log.w(TAG, "Auto-rejecting 2nd incoming call $callId ($callerNumber) while $currentBridged is active")
             calls.end(callId)
-            BridgeInCallService.rejectOrHangup(callId)
+            if (BridgeInCallService.rejectOrHangup(callId)) displayGuard.waitingCallEnded(currentBridged)
             signalingClient.sendEnvelope("system.alert") {
                 setSystemAlert(
                     SystemAlert.newBuilder()
@@ -483,6 +483,11 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         }
     }
 
+    override fun onDisconnecting(callId: String) {
+        // A remote hangup may have no preceding iPhone command.
+        displayGuard.prepare(callId, answer = false)
+    }
+
     override fun onCallDisconnected(
         callId: String,
         disconnectCode: Int,
@@ -542,6 +547,7 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
                 id = env.callAnswer.callId,
                 ringing = BridgeInCallService.Companion::isIncomingRinging,
                 prepare = { callId ->
+                    displayGuard.prepare(callId, answer = true)
                     promoteForegroundCallMode(inCall = true)
                     audioEngine.prepareIncomingAnswer(callId)
                 },
@@ -763,7 +769,10 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         }
         // Keep a placed but unmatched request until onCallAdded or TTL. No handset
         // call can be selected merely because its ID was supplied by the peer.
-        if (disconnect && BridgeInCallService.isCallAlive(callId)) BridgeInCallService.rejectOrHangup(callId)
+        if (disconnect && BridgeInCallService.isCallAlive(callId)) {
+            displayGuard.prepare(callId, answer = false)
+            BridgeInCallService.rejectOrHangup(callId)
+        }
         runCatching { rtcEngine.closeActiveSession() }.onFailure {
             Log.e(TAG, "Media teardown failed", it)
             if (!audioEngine.isPhase0ProbeRunning) audioEngine.stopCallBridge()
