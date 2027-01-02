@@ -16,6 +16,42 @@ class CallQualitySamplerTest {
         RTCStats(1_000L, type, id, mapOf(*fields))
     private fun report(vararg items: RTCStats) = RTCStatsReport(1_000L, items.associateBy { it.id })
 
+    @Test fun firstMediaKeepsRawDeltasWithoutReportingPreRollAsSpeechLoss() {
+        fun observe(n: Int, total: Int, hidden: Int) = requireNotNull(
+            sampler.sample(report(stat("a", "inbound-rtp", "packetsReceived" to n,
+                "totalSamplesReceived" to total, "concealedSamples" to hidden)), empty, empty)
+        )
+        observe(0, 0, 0)
+        assertFalse(observe(0, 48000, 48000).hasConcealmentPct())
+        val startup = observe(10, 96000, 95000)
+        assertFalse(startup.hasConcealmentPct())
+        val json = CallRecord.encode(1, "one", CallEvent.QUALITY, "active", null, startup, null, sampler.netEq)
+        assertTrue(json.contains("\"first_media_window\":true"))
+        assertTrue(json.contains("\"total_samples_delta\":48000"))
+        assertTrue(json.contains("\"concealed_samples_delta\":47000"))
+        val active = observe(96, 192480, 107974)
+        assertEquals(13.44735, active.concealmentPct, 0.0001)
+        assertFalse(requireNotNull(sampler.netEq).firstMedia)
+        // A genuine stall after media has started must remain visible.
+        assertEquals(100.0, observe(96, 240480, 155974).concealmentPct, 0.0)
+        assertFalse(observe(1, 100, 0).hasConcealmentPct())
+        assertNull(sampler.netEq)
+    }
+
+    @Test fun selectOnlyTestedNetEqProfilesAndKeepSamplingAfterLongRings() {
+        for (ms in listOf(500, 2000)) {
+            assertEquals("WebRTC-Audio-NetEqDecisionLogicConfig/packet_history_size_ms:$ms/",
+                ReceiveAudioPolicy.trials(ms))
+        }
+        assertTrue(runCatching { ReceiveAudioPolicy.trials(0) }.isFailure)
+        val start = CallRecord.encode(1, "one", CallEvent.START, null, null, null, null)
+        assertTrue(start.contains("\"neteq_history_ms\":${ReceiveAudioPolicy.historyMs}"))
+        assertEquals(1000L, ReceiveAudioPolicy.sampleIntervalMs(3, 0, false))
+        assertEquals(2000L, ReceiveAudioPolicy.sampleIntervalMs(25, 0, false))
+        assertEquals(1000L, ReceiveAudioPolicy.sampleIntervalMs(44, 19, true))
+        assertEquals(2000L, ReceiveAudioPolicy.sampleIntervalMs(45, 20, true))
+    }
+
     @Test
     fun temporaryIceOnlyReportKeepsEpochWithoutReusingStaleIntervalCounters() {
         val inbound = stat("a", "inbound-rtp", "packetsReceived" to 8,

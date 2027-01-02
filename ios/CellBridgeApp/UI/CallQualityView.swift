@@ -105,7 +105,9 @@ private struct QualityReport {
     let phases: [CallQualityPhase]
     var crossNode: Bool { fromPhone.summary.latest != nil || fromGateway.summary.latest != nil }
 
-    init(_ rows: [CallQuality], phase: CallQualityPhase?) {
+    init(_ samples: [CallQuality], phase: CallQualityPhase?) {
+        // Route events are point observations, not RTP windows or extra legs.
+        let rows = samples.filter { $0.source != "ios_audio" }
         let groups = Dictionary(grouping: rows, by: \.source)
         let available = Set(rows.compactMap(\.phase))
         phases = CallQualityPhase.allCases.filter { available.contains($0.rawValue) }
@@ -171,13 +173,13 @@ struct CallQualityView: View {
         report = nil
         rows = []
         repeat {
-            // Several sources can arrive in the same millisecond. Replace that entire
-            // timestamp on the next read instead of skipping one or counting it twice.
-            let since = rows.last?.sampled_at_ms ?? 0
+            // Audio notifications and stats use the capture time. They may arrive
+            // after an already stored relay row on a busy main thread.
+            let since = max(0, (rows.last?.sampled_at_ms ?? 0) - 5_000)
             let batch = await state.qualityHistory(for: callID, since: since)
             guard !Task.isCancelled else { return }
             if !batch.isEmpty || report == nil {
-                while rows.last?.sampled_at_ms == since { rows.removeLast() }
+                while let last = rows.last?.sampled_at_ms, last >= since { rows.removeLast() }
                 rows.append(contentsOf: batch)
                 report = QualityReport(rows, phase: phase)
             }
@@ -365,7 +367,7 @@ private struct QualityDiagnostics: View {
         } footer: {
             Text(rows.isEmpty
                  ? "可用诊断编号在服务器上查找本次通话的日志。"
-                 : "导出本次通话已保存的所有阶段样本，包含诊断编号、采样时间、连接路径和质量指标。不会包含号码、IP 地址或通话音频。")
+                 : "导出各阶段的诊断编号、采样时间、音频路由变化、连接路径和质量指标。不会包含号码、设备名称、IP 地址或通话音频。")
         }
     }
 }

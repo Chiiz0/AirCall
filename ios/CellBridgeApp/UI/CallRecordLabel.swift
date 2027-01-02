@@ -69,7 +69,7 @@ struct CallRecordLabel: View {
                 layout {
                     HStack(spacing: 5) {
                         if isRecent { direction }
-                        SIMSlotBadge(slot: Int(item.historySlot(in: state.sims)) + 1)
+                        if let slot = item.historySlot(in: state.sims) { SIMSlotBadge(slot: Int(slot) + 1) }
                         Text(item.historyCarrier(in: state.sims)).lineLimit(1)
                     }
                     if !isLarge { Text("·").accessibilityHidden(true) }

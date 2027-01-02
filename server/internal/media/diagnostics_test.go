@@ -2,6 +2,7 @@ package media
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -199,12 +200,129 @@ func TestRTPGapRecoveryAndClockAdvance(t *testing.T) {
 				g.FollowupMs != 1000 || g.LagAfter1sMs != int64(tc.residual) || s.MaxRTPLagMs != int64(tc.peak) {
 				t.Fatalf("unexpected timing: %+v", s)
 			}
+			if tc.peak > 0 {
+				for _, lag := range []rtpLag{s.MaxRTPLag, s.MaxRTPLagStep} {
+					if lag.rtpGap != g || lag.BaselineMs != 35 || lag.LagBeforeMs != 0 ||
+						lag.LagMs != int64(tc.peak) || lag.StepMs != int64(tc.peak) {
+						t.Fatalf("unexpected lag: %+v", lag)
+					}
+				}
+			} else if s.MaxRTPLag != (rtpLag{}) || s.MaxRTPLagStep != (rtpLag{}) {
+				t.Fatalf("clock-aligned silence reported lag: %+v", s)
+			}
 			data, err := json.Marshal(s)
 			if err != nil || strings.Contains(string(data), "987654321") || strings.Contains(string(data), "65535") ||
 				strings.Contains(string(data), "4294966784") {
 				t.Fatalf("raw header values leaked: %s", data)
 			}
 		})
+	}
+}
+
+func TestRTPLagSeparatesClockJumpFromLongerGapAndDrift(t *testing.T) {
+	var l legDiagnostics
+	var timing rtpTiming
+	var seq uint16
+	var ts uint32
+	arrive := func(ms, advance int) {
+		seq++
+		ts += uint32(advance * 48)
+		timing.observe(&l, time.Duration(ms)*time.Millisecond, 1, seq, ts)
+	}
+	arrive(20, 0)
+	arrive(425, 400) // longest silence gap, but only 5 ms extra transit
+	arrive(440, 20)
+	arrive(810, 20) // largest relative increase
+	for i := 1; i <= 50; i++ {
+		arrive(810+i*20, 20)
+	}
+	s := l.summary()
+	if s.MaxRTPGap.AtMs != 425 || s.MaxRTPGap.GapMs != 405 || s.MaxRTPLagMs != 350 ||
+		s.MaxRTPLag.AtMs != 810 || s.MaxRTPLag.GapMs != 370 || s.MaxRTPLag.RTPAdvanceMs != 20 ||
+		s.MaxRTPLag.BaselineMs != 440 || s.MaxRTPLag.LagAfter1sMs != 350 ||
+		s.MaxRTPLag.FollowupMs != 1000 || s.MaxRTPLagStep != s.MaxRTPLag {
+		t.Fatalf("gap and lag were conflated: %+v", s)
+	}
+	// A later, gradual rise can displace the maximum, but not the isolated step.
+	for i := 1; i <= 80; i++ {
+		arrive(1810+i*21, 20)
+	}
+	for i := 1; i <= 50; i++ {
+		arrive(3490+i*20, 20)
+	}
+	p := l.summary()
+	if p.MaxRTPLagStep != s.MaxRTPLagStep || p.MaxRTPLagMs != 430 ||
+		p.MaxRTPLag.AtMs != 3490 || p.MaxRTPLag.BaselineMs != 440 ||
+		p.MaxRTPLag.LagBeforeMs != 429 || p.MaxRTPLag.StepMs != 1 ||
+		p.MaxRTPLag.LagAfter1sMs != 430 || p.MaxRTPLag.FollowupMs != 1000 {
+		t.Fatalf("lost lag context: %+v", p)
+	}
+}
+
+func TestRTPLagFollowUpDoesNotCrossStreams(t *testing.T) {
+	for _, newSSRC := range []uint32{1, 2} {
+		var l legDiagnostics
+		var timing rtpTiming
+		timing.observe(&l, 0, 1, 1, 960)
+		timing.observe(&l, 20*time.Millisecond, 1, 2, 1920)
+		timing.observe(&l, 100*time.Millisecond, 1, 1, 960)  // late packet
+		timing.observe(&l, 180*time.Millisecond, 1, 2, 1920) // duplicate
+		timing.observe(&l, 200*time.Millisecond, 1, 3, 2880)
+		// A timestamp restart or SSRC change cancels both pending observations.
+		timing.observe(&l, 210*time.Millisecond, newSSRC, 4, 0)
+		timing.observe(&l, 1210*time.Millisecond, newSSRC, 5, 48000)
+		s := l.summary()
+		peak := s.MaxRTPLag
+		if peak != s.MaxRTPLagStep || peak.InOrder || peak.AtMs != 200 ||
+			peak.GapMs != 180 || peak.RTPAdvanceMs != 20 || peak.SeqAdvance != 1 ||
+			peak.LagMs != 160 || peak.LagAfter1sMs != -1 || peak.FollowupMs != 0 {
+			t.Fatalf("invalid cross-stream/late packet comparison: %+v", s)
+		}
+	}
+}
+
+func TestRTPLagFollowUpHoldsOriginalBaseline(t *testing.T) {
+	var l legDiagnostics
+	var timing rtpTiming
+	timing.observe(&l, 0, 1, 1, 0)
+	timing.observe(&l, 320*time.Millisecond, 1, 2, 960)
+	// Catch up 400 ms, then add 80 ms of delay against a new minimum.
+	timing.observe(&l, 340*time.Millisecond, 1, 23, 22080)
+	timing.observe(&l, 1320*time.Millisecond, 1, 68, 65280)
+	s := l.summary()
+	if s.MaxRTPLagMs != 300 || s.MaxRTPLag.LagAfter1sMs != 0 ||
+		s.MaxRTPLagStep.LagAfter1sMs != 0 || s.MaxRTPLag.FollowupMs != 1000 {
+		t.Fatalf("baseline shifted during observation: %+v", s)
+	}
+}
+
+func TestRTPDiagnosticSummaryBudget(t *testing.T) {
+	// Exercise the wider-than-realistic limits of every counter on both legs.
+	const m, n = math.MaxInt64, math.MaxUint64
+	gap := rtpGap{GapMs: m, AtMs: m, RTPAdvanceMs: -m, SeqAdvance: math.MinInt16, LagAfter1sMs: m, FollowupMs: m}
+	peak := rtpLag{rtpGap: gap, BaselineMs: m, LagBeforeMs: m, LagMs: m, StepMs: m}
+	leg := legSummary{
+		LastPair: icePairEvent{Leg: "android", ElapsedMs: m, LocalType: "unknown", RemoteType: "unknown",
+			LocalProtocol: "unknown", RemoteProtocol: "unknown"},
+		PairSelections: n, ICEAddErrors: n, RTPReceived: n, FirstRTPMs: m, LastRTPMs: m,
+		MaxRTPGap: gap, MaxRTPLagMs: m, MaxRTPLag: peak, MaxRTPLagStep: peak,
+		ReadErrors: n, WriteAttempts: n, WritesBeforePair: n, WriteErrors: n,
+	}
+	data, err := json.Marshal(mediaSummary{DurationMs: m, Android: leg, IOS: leg})
+	if err != nil || len(data) > 4096 || strings.Count(string(data), `"max_rtp_lag_step"`) != 2 {
+		t.Fatalf("invalid summary (%d bytes): %v", len(data), err)
+	}
+	t.Logf("maximum media summary size: %d bytes", len(data))
+}
+
+func BenchmarkRTPTiming(b *testing.B) {
+	var l legDiagnostics
+	var timing rtpTiming
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		// 50 packets per second with 0-10 ms arrival jitter.
+		at := time.Duration(20*i+i%11) * time.Millisecond
+		timing.observe(&l, at, 1, uint16(i), uint32(960*i))
 	}
 }
 

@@ -103,7 +103,7 @@ public struct RootTabView: View {
     }
 
     private func minimizedCallStatusBar(call: ActiveCallSession) -> some View {
-        let simInfo = CallLineDisplay(subID: call.subID, label: call.simLabel, sims: state.sims)
+        let simInfo = CallLineDisplay(subID: call.subID, label: call.simLabel, slotIndex: call.slotIndex, sims: state.sims)
         let identity = call.identity(in: state)
 
         return Button {
@@ -117,8 +117,10 @@ public struct RootTabView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
 
-                SIMSlotBadge(slot: simInfo.slotNumber)
-                    .environment(\.colorScheme, .dark)
+                if let slot = simInfo.slotNumber {
+                    SIMSlotBadge(slot: slot)
+                        .environment(\.colorScheme, .dark)
+                }
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(identity.title)
@@ -472,7 +474,7 @@ private struct ActiveCallOverlayView: View {
     }
 
     private var topBar: some View {
-        let sim = CallLineDisplay(subID: call.subID, label: call.simLabel, sims: state.sims)
+        let sim = CallLineDisplay(subID: call.subID, label: call.simLabel, slotIndex: call.slotIndex, sims: state.sims)
         return HStack(spacing: 6) {
             Button(action: onMinimize) {
                 Image(systemName: "chevron.down")
@@ -483,7 +485,7 @@ private struct ActiveCallOverlayView: View {
 
             Spacer(minLength: 0)
             HStack(spacing: 6) {
-                SIMSlotBadge(slot: sim.slotNumber)
+                if let slot = sim.slotNumber { SIMSlotBadge(slot: slot) }
                 Text(sim.carrierName)
                     .font(.footnote.weight(.medium))
                     .lineLimit(1)

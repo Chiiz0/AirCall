@@ -161,6 +161,18 @@ public final class LocalBridgeStore: @unchecked Sendable {
         execSQL("ALTER TABLE local_calls ADD COLUMN intercept_rule TEXT NOT NULL DEFAULT '';")
         execSQL("ALTER TABLE local_calls ADD COLUMN intercept_detail TEXT NOT NULL DEFAULT '';")
         execSQL("ALTER TABLE local_sms ADD COLUMN outbound_recipient TEXT;")
+        // Old local hangups always wrote zero. Repair only the gateway's
+        // unambiguous SIM2 tags, once, without consulting today's SIM list.
+        let repair = """
+        BEGIN IMMEDIATE;
+        UPDATE local_calls SET slot_index = 1
+        WHERE slot_index = 0 AND (
+            sim_label IN ('SIM2', 'SIM2(eSIM)') OR sim_label GLOB 'SIM2 *' OR sim_label GLOB 'SIM2(eSIM) *'
+        ) AND NOT EXISTS (SELECT 1 FROM local_settings_kv WHERE key = 'call_slot_repair_v1');
+        INSERT OR IGNORE INTO local_settings_kv (key, json_value) VALUES ('call_slot_repair_v1', 'true');
+        COMMIT;
+        """
+        if sqlite3_exec(db, repair, nil, nil, nil) != SQLITE_OK { execSQL("ROLLBACK;") }
     }
 
     private func execSQL(_ sql: String) {
@@ -410,18 +422,30 @@ public final class LocalBridgeStore: @unchecked Sendable {
         lock.withLock { changeMessagesLocked("DELETE FROM local_sms WHERE msg_id = ?", [msgId]) }
     }
 
-    public func upsertCallLogs(_ entries: [CallLogEntryWire], maxRows: Int = 500) {
+    public func upsertCallLogs(_ entries: [CallLogEntryWire], maxRows: Int = 500, localEnd: Bool = false) {
         guard !entries.isEmpty else { return }
         lock.lock()
         defer { lock.unlock() }
         guard let db else { return }
 
+        // A local hangup can arrive after the relay snapshot. Let it fill gaps,
+        // but keep any confirmed relay line. The legacy schema is NOT NULL, so
+        // use -1 for unresolved IDs and slots (zero is a real slot).
         let sql = """
-        INSERT OR REPLACE INTO local_calls (
+        INSERT INTO local_calls (
             call_id, direction, sub_id, slot_index, sim_label, remote_number,
             final_state, hangup_reason, started_at_ms, answered_at_ms, ended_at_ms,
             intercept_rule, intercept_detail
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(call_id) DO UPDATE SET
+            direction = excluded.direction,
+            sub_id = CASE WHEN excluded.sub_id < 0 OR (?14 AND sub_id >= 0) THEN sub_id ELSE excluded.sub_id END,
+            slot_index = CASE WHEN excluded.slot_index < 0 OR (?14 AND slot_index >= 0) THEN slot_index ELSE excluded.slot_index END,
+            sim_label = CASE WHEN excluded.sim_label = '' OR (?14 AND sim_label != '') THEN sim_label ELSE excluded.sim_label END,
+            remote_number = excluded.remote_number, final_state = excluded.final_state,
+            hangup_reason = excluded.hangup_reason, started_at_ms = excluded.started_at_ms,
+            answered_at_ms = excluded.answered_at_ms, ended_at_ms = excluded.ended_at_ms,
+            intercept_rule = excluded.intercept_rule, intercept_detail = excluded.intercept_detail;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
@@ -432,9 +456,10 @@ public final class LocalBridgeStore: @unchecked Sendable {
             sqlite3_clear_bindings(stmt)
             sqlite3_bind_text(stmt, 1, entry.call_id, -1, SQLITE_TRANSIENT_CB)
             sqlite3_bind_text(stmt, 2, entry.direction ?? "inbound", -1, SQLITE_TRANSIENT_CB)
-            sqlite3_bind_int(stmt, 3, entry.sub_id ?? 1)
-            sqlite3_bind_int(stmt, 4, entry.slot_index ?? 0)
-            sqlite3_bind_text(stmt, 5, entry.sim_label ?? "SIM1", -1, SQLITE_TRANSIENT_CB)
+            let line = CallLineIdentity(subID: entry.sub_id, slotIndex: entry.slot_index, label: entry.sim_label)
+            sqlite3_bind_int(stmt, 3, line.subID ?? -1)
+            sqlite3_bind_int(stmt, 4, line.slotIndex ?? -1)
+            sqlite3_bind_text(stmt, 5, line.label ?? "", -1, SQLITE_TRANSIENT_CB)
             sqlite3_bind_text(stmt, 6, entry.remote_number ?? "未知号码", -1, SQLITE_TRANSIENT_CB)
             sqlite3_bind_text(stmt, 7, (entry.final_state ?? .ended).rawValue, -1, SQLITE_TRANSIENT_CB)
             sqlite3_bind_text(stmt, 8, (entry.hangup_reason ?? .unspecified).rawValue, -1, SQLITE_TRANSIENT_CB)
@@ -443,6 +468,7 @@ public final class LocalBridgeStore: @unchecked Sendable {
             sqlite3_bind_int64(stmt, 11, entry.ended_at_ms?.value ?? 0)
             sqlite3_bind_text(stmt, 12, entry.intercept_rule ?? "", -1, SQLITE_TRANSIENT_CB)
             sqlite3_bind_text(stmt, 13, entry.intercept_detail ?? "", -1, SQLITE_TRANSIENT_CB)
+            sqlite3_bind_int(stmt, 14, localEnd ? 1 : 0)
             sqlite3_step(stmt)
         }
 
@@ -566,13 +592,15 @@ public final class LocalBridgeStore: @unchecked Sendable {
         while sqlite3_step(stmt) == SQLITE_ROW {
             let ruleStr = colString(stmt, 11)
             let detailStr = colString(stmt, 12)
+            let line = CallLineIdentity(subID: sqlite3_column_int(stmt, 2),
+                                        slotIndex: sqlite3_column_int(stmt, 3), label: colString(stmt, 4))
             out.append(
                 CallLogEntryWire(
                     call_id: colString(stmt, 0),
                     direction: colString(stmt, 1),
-                    sub_id: sqlite3_column_int(stmt, 2),
-                    slot_index: sqlite3_column_int(stmt, 3),
-                    sim_label: colString(stmt, 4),
+                    sub_id: line.subID,
+                    slot_index: line.slotIndex,
+                    sim_label: line.label,
                     remote_number: colString(stmt, 5),
                     final_state: CallStateWire(rawValue: colString(stmt, 6)) ?? .ended,
                     hangup_reason: HangupReasonWire(rawValue: colString(stmt, 7)) ?? .unspecified,

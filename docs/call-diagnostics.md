@@ -30,7 +30,14 @@ python3 server/deploy/merge-call-trace.py --trace "$TRACE" \
   cn.jsonl global.jsonl android.jsonl iphone.json > merged.jsonl
 ```
 
-合并结果按 Unix 毫秒排序。iPhone 文件内的四种来源都使用手机本地采样或收到消息的时间，合并后顶层 `source=ios`，原始来源在 `data.source`。两台中继和两台手机可能有时钟偏差。不要直接相减估算单向延迟，也不要累加重复观测的计数。可用接通、保持、挂断等阶段及同端单调时间间隔对齐。缺失值表示未测到，实测零值单独保留。
+合并结果按 Unix 毫秒排序。iPhone 文件使用手机本地事件、采样或收到消息的时间，合并后顶层 `source=ios`，原始来源在 `data.source`。两台中继和两台手机可能有时钟偏差。不要直接相减估算单向延迟，也不要累加重复观测的计数。可用接通、保持、挂断等阶段及同端单调时间间隔对齐。缺失值表示未测到，实测零值单独保留。
+
+### 排查免提切换后的延迟
+
+1. 先找 iPhone 的 `ios_audio`，以 `route_at_ms` 为事件时间。`route_event` 的 1–4 分别表示请求、执行成功、无需重复执行、失败，5–9 分别表示路由变化、格式变化、激活、中断开始、中断结束。对照请求与实际扬声器状态、采样率和 I/O 缓冲时长。`route_apply_ms` 包含等待 WebRTC 配置锁和执行路由操作的耗时，不能据此确定静音时长。
+2. 同端 `ios` 样本用 `stats_at_ms` 标记回调时间，`main_delay_ms` 记录主线程等待。比较 `capture_ms` 与 `stats_window_ms` 前先看静音状态，采集统计缺失时不要推断断流。
+3. 中继 `media_summary` 中，`max_rtp_gap` 是最大到包间隔，`max_rtp_lag` 是相对滞后峰值，`max_rtp_lag_step` 是单次最大增量。分别看会话偏移 `at_ms`、`gap_ms`、`rtp_advance_ms` 和序号变化。后两项使用各自的基线，`lag_after_1s_ms` 是至少一秒后按同一基线复测的结果，-1 表示无可比样本。长期时钟漂移也会抬高峰值。
+4. 再对齐安卓的目标缓冲、实际等待、掩蔽、丢弃和蜂窝写入情况。目标回落只反映自适应算法的变化，实际恢复要看输出样本。
 
 | 待排查的问题 | 优先检查 |
 | --- | --- |

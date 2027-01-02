@@ -32,23 +32,21 @@ struct ShieldLine: Identifiable {
 
 /// Live calls use their current subscription. A historic record keeps its original label.
 struct CallLineDisplay {
-    let slotNumber: Int
+    let slotNumber: Int?
     let carrierName: String
     let isVoLTE: Bool
 
-    static func slot(from label: String?) -> Int32 {
-        label?.split(whereSeparator: \.isWhitespace).first == "SIM2" ? 1 : 0
-    }
-
-    init(subID: Int32, label: String, sims: [SimCardStatusWire]) {
-        let sim = sims.first { $0.sub_id == subID }
-        let slot = sim.map { $0.slot_index ?? 0 } ?? Self.slot(from: label)
-        slotNumber = Int(slot) + 1
+    init(subID: Int32, label: String, slotIndex: Int32? = nil, sims: [SimCardStatusWire]) {
+        let sim = sims.first { subID >= 0 && $0.sub_id == subID }
+        let slot = slotIndex ?? sim.map { $0.slot_index ?? 0 } ?? CallLineIdentity.taggedSlot(label)
+        slotNumber = slot.map { Int($0) + 1 }
         let name = sim?.carrier_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let fallback = label.split(whereSeparator: \.isWhitespace)
-        let stored = fallback.first == "SIM\(slotNumber)" ? fallback.dropFirst().joined(separator: " ") : label
+        let stored = slot != nil && CallLineIdentity.taggedSlot(label) == slot
+            ? fallback.dropFirst().joined(separator: " ") : label
         let carrier = name.isEmpty ? stored : name
-        carrierName = carrier.isEmpty ? "卡\(slotNumber)" : SimCardStatusWire.compactCarrierName(carrier)
+        carrierName = carrier.isEmpty ? (slotNumber.map { "卡\($0)" } ?? "未知卡槽")
+                                      : SimCardStatusWire.compactCarrierName(carrier)
         isVoLTE = sim?.volte_registered == true
     }
 }
@@ -59,21 +57,20 @@ extension CallLogEntryWire {
         return SMSRouting.recipient(remote_number)
     }
 
-    func historySlot(in sims: [SimCardStatusWire]) -> Int32 {
+    func historySlot(in sims: [SimCardStatusWire]) -> Int32? {
         if let slot_index, slot_index >= 0 { return slot_index }
-        if let sub_id, sub_id > 0, let sim = sims.first(where: { $0.sub_id == sub_id }) {
+        if let sub_id, sub_id >= 0, let sim = sims.first(where: { $0.sub_id == sub_id }) {
             return sim.slot_index ?? 0
         }
-        // A missing slot is normally proto3's zero. Older records can retain just "SIM2 …".
-        return CallLineDisplay.slot(from: sim_label)
+        return CallLineIdentity.taggedSlot(sim_label)
     }
 
     func historyCarrier(in sims: [SimCardStatusWire]) -> String {
-        let slot = historySlot(in: sims)
         let label = sim_label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let tag = "SIM\(slot + 1)"
-        if label.hasPrefix(tag + " ") {
-            return SimCardStatusWire.compactCarrierName(String(label.dropFirst(tag.count + 1)))
+        guard let slot = historySlot(in: sims) else { return label.isEmpty ? "未知卡槽" : label }
+        if CallLineIdentity.taggedSlot(label) == slot,
+           let carrier = label.split(maxSplits: 1, whereSeparator: \.isWhitespace).dropFirst().first {
+            return SimCardStatusWire.compactCarrierName(String(carrier))
         }
         return ShieldLine(slot: slot, sims: sims).name
     }

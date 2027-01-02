@@ -34,7 +34,8 @@ type legDiagnostics struct {
 	received         atomic.Uint64
 	firstMs, lastMs  atomic.Int64
 	maxGap           atomic.Pointer[rtpGap]
-	maxLagMs         atomic.Int64
+	maxLag           atomic.Pointer[rtpLag]
+	maxLagStep       atomic.Pointer[rtpLag]
 	readErrors       atomic.Uint64
 	writeAttempts    atomic.Uint64
 	writesBeforePair atomic.Uint64
@@ -122,6 +123,50 @@ type rtpGap struct {
 	FollowupMs   int64 `json:"followup_ms,omitempty"`
 }
 
+// Lag compares elapsed and Opus media time since their lowest difference on
+// this stream. A long call may accumulate clock drift: retain the largest
+// single increase separately, even when a later packet sets the overall peak.
+// Both snapshots compare consecutive forward packets. If a duplicate or late
+// packet intervened, InOrder is false. The follow-up uses the same baseline.
+type rtpLag struct {
+	rtpGap
+	BaselineMs  int64 `json:"baseline_ms"`
+	LagBeforeMs int64 `json:"lag_before_ms"`
+	LagMs       int64 `json:"lag_ms"`
+	StepMs      int64 `json:"step_ms"`
+}
+
+// Each track reader follows at most two immutable snapshots. A different
+// reader or a new peak can replace either while this reader waits for a sample.
+type lagWatch struct {
+	peak         *rtpLag
+	at, baseline time.Duration
+}
+
+func (w *lagWatch) observe(target *atomic.Pointer[rtpLag], byStep bool, sample rtpLag, at, transit, baseline time.Duration) {
+	for old := target.Load(); ; old = target.Load() {
+		if byStep {
+			if sample.StepMs <= 0 || (old != nil && sample.StepMs <= old.StepMs) {
+				break
+			}
+		} else if sample.LagMs <= 0 || (old != nil && sample.LagMs <= old.LagMs) {
+			break
+		}
+		next := sample
+		if target.CompareAndSwap(old, &next) {
+			*w = lagWatch{peak: &next, at: at, baseline: baseline}
+			return
+		}
+	}
+	if w.peak != nil && at-w.at >= time.Second {
+		updated := *w.peak
+		updated.LagAfter1sMs = max(0, (transit - w.baseline).Round(time.Millisecond).Milliseconds())
+		updated.FollowupMs = (at - w.at).Milliseconds()
+		target.CompareAndSwap(w.peak, &updated)
+		w.peak = nil
+	}
+}
+
 // Only the reader goroutine holds the previous headers. Neither stream
 // identifiers nor absolute timestamps/sequence numbers enter the summary.
 type rtpMark struct {
@@ -134,7 +179,9 @@ type rtpTiming struct {
 	started          bool
 	ssrc             uint32
 	previous, newest rtpMark
-	lag              time.Duration
+	transit, minimum time.Duration
+	baselineAt       time.Duration
+	lag, lagStep     lagWatch
 	pending          *rtpGap
 	before, after    rtpMark
 }
@@ -147,7 +194,7 @@ func mediaDelta(ts, prev uint32) time.Duration {
 func (t *rtpTiming) observe(l *legDiagnostics, at time.Duration, ssrc uint32, seq uint16, ts uint32) {
 	mark := rtpMark{at, seq, ts}
 	if !t.started || t.ssrc != ssrc {
-		*t = rtpTiming{started: true, ssrc: ssrc, previous: mark, newest: mark}
+		*t = rtpTiming{started: true, ssrc: ssrc, previous: mark, newest: mark, baselineAt: at}
 		return
 	}
 	prev := t.previous
@@ -173,20 +220,33 @@ func (t *rtpTiming) observe(l *legDiagnostics, at time.Duration, ssrc uint32, se
 		return
 	}
 	if step < 0 { // A forward sequence number with a restarted timestamp.
-		t.newest, t.lag, t.pending = mark, 0, nil
+		*t = rtpTiming{started: true, ssrc: ssrc, previous: mark, newest: mark, baselineAt: at}
 		return
 	}
 
-	// Positive deviation from this stream's lowest transit time so far.
-	// A burst of catch-up packets consumes lag, whereas DTX advances both clocks.
-	t.lag = max(0, t.lag+at-t.newest.at-step)
-	t.newest = mark
-	lag := t.lag.Round(time.Millisecond).Milliseconds()
-	for old := l.maxLagMs.Load(); lag > old; old = l.maxLagMs.Load() {
-		if l.maxLagMs.CompareAndSwap(old, lag) {
-			break
-		}
+	// Integrate signed per-packet differences across timestamp wraps. A burst
+	// consumes lag, whereas silence suppression normally advances both clocks.
+	before := t.transit - t.minimum
+	interval := at - t.newest.at
+	delta := interval - step
+	t.transit += delta
+	if t.transit <= t.minimum {
+		t.minimum, t.baselineAt = t.transit, at
 	}
+	sample := rtpLag{
+		rtpGap: rtpGap{
+			AtMs: at.Milliseconds(), GapMs: interval.Round(time.Millisecond).Milliseconds(),
+			RTPAdvanceMs: step.Round(time.Millisecond).Milliseconds(),
+			SeqAdvance:   int16(seq - t.newest.seq), InOrder: inOrder, LagAfter1sMs: -1,
+		},
+		BaselineMs:  t.baselineAt.Milliseconds(),
+		LagBeforeMs: before.Round(time.Millisecond).Milliseconds(),
+		LagMs:       (t.transit - t.minimum).Round(time.Millisecond).Milliseconds(),
+		StepMs:      delta.Round(time.Millisecond).Milliseconds(),
+	}
+	t.lag.observe(&l.maxLag, false, sample, at, t.transit, t.minimum)
+	t.lagStep.observe(&l.maxLagStep, true, sample, at, t.transit, t.minimum)
+	t.newest = mark
 	if t.pending != nil && at-t.after.at >= time.Second {
 		updated := *t.pending
 		residual := at - t.before.at - mediaDelta(ts, t.before.ts)
@@ -233,6 +293,8 @@ type legSummary struct {
 	LastRTPMs        int64        `json:"last_rtp_ms"`
 	MaxRTPGap        rtpGap       `json:"max_rtp_gap,omitzero"`
 	MaxRTPLagMs      int64        `json:"max_rtp_lag_ms"`
+	MaxRTPLag        rtpLag       `json:"max_rtp_lag,omitzero"`
+	MaxRTPLagStep    rtpLag       `json:"max_rtp_lag_step,omitzero"`
 	ReadErrors       uint64       `json:"read_errors"`
 	WriteAttempts    uint64       `json:"write_attempts"`
 	WritesBeforePair uint64       `json:"writes_before_pair"`
@@ -247,7 +309,12 @@ func (l *legDiagnostics) summary() legSummary {
 		WriteAttempts: l.writeAttempts.Load(), WritesBeforePair: l.writesBeforePair.Load(),
 		WriteErrors: l.writeErrors.Load(),
 	}
-	s.MaxRTPLagMs = l.maxLagMs.Load()
+	if peak := l.maxLag.Load(); peak != nil {
+		s.MaxRTPLagMs, s.MaxRTPLag = peak.LagMs, *peak
+	}
+	if step := l.maxLagStep.Load(); step != nil {
+		s.MaxRTPLagStep = *step
+	}
 	if gap := l.maxGap.Load(); gap != nil {
 		s.MaxRTPGap = *gap
 	}

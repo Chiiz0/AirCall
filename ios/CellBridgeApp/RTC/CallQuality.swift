@@ -18,7 +18,7 @@ enum CallQualityPhase: String, CaseIterable, Sendable {
 
 /// One observation of one direction. The iPhone supplies the arrival time locally.
 public struct CallQuality: Codable, Equatable, Sendable {
-    static let sources: Set<String> = ["ios", "android", "relay_ios", "relay_android"]
+    static let sources: Set<String> = ["ios", "ios_audio", "android", "relay_ios", "relay_android"]
 
     public var call_id: String
     public var source: String
@@ -51,6 +51,31 @@ public struct CallQuality: Codable, Equatable, Sendable {
     // Local NetEq observations. Target and actual wait can differ during catch-up.
     public var buffer_target_ms: Int?
     public var accelerated_pct: Double?
+    // Local sampling and capture clocks. No track IDs, device names, audio or levels.
+    public var stats_report_ms: Int64?
+    public var stats_at_ms: Int64?
+    public var stats_window_ms: Int?
+    public var main_delay_ms: Int?
+    public var capture_ms: Int?
+    public var capture_muted: Bool?
+    // Separate event rows keep route transitions out of RTP delta calculations.
+    public var route_at_ms: Int64?
+    public var route_event: Int?
+    public var route_reason: Int?
+    public var speaker_requested: Bool?
+    public var speaker_active: Bool?
+    public var sample_rate_hz: Int?
+    public var io_buffer_us: Int?
+    public var input_channels: Int?
+    public var output_channels: Int?
+    public var route_apply_ms: Int?
+
+    mutating func stampReceipt(nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
+        // Locally stamped samples can queue together behind UI work. Preserve the
+        // callback instant and the serial event keys, even on the same main-loop turn.
+        if source == "ios_audio", sampled_at_ms != nil { return }
+        sampled_at_ms = source == "ios" ? stats_at_ms ?? nowMs : nowMs
+    }
 
     public var effectiveRttMs: Int? { counter(rtt_ms) ?? counter(remote_rtt_ms) }
 
@@ -110,6 +135,9 @@ struct CallQualityExport: Encodable, Sendable {
         case buffer_ms, buffer_target_ms, concealment_pct, accelerated_pct, queue_ms, tx_queue_ms
         case dropped, tx_dropped, write_errors, rx_errors, route_switches, route_switch_max_ms
         case tx_write_max_ms, rx_gap_ms, rx_fill_frames, tx_skipped
+        case stats_report_ms, stats_at_ms, stats_window_ms, main_delay_ms, capture_ms, capture_muted
+        case route_at_ms, route_event, route_reason, speaker_requested, speaker_active, sample_rate_hz
+        case io_buffer_us, input_channels, output_channels, route_apply_ms
     }
 
     func encode(to encoder: Encoder) throws {
@@ -123,6 +151,27 @@ struct CallQualityExport: Encodable, Sendable {
             try row.encode(ms, forKey: .sampled_at_ms)
             try row.encode(s.source, forKey: .source)
             try row.encodeIfPresent(s.phase.flatMap(CallQualityPhase.init(rawValue:))?.rawValue, forKey: .phase)
+            if s.source == "ios_audio" {
+                try row.encodeIfPresent(s.route_at_ms, forKey: .route_at_ms)
+                try row.encodeIfPresent(s.route_event, forKey: .route_event)
+                try row.encodeIfPresent(s.route_reason, forKey: .route_reason)
+                try row.encodeIfPresent(s.speaker_requested, forKey: .speaker_requested)
+                try row.encodeIfPresent(s.speaker_active, forKey: .speaker_active)
+                try row.encodeIfPresent(s.sample_rate_hz, forKey: .sample_rate_hz)
+                try row.encodeIfPresent(s.io_buffer_us, forKey: .io_buffer_us)
+                try row.encodeIfPresent(s.input_channels, forKey: .input_channels)
+                try row.encodeIfPresent(s.output_channels, forKey: .output_channels)
+                try row.encodeIfPresent(s.route_apply_ms, forKey: .route_apply_ms)
+                continue
+            }
+            if s.source == "ios" {
+                try row.encodeIfPresent(s.stats_report_ms, forKey: .stats_report_ms)
+                try row.encodeIfPresent(s.stats_at_ms, forKey: .stats_at_ms)
+                try row.encodeIfPresent(s.stats_window_ms, forKey: .stats_window_ms)
+                try row.encodeIfPresent(s.main_delay_ms, forKey: .main_delay_ms)
+                try row.encodeIfPresent(s.capture_ms, forKey: .capture_ms)
+                try row.encodeIfPresent(s.capture_muted, forKey: .capture_muted)
+            }
             try row.encodeIfPresent(CallQuality.safeTransport(s.transport), forKey: .transport)
             try row.encodeIfPresent(s.rtt_ms, forKey: .rtt_ms)
             try row.encodeIfPresent(s.remote_rtt_ms, forKey: .remote_rtt_ms)
@@ -334,6 +383,12 @@ struct RTCQualityMeter {
         var targetDelay: Double?
         var removed: Double?
         var checks: Checks?
+        var reportUs: Double?
+        var sampledMs: Int64?
+        var uptime: TimeInterval?
+        var sourceID: String?
+        var captureDuration: Double?
+        var muted: Bool?
     }
 
     private struct Stream {
@@ -368,9 +423,11 @@ struct RTCQualityMeter {
             return nil
         }
         let previousEpoch = inbound.epoch
+        let previousOutbound = outbound.epoch
         inbound.observe(input.inboundID, counter(input.received))
         outbound.observe(input.outboundID, counter(input.sent))
         let last = previousEpoch == inbound.epoch ? previous : nil
+        let lastSent = previousOutbound == outbound.epoch ? previous : nil
         previous = input
         func milliseconds(_ seconds: Double?) -> Int? {
             guard let seconds, seconds.isFinite, seconds >= 0, seconds * 1000 <= Double(Int32.max) else { return nil }
@@ -385,6 +442,20 @@ struct RTCQualityMeter {
         var result = CallQuality(call_id: callID, source: "ios")
         result.stream_epoch = inbound.epoch
         result.outbound_epoch = outbound.epoch
+        result.stats_at_ms = input.sampledMs
+        if let us = input.reportUs, let callback = input.sampledMs, us.isFinite, us > 0,
+           abs(us / 1000 - Double(callback)) < 60_000 {
+            result.stats_report_ms = Int64(us / 1000)
+        }
+        result.capture_muted = input.muted
+        if let before = lastSent?.uptime, let now = input.uptime, now > before {
+            result.stats_window_ms = milliseconds(now - before)
+            if let id = input.sourceID, id == lastSent?.sourceID,
+               input.muted == lastSent?.muted,
+               let duration = input.captureDuration, let old = lastSent?.captureDuration, old >= 0 {
+                result.capture_ms = milliseconds(duration - old)
+            }
+        }
         result.transport = CallQuality.safeTransport(input.transport)
         result.rtt_ms = milliseconds(input.rtt)
         result.remote_rtt_ms = milliseconds(input.remoteRtt)

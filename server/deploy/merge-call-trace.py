@@ -17,12 +17,12 @@ RELAY = set("""
 ANDROID = set("""
     call.start call.active call.held call.end ice.state ice.restart sink.attached call.quality tx.window
 """.split())
-SOURCES = {"ios", "android", "relay_ios", "relay_android"}
+SOURCES = {"ios", "ios_audio", "android", "relay_ios", "relay_android"}
 ENDPOINT = r"(?:(?:host|srflx|prflx|relay|unknown)/)?(?:udp|tcp|unknown)"
 PATH = re.compile(rf"quic|wss|{ENDPOINT}(?:->{ENDPOINT})?")
 # New numeric measurements may pass through. Only known enum text is safe to emit.
 LABELS = set("""
-    inbound outbound ios android relay_ios relay_android host srflx prflx relay udp tcp unknown
+    inbound outbound ios ios_audio android relay_ios relay_android host srflx prflx relay udp tcp unknown
     dialing ringing active held ended before_active startup new checking connecting connected
     completed failed disconnected closed ready degraded disabled unavailable negotiating
     unsupported warming lookup_failed no_target queued submitted
@@ -80,9 +80,15 @@ def normalize(obj, trace):
         require(set(obj) == {"trace", "samples"} and isinstance(obj["samples"], list))
         for sample in obj["samples"]:
             require(isinstance(sample, dict) and sample["source"] in SOURCES)
-            # The iPhone clock timestamps all four legs. Keep the leg in data.source.
+            # Use the iPhone clock. An audio event's storage key can move by
+            # milliseconds to avoid a same-tick collision in its local journal.
             ts = sample.pop("sampled_at_ms")
-            yield event(ts, trace, "ios", "call.quality", sample)
+            if sample["source"] == "ios_audio":
+                require(type(ts) is int and 0 < ts < 253402300800000)
+                require(type(sample.get("route_event")) is int and sample["route_event"] > 0)
+                yield event(sample.get("route_at_ms", ts), trace, "ios", "audio.route", sample)
+            else:
+                yield event(ts, trace, "ios", "call.quality", sample)
     elif obj["source"] == "relay":
         require(set(obj) == {"ts_ms", "trace", "source", "event", "region", "data"})
         require(obj["event"] in RELAY and obj["region"] in ("global", "cn", "auto"))

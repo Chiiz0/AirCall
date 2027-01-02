@@ -72,8 +72,9 @@ public final class VoIPPushManager: NSObject, PKPushRegistryDelegate, @unchecked
             ?? (dict["caller_number"] as? String)
             ?? ((dict["encrypted_voip"] != nil) ? "加密来电" : "未知号码")
         let callerName = decryptedVoIP?.caller_name ?? (voipDict?["caller_name"] as? String)
-        let simLabel = decryptedVoIP?.sim_label ?? (voipDict?["sim_label"] as? String) ?? "SIM1"
-        let subID = decryptedVoIP?.sub_id ?? (voipDict?["sub_id"] as? NSNumber)?.int32Value ?? 1
+        let simLabel = decryptedVoIP?.sim_label ?? (voipDict?["sim_label"] as? String)
+        let subID = decryptedVoIP?.sub_id ?? (voipDict?["sub_id"] as? NSNumber)?.int32Value
+        let slotIndex = decryptedVoIP?.slot_index ?? (voipDict?["slot_index"] as? NSNumber)?.int32Value
         let sdpOffer = decryptedVoIP?.sdp_offer ?? (voipDict?["sdp_offer"] as? String)
 
         nonisolated(unsafe) let rawCompletion = completion
@@ -90,6 +91,7 @@ public final class VoIPPushManager: NSObject, PKPushRegistryDelegate, @unchecked
             callerName: callerName,
             simLabel: simLabel,
             subID: subID,
+            slotIndex: slotIndex,
             sdpOffer: sdpOffer,
             isFromVoIPPush: true,
             completion: sendableCompletion

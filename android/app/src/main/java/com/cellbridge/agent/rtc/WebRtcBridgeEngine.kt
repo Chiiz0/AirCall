@@ -136,6 +136,7 @@ class WebRtcBridgeEngine(
 
         PeerConnectionFactory.initialize(
             PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                .setFieldTrials(ReceiveAudioPolicy.trials())
                 .setEnableInternalTracer(false)
                 .createInitializationOptions()
         )
@@ -160,7 +161,7 @@ class WebRtcBridgeEngine(
             .setAudioDeviceModule(adm)
             .createPeerConnectionFactory()
 
-        Log.i(TAG, "PeerConnectionFactory initialized with direct SM8550 AdaptiveCallAudioEngine bridge")
+        Log.i(TAG, "Digital audio bridge initialized, NetEq historyMs=${ReceiveAudioPolicy.historyMs}")
     }
 
     private fun pushDigitalDownlinkPcm20msToWebRtc(bridge: Any, pcm20ms: ByteArray) {
@@ -574,8 +575,9 @@ class WebRtcBridgeEngine(
     private suspend fun monitorCallQuality(callId: String, pc: PeerConnection, windows: TxWindows) {
         val sampler = CallQualitySampler(callId)
         var samples = 0
+        var activeSamples = 0
         while (true) {
-            delay(if (samples < 20) 1_000L else 2_000L)
+            delay(ReceiveAudioPolicy.sampleIntervalMs(samples, activeSamples, audioEngine.callPhase == "active"))
             try {
                 recordTx(CallEvent.TX, windows)
                 // Keep parsing, protobuf encoding and WebSocket writes off libwebrtc's signaling thread.
@@ -598,6 +600,7 @@ class WebRtcBridgeEngine(
                     .setRouteSwitchMaxMs(audioEngine.routeSwitchMaxMs)
                     .build()
                 samples++
+                if (quality.phase == "active") activeSamples++
                 if (samples <= 12 || samples % 15 == 0) {
                     val bytes = report.statsMap.values.firstOrNull { it.type == "outbound-rtp" }
                         ?.members?.get("bytesSent") as? Number

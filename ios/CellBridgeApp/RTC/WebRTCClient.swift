@@ -149,7 +149,7 @@ public protocol WebRTCClientDelegate: AnyObject {
 /// Trickle ICE buffering, dynamic TURN credentials, and NWPathMonitor-driven ICE Restart.
 public final class WebRTCClient: NSObject, @unchecked Sendable {
     public weak var delegate: (any WebRTCClientDelegate)?
-    public var onQuality: (@Sendable (CallQuality) -> Void)?
+    public var onQuality: (@MainActor @Sendable (CallQuality) -> Void)?
 
     private let lock = NSLock()
     private var activeCallID: String?
@@ -463,6 +463,7 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         activeCallID = nil
         watchdog = InboundAudioWatchdog()
         #if canImport(WebRTC)
+        ManualAudioSessionController.shared.stopObserving(callID: callID)
         qualityMeter = RTCQualityMeter()
         remoteDescriptionReady = false
         queuedRemoteCandidates.removeAll()
@@ -514,6 +515,12 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         sessionGeneration &+= 1
         let expectedGen = sessionGeneration
         activeCallID = callID
+        ManualAudioSessionController.shared.observe(callID: callID) { [weak self] event in
+            Task { @MainActor [weak self] in
+                guard let self, self.isCurrentCall(event.call_id) else { return }
+                self.onQuality?(event)
+            }
+        }
         watchdog = InboundAudioWatchdog()
         qualityMeter = RTCQualityMeter()
         remoteDescriptionReady = false
@@ -567,7 +574,11 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
             }
             guard let pc else { return }
             pc.statistics { [weak self] report in
-                guard let self, self.isCurrentPeer(pc) else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                let sampledMs = Int64(Date().timeIntervalSince1970 * 1000)
+                guard let self, let track = self.lock.withLock({
+                    self.peerConnection === pc ? self.localAudioTrack : nil
+                }) else { return }
                 // A superseded SSRC may remain in the report after renegotiation.
                 let inbound = report.statistics.filter {
                     $0.value.type == "inbound-rtp" && ($0.value.values["kind"] as? String) == "audio"
@@ -576,13 +587,15 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
                         < (($1.value.values["lastPacketReceivedTimestamp"] as? NSNumber)?.doubleValue ?? 0)
                 }
                 let audio = inbound?.value
-                let reading = Self.qualityReading(report, inboundID: inbound?.key)
+                var reading = Self.qualityReading(report, inboundID: inbound?.key)
+                reading.sampledMs = sampledMs
+                reading.uptime = now
+                reading.muted = !track.isEnabled
                 let session = RTCAudioSession.sharedInstance()
                 let ice = pc.iceConnectionState
                 let playing = session.isActive && session.isAudioEnabled && (ice == .connected || ice == .completed)
                 let packets = (audio?.values["packetsReceived"] as? NSNumber)?.uint64Value
                 let concealed = (audio?.values["concealedSamples"] as? NSNumber)?.uint64Value
-                let now = ProcessInfo.processInfo.systemUptime
                 self.lock.lock()
                 guard self.peerConnection === pc, let callID = self.activeCallID else { self.lock.unlock(); return }
                 let active = playing && self.remoteDescriptionReady && !self.watchdog.onHold
@@ -600,7 +613,14 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
                 let recover = self.remoteDescriptionReady && self.watchdog.needsRestart(failed: ice == .failed, now: now)
                 self.lock.unlock()
                 self.sampleInboundAudio(generation: generation, initialLogs: max(0, initialLogs - 1))
-                if let sample, self.isCurrentPeer(pc) { self.onQuality?(sample) }
+                if let sample {
+                    Task { @MainActor [weak self] in
+                        guard let self, self.lock.withLock({ self.sessionGeneration == generation }) else { return }
+                        var row = sample
+                        row.main_delay_ms = Int(max(0, (ProcessInfo.processInfo.systemUptime - now) * 1000).rounded())
+                        self.onQuality?(row)
+                    }
+                }
                 if retry {
                     self.resendOffer(on: pc, callID: callID)
                 } else if stalled || recover {
@@ -658,6 +678,14 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
         }
         let rxStream = inboundID.map { $0 + "/" + ((inbound?.values["ssrc"] as? NSNumber)?.stringValue ?? "") }
         let txStream = outbound.map { $0.key + "/" + (($0.value.values["ssrc"] as? NSNumber)?.stringValue ?? "") }
+        // Link the sender to its microphone. An ambiguous or missing source
+        // must not turn into zero captured audio.
+        let mediaSourceID = outbound?.value.values["mediaSourceId"] as? String
+        let sources = stats.filter {
+            $0.value.type == "media-source" && ($0.value.values["kind"] as? String) == "audio"
+                && (mediaSourceID == nil || mediaSourceID == $0.key)
+        }
+        let source = sources.count == 1 ? sources.first : nil
         return RTCQualityMeter.Reading(
             inboundID: rxStream, outboundID: txStream, transport: CallQuality.safeTransport(path),
             rtt: (pair?.values["currentRoundTripTime"] as? NSNumber)?.doubleValue,
@@ -673,7 +701,10 @@ public final class WebRTCClient: NSObject, @unchecked Sendable {
             emitted: (inbound?.values["jitterBufferEmittedCount"] as? NSNumber)?.doubleValue,
             targetDelay: (inbound?.values["jitterBufferTargetDelay"] as? NSNumber)?.doubleValue,
             removed: (inbound?.values["removedSamplesForAcceleration"] as? NSNumber)?.doubleValue,
-            checks: checks
+            checks: checks,
+            reportUs: report.timestamp_us,
+            sourceID: source?.key,
+            captureDuration: (source?.value.values["totalSamplesDuration"] as? NSNumber)?.doubleValue
         )
     }
     #endif

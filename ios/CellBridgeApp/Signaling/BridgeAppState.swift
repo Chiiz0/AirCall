@@ -126,7 +126,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
     public private(set) var selectedDialSubID: Int32?
     private var pendingHistorySubID: Int32?
     @ObservationIgnored private let simHintLock = NSLock()
-    @ObservationIgnored nonisolated(unsafe) private var cachedOutgoingSimHint: (subID: Int32, simLabel: String)?
+    @ObservationIgnored nonisolated(unsafe) private var cachedOutgoingSimHint: (subID: Int32, slotIndex: Int32?, simLabel: String)?
     public var activeCall: ActiveCallSession?
     public var recentCalls: [CallLogEntryWire] = []
     private let qualityQueue = DispatchQueue(label: "com.cellbridge.quality", qos: .utility)
@@ -138,10 +138,10 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         var stamped = sample
         // Remote metrics carry the capture phase. A delayed packet may arrive
         // after a transition; do not relabel it using the iPhone's current state.
-        if sample.source == "ios" {
+        if sample.source == "ios" || sample.source == "ios_audio" {
             stamped.phase = CallQualityPhase.local(session.state)?.rawValue
         }
-        stamped.sampled_at_ms = Int64(Date().timeIntervalSince1970 * 1000)
+        stamped.stampReceipt()
         qualityQueue.async { [stamped] in
             LocalBridgeStore.shared.saveCallQuality(stamped)
         }
@@ -182,9 +182,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
         callMgr.delegate = self
         rtc.delegate = self
-        rtc.onQuality = { [weak self] sample in
-            Task { @MainActor in self?.recordQuality(sample) }
-        }
+        rtc.onQuality = { [weak self] sample in self?.recordQuality(sample) }
 
         callMgr.onSessionUpdated = { [weak self] session in
             Task { @MainActor in
@@ -194,7 +192,7 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
 
         callMgr.onCallEndedLog = { [weak self] entry in
             Task { @MainActor in
-                LocalBridgeStore.shared.upsertCallLogs([entry])
+                LocalBridgeStore.shared.upsertCallLogs([entry], localEnd: true)
                 self?.reloadCallsFromSQLite()
                 if entry.direction == "outbound", entry.hangup_reason == .mediaFailure,
                    entry.answered_at_ms?.value == 0 {
@@ -846,7 +844,8 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
             pairingBannerMessage = sims.isEmpty ? "等待网关同步 SIM 卡" : "所选 SIM 卡不可用，请重新选卡"
             return
         }
-        _ = callUIManager.startOutgoingCall(calleeNumber: cleaned, subID: line.id, simLabel: line.displayLabel)
+        _ = callUIManager.startOutgoingCall(calleeNumber: cleaned, subID: line.id, simLabel: line.displayLabel,
+                                            slotIndex: line.slotIndex)
     }
 
     public func sendDTMF(_ digit: String) {
@@ -1191,14 +1190,18 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
                         callID: serverCall.call_id,
                         callerNumber: serverCall.remote_number ?? "未知号码",
                         callerName: nil,
-                        simLabel: serverCall.sim_label ?? "SIM1",
-                        subID: serverCall.sub_id ?? 1,
+                        simLabel: serverCall.sim_label,
+                        subID: serverCall.sub_id,
+                        slotIndex: serverCall.slot_index,
                         sdpOffer: serverCall.pending_sdp_offer,
                         completion: {}
                     )
                 } else if let localCall = activeCall {
                     if localCall.callID == serverCall.call_id, let st = serverCall.state {
-                        callUIManager.handleRemoteCallStateChanged(callID: serverCall.call_id, state: st)
+                        callUIManager.handleRemoteCallStateChanged(
+                            callID: serverCall.call_id, state: st, subID: serverCall.sub_id,
+                            slotIndex: serverCall.slot_index, simLabel: serverCall.sim_label
+                        )
                         if st == .holding || st == .active {
                             webRTCClient.setMuted(localCall.isMuted, onHold: st == .holding, callID: localCall.callID)
                         }
@@ -1241,15 +1244,19 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
                 callID: ringing.call_id,
                 callerNumber: ringing.caller_number,
                 callerName: ringing.caller_name,
-                simLabel: ringing.sim_label ?? "SIM1",
-                subID: ringing.sub_id ?? 1,
+                simLabel: ringing.sim_label,
+                subID: ringing.sub_id,
+                slotIndex: ringing.slot_index,
                 sdpOffer: ringing.sdp_offer,
                 completion: {}
             )
         }
 
         if let changed = env.call_state_changed, let st = changed.state {
-            callUIManager.handleRemoteCallStateChanged(callID: changed.call_id, state: st)
+            callUIManager.handleRemoteCallStateChanged(
+                callID: changed.call_id, state: st, subID: changed.sub_id,
+                slotIndex: changed.slot_index, simLabel: changed.sim_label
+            )
             if st == .holding || st == .active {
                 if let current = callUIManager.session(for: changed.call_id) {
                     webRTCClient.setMuted(current.isMuted, onHold: st == .holding, callID: changed.call_id)
@@ -1379,11 +1386,12 @@ public final class BridgeAppState: CallUIManagerDelegate, WebRTCClientDelegate {
         let saved = simPreferences.dialChoice
         simHintLock.lock()
         if !isDemoMode, let line {
-            cachedOutgoingSimHint = (line.id, line.displayLabel)
+            cachedOutgoingSimHint = (line.id, line.slotIndex, line.displayLabel)
         } else if !isDemoMode, sims.isEmpty, let saved, saved.subID == selectedDialSubID {
             // System redial may start before the first snapshot. Android checks
             // this exact subscription ID and rejects it if no longer present.
-            cachedOutgoingSimHint = (saved.subID, saved.slot.map { "SIM\($0)" } ?? "SIM")
+            let slot = saved.slot.flatMap { $0 > 0 ? Int32(exactly: $0 - 1) : nil }
+            cachedOutgoingSimHint = (saved.subID, slot, saved.slot.map { "SIM\($0)" } ?? "SIM")
         } else {
             cachedOutgoingSimHint = nil
         }

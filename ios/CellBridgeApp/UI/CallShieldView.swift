@@ -239,7 +239,7 @@ private struct InterceptDetails: View {
                 LabeledContent("拦截原因", value: item.interceptBadgeLabel)
                 LabeledContent("来电卡") {
                     HStack(spacing: 6) {
-                        SIMSlotBadge(slot: Int(item.historySlot(in: state.sims)) + 1)
+                        if let slot = item.historySlot(in: state.sims) { SIMSlotBadge(slot: Int(slot) + 1) }
                         Text(item.historyCarrier(in: state.sims))
                     }
                 }

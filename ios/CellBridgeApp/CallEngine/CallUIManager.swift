@@ -8,8 +8,10 @@ public struct ActiveCallSession: Equatable, Sendable {
     public fileprivate(set) var remoteNumber: String
     public fileprivate(set) var remoteDisplayName: String?
     fileprivate(set) var remoteRegion: String? = nil
-    public let simLabel: String
-    public let subID: Int32
+    fileprivate var line: CallLineIdentity
+    public var simLabel: String { line.label ?? "" }
+    public var subID: Int32 { line.subID ?? -1 }
+    public var slotIndex: Int32? { line.slotIndex }
     public let isOutgoing: Bool
     public var pendingSDPOffer: String?
     public var state: CallStateWire
@@ -47,7 +49,7 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
 
     public var onSessionUpdated: (@Sendable (ActiveCallSession?) -> Void)?
     public var onCallEndedLog: (@Sendable (CallLogEntryWire) -> Void)?
-    public var defaultOutgoingSimProvider: (@Sendable () -> (subID: Int32, simLabel: String)?)?
+    public var defaultOutgoingSimProvider: (@Sendable () -> (subID: Int32, slotIndex: Int32?, simLabel: String)?)?
 
     public init(preference: CallUIModePreference = CallUIModePreference(rawValue: SharedKeychain.callUIModeRaw) ?? .auto) {
         PhoneRegion.prewarm()
@@ -148,13 +150,15 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         callID: String,
         callerNumber: String,
         callerName: String?,
-        simLabel: String,
-        subID: Int32,
+        simLabel: String?,
+        subID: Int32?,
+        slotIndex: Int32? = nil,
         sdpOffer: String?,
         isFromVoIPPush: Bool = false,
         completion: @escaping @Sendable () -> Void
     ) {
         let uuid = Self.deterministicUUID(for: callID)
+        let line = CallLineIdentity(subID: subID, slotIndex: slotIndex, label: simLabel)
         let resolvedName = (callerName?.isEmpty == false)
             ? callerName
             : ContactResolver.shared.displayName(for: callerNumber)
@@ -188,6 +192,8 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
             if merged.number != previous.caller.number { existing.remoteNumber = callerNumber }
             existing.remoteDisplayName = merged.name
             existing.remoteRegion = merged.region
+            existing.line = isFromVoIPPush ? existing.line.fillingMissing(from: line)
+                                           : line.fillingMissing(from: existing.line)
             if let sdpOffer, !sdpOffer.isEmpty {
                 existing.pendingSDPOffer = sdpOffer
             }
@@ -219,8 +225,7 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
             remoteNumber: callerNumber,
             remoteDisplayName: caller.name,
             remoteRegion: caller.region,
-            simLabel: simLabel,
-            subID: subID,
+            line: line,
             isOutgoing: false,
             pendingSDPOffer: sdpOffer,
             state: .iosRinging,
@@ -276,7 +281,8 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         }
     }
 
-    public func startOutgoingCall(calleeNumber: String, subID: Int32, simLabel: String) -> ActiveCallSession? {
+    public func startOutgoingCall(calleeNumber: String, subID: Int32, simLabel: String,
+                                  slotIndex: Int32? = nil) -> ActiveCallSession? {
         let callID = UUID().uuidString.lowercased()
         let uuid = Self.deterministicUUID(for: callID)
         let resolvedName = ContactResolver.shared.displayName(for: calleeNumber)
@@ -286,8 +292,7 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
             remoteNumber: calleeNumber,
             remoteDisplayName: resolvedName,
             remoteRegion: PhoneRegion.label(for: calleeNumber),
-            simLabel: simLabel,
-            subID: subID,
+            line: CallLineIdentity(subID: subID, slotIndex: slotIndex, label: simLabel),
             isOutgoing: true,
             pendingSDPOffer: nil,
             state: .dialing,
@@ -363,12 +368,15 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
         emitCallEndedLog(session: session, reason: .mediaFailure)
     }
 
-    public func handleRemoteCallStateChanged(callID: String, state: CallStateWire) {
+    public func handleRemoteCallStateChanged(callID: String, state: CallStateWire, subID: Int32? = nil,
+                                             slotIndex: Int32? = nil, simLabel: String? = nil) {
         lock.lock()
         guard let uuid = uuidByCallID[callID], var session = sessionsByUUID[uuid] else {
             lock.unlock()
             return
         }
+        let line = CallLineIdentity(subID: subID, slotIndex: slotIndex, label: simLabel)
+        session.line = line.fillingMissing(from: session.line)
         session.state = state
         session.isOnHold = (state == .holding)
         let becameActive = ((state == .active || state == .holding) && session.connectedAt == nil)
@@ -573,8 +581,8 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
                 callID: callID,
                 remoteNumber: cleaned,
                 remoteDisplayName: resolvedName,
-                simLabel: simFallback.simLabel,
-                subID: simFallback.subID,
+                line: CallLineIdentity(subID: simFallback.subID, slotIndex: simFallback.slotIndex,
+                                       label: simFallback.simLabel),
                 isOutgoing: true,
                 pendingSDPOffer: nil,
                 state: .dialing,
@@ -686,17 +694,9 @@ public final class CallUIManager: CallUIEventsDelegate, @unchecked Sendable {
 
     private func emitCallEndedLog(session: ActiveCallSession, reason: HangupReasonWire) {
         let entry = CallLogEntryWire(
-            call_id: session.callID,
-            direction: session.isOutgoing ? "outbound" : "inbound",
-            sub_id: session.subID,
-            slot_index: 0,
-            sim_label: session.simLabel,
-            remote_number: session.remoteNumber,
-            final_state: .ended,
-            hangup_reason: reason,
-            started_at_ms: ProtoInt64(Int64(session.startedAt.timeIntervalSince1970 * 1000)),
-            answered_at_ms: ProtoInt64(session.connectedAt.map { Int64($0.timeIntervalSince1970 * 1000) } ?? 0),
-            ended_at_ms: ProtoInt64(Int64(Date().timeIntervalSince1970 * 1000))
+            endedCallID: session.callID, isOutgoing: session.isOutgoing, line: session.line,
+            remoteNumber: session.remoteNumber, reason: reason, startedAt: session.startedAt,
+            connectedAt: session.connectedAt, endedAt: Date()
         )
         let cb = onCallEndedLog
         DispatchQueue.main.async {

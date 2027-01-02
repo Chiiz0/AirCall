@@ -8,14 +8,15 @@ import kotlin.math.roundToInt
 /** Per-window inbound statistics for the local journal only. */
 internal data class NetEqWindow(
     val targetMs: Int?, val minimumMs: Int?,
-    val inserted: Long?, val removed: Long?, val discarded: Long?
+    val inserted: Long?, val removed: Long?, val discarded: Long?,
+    val concealed: Long? = null, val total: Long? = null, val firstMedia: Boolean = false
 )
 
 /** One instance per PeerConnection. Never serialize RTCStats, candidate IDs, addresses or SDP. */
 internal class CallQualitySampler(private val callId: String) {
     private data class Window(
         val delay: Double?, val emitted: Double?,
-        val concealed: Double?, val total: Double?,
+        val concealed: Long?, val total: Long?, val received: Int?,
         val target: Double?, val minimum: Double?,
         val inserted: Long?, val removed: Long?, val discarded: Long?
     )
@@ -71,7 +72,7 @@ internal class CallQualitySampler(private val callId: String) {
         val sent = outgoing?.count("packetsSent")
         val now = Window(
             incoming?.number("jitterBufferDelay"), incoming?.number("jitterBufferEmittedCount"),
-            incoming?.number("concealedSamples"), incoming?.number("totalSamplesReceived"),
+            incoming?.counter("concealedSamples"), incoming?.counter("totalSamplesReceived"), received,
             incoming?.number("jitterBufferTargetDelay"), incoming?.number("jitterBufferMinimumDelay"),
             incoming?.counter("insertedSamplesForDeceleration"), incoming?.counter("removedSamplesForAcceleration"),
             incoming?.counter("packetsDiscarded")
@@ -85,10 +86,15 @@ internal class CallQualitySampler(private val callId: String) {
         sent?.let(result::setPacketsSent)
         remote?.count("packetsLost")?.let(result::setRemoteLost)
         remote?.number("roundTripTime")?.milliseconds()?.let(result::setRemoteRttMs)
+        val concealed = deltaCount(now.concealed, prev?.concealed)
+        val total = deltaCount(now.total, prev?.total)
         if (prev != null) {
             deltaRatio(now.delay, prev.delay, now.emitted, prev.emitted)?.milliseconds()?.let(result::setBufferMs)
-            deltaRatio(now.concealed, prev.concealed, now.total, prev.total)
-                ?.takeIf { it <= 1.0 }?.let { result.setConcealmentPct(it * 100.0) }
+            // Before the first RTP packet, silent playout can already contribute
+            // concealed samples. Do not present a pre-roll interval as speech loss.
+            if (prev.received != 0 && total != null && total > 0 && concealed != null && concealed <= total) {
+                result.setConcealmentPct(100.0 * concealed / total)
+            }
         }
         // Both delay sums use the same emitted samples as jitterBufferDelay.
         // Counts are independent deltas and remain meaningful when no samples were emitted.
@@ -98,7 +104,8 @@ internal class CallQualitySampler(private val callId: String) {
             deltaRatio(now.target, prev.target, now.emitted, prev.emitted)?.milliseconds(),
             deltaRatio(now.minimum, prev.minimum, now.emitted, prev.emitted)?.milliseconds(),
             deltaCount(now.inserted, prev.inserted), deltaCount(now.removed, prev.removed),
-            deltaCount(now.discarded, prev.discarded)
+            deltaCount(now.discarded, prev.discarded), concealed, total,
+            firstMedia = prev.received == 0 && (received ?: 0) > 0
         )
         previous = now
 

@@ -626,6 +626,39 @@ public struct DeviceCommandResultWire: Codable, Hashable, Sendable {
     }
 }
 
+/// The subscription selects a line for dialing. The slot identifies where that
+/// line was at call time and must survive a later SIM swap.
+struct CallLineIdentity: Equatable, Sendable {
+    let subID: Int32?
+    let slotIndex: Int32?
+    let label: String?
+
+    init(subID: Int32?, slotIndex: Int32?, label: String?) {
+        self.subID = subID.flatMap { $0 >= 0 ? $0 : nil }
+        let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.label = trimmed.isEmpty || trimmed == "SIM" ? nil : trimmed
+        // ProtoJSON omits zero. Only use an exact gateway tag, never a carrier
+        // name containing a digit or the value of the subscription ID.
+        self.slotIndex = slotIndex.flatMap { $0 >= 0 ? $0 : nil } ?? Self.taggedSlot(trimmed)
+    }
+
+    static func taggedSlot(_ label: String?) -> Int32? {
+        switch label?.split(maxSplits: 1, whereSeparator: \.isWhitespace).first {
+        case "SIM1", "SIM1(eSIM)": return 0
+        case "SIM2", "SIM2(eSIM)": return 1
+        default: return nil
+        }
+    }
+
+    /// Keep a richer delivery when PushKit and signaling arrive in either order.
+    func fillingMissing(from fallback: Self) -> Self {
+        if let subID, let other = fallback.subID, subID != other { return self }
+        let changedSlot = slotIndex != nil && fallback.slotIndex != nil && slotIndex != fallback.slotIndex
+        return Self(subID: subID ?? fallback.subID, slotIndex: slotIndex ?? fallback.slotIndex,
+                    label: label ?? (changedSlot ? nil : fallback.label))
+    }
+}
+
 public struct CallLogEntryWire: Codable, Hashable, Identifiable, Sendable {
     public var id: String { call_id }
     public var call_id: String
@@ -676,6 +709,19 @@ public struct CallLogEntryWire: Codable, Hashable, Identifiable, Sendable {
         self.ended_at_ms = ended_at_ms
         self.intercept_rule = intercept_rule
         self.intercept_detail = intercept_detail
+    }
+
+    /// Build the local record from the same line used by the live session.
+    init(endedCallID: String, isOutgoing: Bool, line: CallLineIdentity, remoteNumber: String,
+         reason: HangupReasonWire, startedAt: Date, connectedAt: Date?, endedAt: Date) {
+        self.init(
+            call_id: endedCallID, direction: isOutgoing ? "outbound" : "inbound",
+            sub_id: line.subID, slot_index: line.slotIndex, sim_label: line.label,
+            remote_number: remoteNumber, final_state: .ended, hangup_reason: reason,
+            started_at_ms: ProtoInt64(Int64(startedAt.timeIntervalSince1970 * 1000)),
+            answered_at_ms: ProtoInt64(connectedAt.map { Int64($0.timeIntervalSince1970 * 1000) } ?? 0),
+            ended_at_ms: ProtoInt64(Int64(endedAt.timeIntervalSince1970 * 1000))
+        )
     }
 
     public init(from decoder: any Decoder) throws {

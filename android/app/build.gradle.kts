@@ -8,11 +8,17 @@ plugins {
     id("com.android.application")
 }
 
+// This field trial is process-wide in the pinned WebRTC SDK. Select a known
+// profile at build time, never reinitialize libwebrtc during a call.
+val netEqHistoryMs = providers.gradleProperty("netEqHistoryMs").orElse("500").get()
+require(netEqHistoryMs in setOf("500", "2000")) { "netEqHistoryMs must be 500 or 2000" }
+
 android {
     namespace = "com.cellbridge.agent"
     compileSdk = 34
 
     defaultConfig {
+        buildConfigField("int", "NETEQ_HISTORY_MS", netEqHistoryMs)
         applicationId = "com.cellbridge.agent"
         minSdk = 33
         targetSdk = 34
@@ -21,6 +27,8 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+
+    buildFeatures { buildConfig = true }
 
     signingConfigs {
         val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")

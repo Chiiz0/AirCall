@@ -19,6 +19,10 @@ adb exec-out "su -c 'cat /data/user_de/0/com.cellbridge.agent/no_backup/call-qua
 | `tx.window` | 在常规统计采样时结算蜂窝上行窗口 |
 | `call.active`、`call.held`、`call.end` | 接通或恢复、保持、结束时结算上一个窗口。极短通话也要看最后一条 |
 
+`call.start.neteq_history_ms` 记录本次构建的 NetEq 到包历史窗口。默认 500 ms，保留自适应目标、原有包容量和快速加速。可在构建时加 `-PnetEqHistoryMs=2000` 恢复原窗口对照。该值不限制最大播放延迟。接通后的前 20 个样本保持约一秒一次，即使此前已长时间振铃。
+
+当收包计数从 0 变为正数，`first_media_window=true` 标出首包所在窗口。此时及首包之前的静音播放可能已累计掩蔽，故不将该比例计为通话损伤。`concealed_samples_delta` 和 `total_samples_delta` 保留可计算的原始增量。开始收包之后，即使某个窗口没有新包，仍然统计掩蔽。
+
 `phase` 表示事件发生时的状态。`stage` 按统计窗口起点区分接通前 `before_active`、接通或恢复后前 3 秒 `startup`、持续通话 `active` 和保持中 `held`。窗口可能跨过 3 秒边界。`window_ms` 是窗口长度，`active_ms` 是窗口结束时本次连续接通时长。
 
 - `tx_underruns` 读取实际蜂窝 TX AudioTrack 的欠载次数，`tx_underrun_delta` 为窗口增量，无法确定时省略。接通前已播放的轨道以接通前读数为基线，新开的轨道从零计算。`tx_track_epoch` 随观测到的轨道替换递增，`tx_rate_hz` 取该轨道实际采样率。两次采样之间已退役的旧轨道末段可能漏计。

@@ -42,6 +42,7 @@ internal object CallRecord {
         append("{\"ts_ms\":").append(ts)
         append(",\"source\":\"android\",\"trace\":\"").append(trace(callId))
         append("\",\"event\":\"").append(event.wire).append('"')
+        if (event == CallEvent.START) number("neteq_history_ms", ReceiveAudioPolicy.historyMs)
         if (phase in phases) append(",\"phase\":\"").append(phase).append('"')
         if (ice != null) append(",\"state\":\"").append(ice.name.lowercase()).append('"')
         if (quality != null && quality.callId == callId) {
@@ -52,6 +53,9 @@ internal object CallRecord {
                 number("inserted_samples_for_deceleration_delta", netEq.inserted)
                 number("removed_samples_for_acceleration_delta", netEq.removed)
                 number("packets_discarded_delta", netEq.discarded)
+                number("concealed_samples_delta", netEq.concealed)
+                number("total_samples_delta", netEq.total)
+                if (netEq.firstMedia) append(",\"first_media_window\":true")
             }
         }
         if (tx != null) txFields(tx)

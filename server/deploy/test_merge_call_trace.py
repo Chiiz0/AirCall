@@ -53,6 +53,25 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(rows[3]["data"]["packets_lost"], -1)
         self.assertEqual(rows[3]["event"], "call.quality")
 
+    def test_local_route_and_capture_timing_preserve_simultaneous_events(self):
+        route = {"source": "ios_audio", "sampled_at_ms": 104, "route_at_ms": 98,
+                 "route_event": 5, "route_reason": 4, "speaker_active": False}
+        stats = {"source": "ios", "sampled_at_ms": 102, "stats_at_ms": 102,
+                 "capture_ms": 0, "main_delay_ms": 250}
+        doc = {"trace": TRACE, "samples": [stats, route, dict(route, sampled_at_ms=105, route_event=6)]}
+        relay = dict(RELAY, event="media_summary", data={"ios": {
+            "max_rtp_lag": {"at_ms": 7000, "lag_ms": 340, "lag_after_1s_ms": -1},
+            "max_rtp_lag_step": {"step_ms": 321, "in_order": True}}})
+        run = self.merge(doc, [relay])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        rows = list(map(json.loads, run.stdout.splitlines()))
+        self.assertEqual([r["ts_ms"] for r in rows], [98, 98, 101, 102])
+        self.assertEqual([r["event"] for r in rows[:2]], ["audio.route"] * 2)
+        self.assertEqual([r["data"]["route_event"] for r in rows[:2]], [5, 6])
+        self.assertIs(rows[0]["data"]["speaker_active"], False)
+        self.assertEqual(rows[2], relay)
+        self.assertEqual(rows[3]["data"]["capture_ms"], 0)
+
     def test_single_input(self):
         journal = [
             dict(RELAY, event="signal_peer", data={"role": "ios", "connected": False}),
@@ -66,6 +85,8 @@ class MergeTests(unittest.TestCase):
 
     def test_fail_closed_no_echo_or_partial_output(self):
         invalid = [
+            {"trace": TRACE, "samples": [{"source": "ios_audio", "sampled_at_ms": 11,
+                                          "route_event": 5, "device_name": "private"}]},
             "private malformed line", '{"trace":"' + OTHER + '",' + json.dumps(ANDROID)[1:],
             [dict(ANDROID, ts_ms=True)], [dict(ANDROID, rtt_ms=float("nan"))],
             [dict(ANDROID, call_id="private")], [dict(ANDROID, transport="host/udp->192.0.2.1")],
