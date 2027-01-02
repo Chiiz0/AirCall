@@ -211,7 +211,7 @@ private struct ContactCard: View {
         }
         .task {
             guard matches == nil else { return }
-            let found = await Self.fetch(identifiers, number: action.number, keys: Self.contactKeys())
+            let found = await Self.fetch(identifiers, number: action.number)
             guard !Task.isCancelled else { return }
             matches = found
             if found.count == 1 { selected = found.first }
@@ -229,16 +229,17 @@ private struct ContactCard: View {
     private func refreshSelection() {
         guard let id = selected?.identifier else { return }
         Task {
-            let fresh = await Self.fetch([id], number: action.number, keys: Self.contactKeys())
+            let fresh = await Self.fetch([id], number: action.number)
             guard let contact = fresh.first else { dismiss(); return }
             selected = contact
             Task.detached(priority: .userInitiated) { ContactResolver.shared.reloadIndexNow() }
         }
     }
 
-    nonisolated private static func fetch(_ ids: [String], number: String,
-                                          keys: sending [any CNKeyDescriptor]) async -> sending [CNContact] {
+    nonisolated private static func fetch(_ ids: [String], number: String) async -> sending [CNContact] {
         guard !ids.isEmpty else { return [] }
+        // Only ContactsUI's descriptor needs the main actor. Transfer fresh keys directly to the reader.
+        let keys = await Self.contactKeys()
         let predicate = CNContact.predicateForContacts(withIdentifiers: ids)
         let contacts = try? CNContactStore().unifiedContacts(matching: predicate, keysToFetch: keys)
         return contacts?.filter { contact in
