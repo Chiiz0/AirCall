@@ -22,53 +22,72 @@ public struct SmsChatDetailView: View {
     private var line: SMSLine? { SMSRouting.lines(state.sims).first { $0.id == draft.subID } }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            SMSMessageTimeline(state: state, target: target, focused: $focused)
-            SMSComposer(state: state, recipient: target.peer, draft: $draft, focused: $focused) { _, _ in
-                state.smsDrafts[target.peer] = nil
-            }
-        }
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
-        .toolbarBackground(Color(.systemBackground), for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                let name = state.displayName(for: target.peer)
-                Menu {
-                    Button("复制号码", systemImage: "doc.on.doc") {
-                        UIPasteboard.general.string = target.peer
+        conversation
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                contactTitle
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("拨打电话", systemImage: "phone.fill") {
+                        if let line { state.placeCall(to: target.peer, subID: line.id) }
                     }
-                } label: {
-                    HStack(spacing: 6) {
-                        SMSAvatar(name: name, size: 32)
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text(name ?? target.peer).font(.subheadline.weight(.semibold))
-                            if name != nil { Text(target.peer).font(.caption2).foregroundStyle(.secondary) }
-                        }
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        Image(systemName: "chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
-                    }
-                    .foregroundStyle(.primary)
-                    .frame(minHeight: 44)
+                    .disabled(line == nil || state.activeCall != nil || state.isDemoMode || SMSRouting.recipient(target.peer) == nil)
+                    .accessibilityLabel(line.map { "用 SIM 卡 \($0.slot) 拨打电话" } ?? "拨打电话")
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    if let line { state.placeCall(to: target.peer, subID: line.id) }
-                } label: {
-                    Image(systemName: "phone.fill")
+            .onChange(of: draft) {
+                if !draft.text.isEmpty || state.smsDrafts[target.peer] != nil {
+                    state.smsDrafts[target.peer] = draft.text.isEmpty ? nil : draft
                 }
-                .disabled(line == nil || state.activeCall != nil || state.isDemoMode || SMSRouting.recipient(target.peer) == nil)
-                .accessibilityLabel(line.map { "用 SIM 卡 \($0.slot) 拨打电话" } ?? "拨打电话")
+            }
+    }
+
+    @ViewBuilder private var conversation: some View {
+        let timeline = SMSMessageTimeline(state: state, target: target, focused: $focused)
+        let composer = SMSComposer(state: state, recipient: target.peer, draft: $draft, focused: $focused) { _, _ in
+            state.smsDrafts[target.peer] = nil
+        }
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            timeline.safeAreaBar(edge: .bottom, spacing: 0) { composer }
+        } else {
+            VStack(spacing: 0) { timeline; composer }
+        }
+        #else
+        VStack(spacing: 0) { timeline; composer }
+        #endif
+    }
+
+    @ToolbarContentBuilder private var contactTitle: some ToolbarContent {
+        let title = ToolbarItem(placement: .principal) {
+            let name = state.displayName(for: target.peer)
+            Menu {
+                Button("复制号码", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.string = target.peer
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    SMSAvatar(name: name, size: 32)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(name ?? target.peer).font(.subheadline.weight(.semibold))
+                        if name != nil { Text(target.peer).font(.caption2).foregroundStyle(.secondary) }
+                    }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    Image(systemName: "chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.primary)
+                .frame(minHeight: 44)
             }
         }
-        .onChange(of: draft) {
-            if !draft.text.isEmpty || state.smsDrafts[target.peer] != nil {
-                state.smsDrafts[target.peer] = draft.text.isEmpty ? nil : draft
-            }
+        #if compiler(>=6.4) && !AIRCALL_SDK_27_0
+        if #available(iOS 27.1, *) {
+            title.axisBehavior(.horizontalOnly)
+        } else {
+            title
         }
+        #else
+        title
+        #endif
     }
 }
 
@@ -78,11 +97,12 @@ private struct SMSMessageTimeline: View {
     @FocusState.Binding var focused: Bool
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var nearBottom = false
+    @State private var atEnd: Bool?
+    @State private var positioned = false
     @State private var highlightedID: String?
-    @State private var laidOut = false
     @State private var deleting: StoredSMSItem?
     @State private var retryError = false
+    private var nearBottom: Bool { atEnd == true }
 
     init(state: BridgeAppState, target: SMSDestination, focused: FocusState<Bool>.Binding) {
         self.state = state
@@ -96,9 +116,10 @@ private struct SMSMessageTimeline: View {
         let unread = messages.last { !$0.isRead && $0.direction == "inbound" }
         let canRead = scenePhase == .active && state.selectedTab == .sms && nearBottom && highlightedID == nil
         ScrollViewReader { proxy in
-            ScrollView {
+            SMSHistoryScroll(atEnd: $atEnd, searching: highlightedID != nil) {
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
+                    // Stable IDs without copying the entire history on each viewport change.
+                    ForEach(messages.indices.lazy.map { (index: $0, element: messages[$0]) }, id: \.element.id) { index, message in
                         let previous = index == 0 ? nil : messages[index - 1]
                         let next = index + 1 < messages.count ? messages[index + 1] : nil
                         SMSBubble(message: message, previous: previous, next: next,
@@ -110,17 +131,8 @@ private struct SMSMessageTimeline: View {
                     Color.clear.frame(height: 10).id("sms.end")
                 }
                 .padding(.horizontal, 14)
-                .onGeometryChange(for: Bool.self) { geometry in
-                    let viewport = geometry.bounds(of: .scrollView)?.height ?? 0
-                    return geometry.frame(in: .scrollView).maxY <= viewport + 64
-                } action: { isAtEnd in
-                    nearBottom = isAtEnd
-                    laidOut = true
-                }
             }
             .scrollDismissesKeyboard(.interactively)
-            .defaultScrollAnchor(target.messageID == nil ? .bottom : .top)
-            .modifier(ShortThreadAlignment())
             .overlay {
                 if messages.isEmpty {
                     ContentUnavailableView("还没有短信", systemImage: "message",
@@ -129,7 +141,7 @@ private struct SMSMessageTimeline: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if !nearBottom, !messages.isEmpty {
+                if atEnd == false, !messages.isEmpty {
                     Button {
                         scrollToEnd(proxy)
                     } label: {
@@ -147,17 +159,22 @@ private struct SMSMessageTimeline: View {
                     .padding(12)
                 }
             }
-            .task(id: laidOut) {
+            .task(id: atEnd != nil) {
                 // The search keyboard and navigation transition both change the first layout.
-                guard laidOut else { return }
+                guard atEnd != nil, !positioned else { return }
                 await Task.yield()
+                guard !Task.isCancelled else { return }
                 guard let id = highlightedID else {
+                    positioned = true
                     proxy.scrollTo("sms.end", anchor: .bottom)
                     return
                 }
                 proxy.scrollTo(id, anchor: .center)
                 try? await Task.sleep(for: .seconds(2.5))
-                if !Task.isCancelled { highlightedID = nil }
+                if !Task.isCancelled {
+                    positioned = true
+                    highlightedID = nil
+                }
             }
             .onChange(of: messages.last?.id) { previous, _ in
                 // Deleting the last message must not jump away from the reading position.
@@ -191,12 +208,34 @@ private struct SMSMessageTimeline: View {
     }
 }
 
-private struct ShortThreadAlignment: ViewModifier {
-    func body(content: Content) -> some View {
+private struct SMSHistoryScroll<Content: View>: View {
+    @Binding var atEnd: Bool?
+    let searching: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
         if #available(iOS 18.0, *) {
-            content.defaultScrollAnchor(.top, for: .alignment)
+            ScrollView { content() }
+                .defaultScrollAnchor(searching ? .top : .bottom, for: .initialOffset)
+                .defaultScrollAnchor(.top, for: .alignment)
+                .defaultScrollAnchor(atEnd == true && !searching ? .bottom : nil, for: .sizeChanges)
+                // The viewport excludes the keyboard and composer. Only publish
+                // threshold crossings, not a new UI state for every scroll frame.
+                .onScrollGeometryChange(for: Bool?.self) { geometry in
+                    guard geometry.visibleRect.height > 0 else { return nil }
+                    return geometry.visibleRect.maxY + 64 >= geometry.contentSize.height
+                } action: { _, value in
+                    if let value { atEnd = value }
+                }
         } else {
-            content
+            ScrollView {
+                content()
+                    .onGeometryChange(for: Bool.self) { geometry in
+                        guard let viewport = geometry.bounds(of: .scrollView) else { return false }
+                        return geometry.size.height <= viewport.maxY + 64
+                    } action: { atEnd = $0 }
+            }
+            .defaultScrollAnchor(searching ? .top : .bottom)
         }
     }
 }
@@ -268,7 +307,8 @@ private struct SMSBubble: View {
                 }
                 if let otp = message.extractedOtp { CopyOTPButton(code: otp) }
             }
-            .padding(outgoing ? .leading : .trailing, typeSize.isAccessibilitySize ? 20 : 64)
+            .frame(maxWidth: 540, alignment: outgoing ? .trailing : .leading)
+            .padding(outgoing ? .leading : .trailing, typeSize.isAccessibilitySize ? 20 : 58)
             .frame(maxWidth: .infinity, alignment: outgoing ? .trailing : .leading)
             .padding(.top, showHeader ? 0 : (previous?.direction == message.direction ? 3 : 10))
         }

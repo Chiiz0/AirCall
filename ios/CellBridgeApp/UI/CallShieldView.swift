@@ -1,6 +1,15 @@
 import SwiftUI
 
 public struct CallShieldView: View {
+    private enum Destination: Hashable {
+        case line(Int32)
+        case numbers
+        case cloud
+        case intercept(String)
+    }
+
+    @State private var columns: NavigationSplitViewVisibility = .all
+    @State private var selection: Destination?
     let state: BridgeAppState
     @State private var filter: Int32 = -1
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -14,14 +23,12 @@ public struct CallShieldView: View {
     private var lines: [ShieldLine] { [0, 1].map { ShieldLine(slot: $0, sims: state.sims) } }
 
     public var body: some View {
-        NavigationStack {
-            List {
+        NavigationSplitView(columnVisibility: $columns) {
+            List(selection: $selection) {
                 Section {
                     masterSwitch
                     ForEach(lines) { line in
-                        NavigationLink {
-                            ShieldRuleView(state: state, slot: line.id)
-                        } label: {
+                        NavigationLink(value: Destination.line(line.id)) {
                             lineLabel(line)
                         }
                         .accessibilityIdentifier("shield.line.\(line.id + 1)")
@@ -33,9 +40,7 @@ public struct CallShieldView: View {
                 }
 
                 Section {
-                    NavigationLink {
-                        ShieldNumbersView(state: state)
-                    } label: {
+                    NavigationLink(value: Destination.numbers) {
                         let count = (policy.whitelist_numbers?.count ?? 0) + (policy.blacklist_numbers?.count ?? 0)
                             + (policy.blocked_prefixes?.count ?? 0)
                         LabeledContent {
@@ -45,9 +50,7 @@ public struct CallShieldView: View {
                         }
                     }
                     .accessibilityIdentifier("shield.numbers")
-                    NavigationLink {
-                        ShieldCloudView(state: state)
-                    } label: {
+                    NavigationLink(value: Destination.cloud) {
                         LabeledContent {
                             Text(policy.cloud_lookup_enabled == true ? (enabled ? "已开启" : "已暂停") : "已关闭")
                         } label: {
@@ -59,8 +62,39 @@ public struct CallShieldView: View {
 
                 history
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("骚扰拦截")
+            .navigationSplitViewColumnWidth(min: 300, ideal: 370, max: 440)
             .onAppear { state.unreadInterceptCount = 0 }
+        } detail: {
+            switch selection {
+            case .line(let slot):
+                ShieldRuleView(state: state, slot: slot)
+                    .id(slot)
+            case .numbers:
+                ShieldNumbersView(state: state)
+            case .cloud:
+                ShieldCloudView(state: state)
+            case .intercept(let id):
+                if let item = state.interceptedCalls.first(where: { $0.id == id }) {
+                    InterceptDetails(state: state, item: item)
+                        .id(id)
+                } else {
+                    ContentUnavailableView("记录已移除", systemImage: "phone.down")
+                }
+            case nil:
+                // A useful initial detail without pushing a card on compact displays.
+                ShieldRuleView(state: state, slot: lines.first(where: { line in
+                    state.sims.contains { $0.slot_index == line.id }
+                })?.id ?? 0)
+            }
+        }
+        .navigationSplitViewStyle(.balanced)
+        .onChange(of: selection) { _, destination in
+            columns = destination == nil ? .all : .automatic
+        }
+        .onChange(of: filter) {
+            if case .intercept = selection { selection = nil }
         }
     }
 
@@ -132,9 +166,7 @@ public struct CallShieldView: View {
                 .padding(.vertical, 18)
             } else {
                 ForEach(calls) { item in
-                    NavigationLink {
-                        InterceptDetails(state: state, item: item)
-                    } label: {
+                    NavigationLink(value: Destination.intercept(item.id)) {
                         CallRecordLabel(state: state, item: item)
                     }
                     .accessibilityIdentifier("shield.history.\(item.id)")

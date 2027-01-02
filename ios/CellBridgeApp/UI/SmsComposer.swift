@@ -8,6 +8,8 @@ struct SMSComposer: View {
     let onSent: (String, Int32) -> Void
     @State private var sendFailed = false
     @State private var choosingLine = false
+    @Environment(\.verticalSizeClass) private var height
+    @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .body) private var pickerWidth: CGFloat = 276
 
     private var lines: [SMSLine] { SMSRouting.lines(state.sims) }
@@ -26,19 +28,34 @@ struct SMSComposer: View {
     }
 
     var body: some View {
-        VStack(spacing: 5) {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 4) { editor }
+        } else {
+            editor.background(.bar)
+        }
+        #else
+        editor.background(.bar)
+        #endif
+    }
+
+    private var editor: some View {
+        VStack(spacing: height == .compact ? 2 : 5) {
             if let notice {
                 Text(notice)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    .background(.regularMaterial, in: Capsule())
             }
             HStack(alignment: .bottom, spacing: 8) {
                 lineMenu
                 HStack(alignment: .bottom, spacing: 2) {
                     TextField("短信", text: $draft.text, axis: .vertical)
                         .focused($focused)
-                        .lineLimit(1...5)
+                        .lineLimit(1...(height == .compact || typeSize.isAccessibilitySize ? 2 : 5))
                         .padding(.leading, 14)
                         .padding(.vertical, 11)
                         .frame(minHeight: 44)
@@ -66,16 +83,11 @@ struct SMSComposer: View {
                     .accessibilityHint(selected.map { "使用 SIM 卡 \($0.slot)，\($0.pickerName)" } ?? "")
                     .accessibilityIdentifier("sms.send")
                 }
-                .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 22))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 22).strokeBorder(Color(.separator), lineWidth: 0.8)
-                        .allowsHitTesting(false)
-                }
+                .modifier(SMSInputBackground())
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.bar)
+        .padding(.vertical, height == .compact ? 2 : 6)
         .onChange(of: lines, initial: true) {
             if lines.isEmpty { choosingLine = false }
             if draft.subID == nil, !lines.isEmpty {
@@ -102,10 +114,10 @@ struct SMSComposer: View {
                 Image(systemName: "chevron.down").font(.caption2.bold())
             }
             .foregroundStyle(.white)
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             .padding(.horizontal, 12)
-            .frame(minHeight: 38)
-            .background(selected == nil ? Color.secondary : Color.accentColor, in: Capsule())
-            .frame(minHeight: 44)
+            .frame(minWidth: 44, minHeight: 44)
+            .modifier(SMSInputBackground(tint: selected == nil ? .secondary : .accentColor))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -168,10 +180,41 @@ struct SMSComposer: View {
     }
 }
 
+private struct SMSInputBackground: ViewModifier {
+    var tint: Color?
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.tint(tint).interactive(tint != nil), in: shape)
+        } else {
+            fallback(content, shape: shape)
+        }
+        #else
+        fallback(content, shape: shape)
+        #endif
+    }
+
+    private func fallback(_ content: Content, shape: RoundedRectangle) -> some View {
+        content
+            .background(tint ?? Color(.systemBackground), in: shape)
+            .overlay {
+                if tint == nil {
+                    shape.strokeBorder(Color(.separator), lineWidth: 0.8)
+                        .allowsHitTesting(false)
+                }
+            }
+    }
+}
+
 struct NewSmsComposeSheet: View {
     let state: BridgeAppState
     let onSent: (String, Int32) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var height
+    @State private var didRequestFocus = false
     @State private var recipient = ""
     @State private var draft = SMSDraft()
     @State private var showContacts = false
@@ -189,11 +232,25 @@ struct NewSmsComposeSheet: View {
     }
 
     var body: some View {
+        #if compiler(>=6.4) && !AIRCALL_SDK_27_0
+        if #available(iOS 27.1, *) {
+            composeForm.presentationPlacement(.trailing)
+        } else {
+            composeForm
+        }
+        #else
+        composeForm
+        #endif
+    }
+
+    private var composeForm: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
-                    Text("收件人").foregroundStyle(.secondary)
-                    TextField("号码", text: $recipient)
+                    if !typeSize.isAccessibilitySize {
+                        Text("收件人").foregroundStyle(.secondary)
+                    }
+                    TextField(typeSize.isAccessibilitySize ? "收件人号码" : "号码", text: $recipient)
                         .keyboardType(.phonePad)
                         .textContentType(.telephoneNumber)
                         .focused($editingRecipient)
@@ -206,7 +263,7 @@ struct NewSmsComposeSheet: View {
                         }
                         .labelStyle(.iconOnly)
                         .foregroundStyle(.secondary)
-                        .frame(minWidth: 32, minHeight: 44)
+                        .frame(minWidth: 44, minHeight: 44)
                     }
                     Button { showContacts = true } label: {
                         Image(systemName: "plus.circle").font(.title2)
@@ -216,7 +273,7 @@ struct NewSmsComposeSheet: View {
                 }
                 .padding(.leading, 18)
                 .padding(.trailing, 6)
-                .padding(.vertical, 4)
+                .padding(.vertical, height == .compact ? 0 : 4)
                 Divider()
                 let suggestions = editingRecipient ? self.suggestions : []
                 if !suggestions.isEmpty {
@@ -259,13 +316,25 @@ struct NewSmsComposeSheet: View {
                         if draft.text.isEmpty { dismiss() } else { confirmDiscard = true }
                     }
                 }
+                if editingRecipient || editingBody {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("收起键盘", systemImage: "keyboard.chevron.compact.down") {
+                            editingRecipient = false
+                            editingBody = false
+                        }
+                    }
+                }
             }
             .confirmationDialog("放弃这条短信？", isPresented: $confirmDiscard, titleVisibility: .visible) {
                 Button("放弃短信", role: .destructive) { dismiss() }
                 Button("继续编辑", role: .cancel) {}
             }
             .interactiveDismissDisabled(!draft.text.isEmpty)
-            .task { editingRecipient = true }
+            .task {
+                guard !didRequestFocus else { return }
+                didRequestFocus = true
+                editingRecipient = true
+            }
             .sheet(isPresented: $showContacts) {
                 SystemContactPhonePicker { choose($0) }
             }

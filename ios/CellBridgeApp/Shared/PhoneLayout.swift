@@ -1,0 +1,48 @@
+import Foundation
+
+/// All sizes are local to a keypad pane, after the system bars and any split.
+struct KeypadMetrics {
+    let wide: Bool
+    let headerWidth: CGFloat
+    let stackSIMs: Bool
+    let actionsByNumber: Bool
+    let keySize: CGFloat
+    let rowSpacing: CGFloat
+    let columnSpacing: CGFloat
+
+    init(size: CGSize, accessibility: Bool, simCount: Int) {
+        wide = size.width >= 440 && size.height < 480
+        headerWidth = wide ? min(390, size.width * 0.5) : size.width
+        stackSIMs = accessibility || headerWidth < 260 || simCount > 2
+        // In short landscape windows move the actions below the number so
+        // the bottom tab bar never covers a fifth row of controls.
+        actionsByNumber = wide && size.height < 290
+        let width = wide ? size.width - headerWidth - 16 : size.width
+        let height = size.height - (wide ? 16 : stackSIMs ? 260 : 210)
+        let rows: CGFloat = actionsByNumber ? 4 : 5
+        rowSpacing = min(17, max(5, floor(height * 0.027)))
+        let heightLimit = (height - (rows - 1) * rowSpacing) / rows
+        let widthLimit = (width - 48) / 3
+        // Very small panes can scroll. Preserve the minimum hit target.
+        keySize = min(88, max(44, floor(min(widthLimit, heightLimit))))
+        columnSpacing = min(28, max(8, floor((width - 3 * keySize) / 4)))
+    }
+}
+
+/// Keep the answer/end row outside the scrollable grid even at large type sizes.
+struct InCallGridMetrics {
+    let columnWidth: CGFloat
+    let diameter: CGFloat
+    let gap: CGFloat
+    let footerSpace: CGFloat
+
+    init(size: CGSize, keypad: Bool, ringing: Bool, captionHeight: CGFloat) {
+        columnWidth = max(44, min(118, floor((size.width - 16) / 3)))
+        gap = min(keypad ? 12 : 18, max(4, floor(size.height * (keypad ? 0.024 : 0.045))))
+        let rowHeight = keypad
+            ? (size.height - gap * 6) / 5
+            : (size.height - gap * 4 - 2 * (captionHeight + 6)) / 3
+        diameter = max(44, min(82, columnWidth - 12, floor(rowHeight)))
+        footerSpace = diameter + gap * 3 + (ringing ? captionHeight + 6 : 0)
+    }
+}

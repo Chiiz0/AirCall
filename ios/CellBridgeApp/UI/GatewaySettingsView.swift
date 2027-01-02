@@ -89,7 +89,28 @@ private struct GatewayEgressRow: View {
     }
 }
 
+enum GatewayDestination: Hashable {
+    case device, alerts, audio, advanced
+}
+
+// Read once on entry or after a pairing change. A layout pass should neither
+// access the keychain nor re-seed an editor that already has unsaved changes.
+private struct GatewayProfile: Equatable {
+    let primary: String
+    let secondary: String
+    let jwt: String
+    let aes: String
+    let ca: String
+
+    static var current: Self {
+        Self(primary: SharedKeychain.serverWSSURL, secondary: SharedKeychain.secondaryServerWSSURL,
+             jwt: SharedKeychain.iosSignedJWT, aes: SharedKeychain.smsAESKeyBase64, ca: SharedKeychain.serverRootCAPEM)
+    }
+}
+
 public struct GatewaySettingsView: View {
+    @State private var columns: NavigationSplitViewVisibility = .all
+    @State private var selection: GatewayDestination?
     @Bindable var state: BridgeAppState
 
     @State private var showQRScanner: Bool = false
@@ -97,15 +118,14 @@ public struct GatewaySettingsView: View {
     @State private var confirmClearData: Bool = false
     @State private var currentProbe: UUID?
     @State private var nodeReports: [SharedKeychain.HealthNodeProbeReport] = []
-    @State private var selectedMode: CallUIModePreference = CallUIModePreference(rawValue: SharedKeychain.callUIModeRaw) ?? .auto
+    @State private var selectedMode: CallUIModePreference = .auto
     @State private var bannerMessage: String?
 
-    @State private var wssURL: String = SharedKeychain.serverWSSURL
-    @State private var secondaryWSSURL: String = SharedKeychain.secondaryServerWSSURL
-    @State private var nodeSelection = SharedKeychain.nodeSelection
-    @State private var signedJWT: String = SharedKeychain.iosSignedJWT
-    @State private var smsAESKeyB64: String = SharedKeychain.smsAESKeyBase64
-    @State private var rootCAPEM: String = SharedKeychain.serverRootCAPEM
+    @State private var profile: GatewayProfile?
+    @State private var nodeSelection: SharedKeychain.NodeSelection = .automatic
+
+    private var wssURL: String { profile?.primary ?? "" }
+    private var secondaryWSSURL: String { profile?.secondary ?? "" }
 
     private var configuredEndpoints: [String] {
         SharedKeychain.buildDistinctWSSEndpoints(primary: wssURL, secondary: secondaryWSSURL)
@@ -117,14 +137,14 @@ public struct GatewaySettingsView: View {
 
     private var isPaired: Bool {
         let hasCustomHost = !wssURL.contains("127.0.0.1") && !wssURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return hasCustomHost && !signedJWT.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasCustomHost && profile?.jwt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
     private var hasGateway: Bool { isPaired || state.isDemoMode }
 
     public var body: some View {
-        NavigationStack {
-            List {
+        NavigationSplitView(columnVisibility: $columns) {
+            List(selection: $selection) {
                 if hasGateway {
                     GatewayStatusView(state: state)
                     if !state.latestAlerts.isEmpty {
@@ -153,9 +173,7 @@ public struct GatewaySettingsView: View {
 
                 Section {
                     if hasGateway {
-                        NavigationLink {
-                            GatewayAudioSettings(state: state)
-                        } label: {
+                        NavigationLink(value: GatewayDestination.audio) {
                             LabeledContent {
                                 Text(audioSummary).font(.subheadline)
                             } label: {
@@ -186,12 +204,7 @@ public struct GatewaySettingsView: View {
                 }
 
                 Section("管理") {
-                    NavigationLink {
-                        AdvancedGatewaySettingsView(state: state) { msg in
-                            syncLocalFieldsFromKeychain()
-                            bannerMessage = msg
-                        }
-                    } label: {
+                    NavigationLink(value: GatewayDestination.advanced) {
                         Label("节点地址与证书密钥", systemImage: "server.rack")
                     }
                     if hasGateway {
@@ -213,6 +226,7 @@ public struct GatewaySettingsView: View {
             }
             .listStyle(.insetGrouped)
             .navigationTitle("网关")
+            .navigationSplitViewColumnWidth(min: 320, ideal: 375, max: 450)
             .toolbar {
                 if hasGateway && !state.isDemoMode {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -236,59 +250,104 @@ public struct GatewaySettingsView: View {
                     }
                 }
             }
-            .onChange(of: state.gatewayCommandMessage) { _, message in
-                if let message, state.lastGatewayCommand == .forceSyncStatus { bannerMessage = message }
+        } detail: {
+            detail
+        }
+        .navigationSplitViewStyle(.balanced)
+        .onChange(of: selection) { _, destination in
+            columns = destination == nil ? .all : .automatic
+        }
+        .onChange(of: hasGateway) { _, paired in
+            if !paired && selection != .advanced { selection = nil }
+        }
+        .onChange(of: state.latestAlerts.isEmpty) { _, empty in
+            if empty && selection == .alerts { selection = nil }
+        }
+        .onChange(of: state.gatewayCommandMessage) { _, message in
+            if let message, state.lastGatewayCommand == .forceSyncStatus { bannerMessage = message }
+        }
+        .onAppear {
+            syncLocalFieldsFromKeychain()
+        }
+        .onChange(of: state.pairingBannerMessage) { _, msg in
+            guard msg != nil else { return }
+            syncLocalFieldsFromKeychain()
+        }
+        .sheet(isPresented: $showQRScanner) {
+            PairingQRScannerSheet { scannedCode in
+                showQRScanner = false
+                if let url = URL(string: scannedCode), scannedCode.lowercased().hasPrefix("cellbridge://") {
+                    state.handlePairingDeepLink(url)
+                    bannerMessage = "已识别二维码，正在完成配对…"
+                } else {
+                    showPairingSheet = true
+                }
             }
-            .onAppear {
+        }
+        .sheet(isPresented: $showPairingSheet) {
+            ManualPairingSheet(state: state) { successMsg in
+                syncLocalFieldsFromKeychain()
+                bannerMessage = successMsg
+            }
+            .presentationDetents([.medium, .large])
+        }
+        .confirmationDialog(
+            "确认解除当前网关配对，并清除本机缓存的短信与通话记录？",
+            isPresented: $confirmClearData,
+            titleVisibility: .visible
+        ) {
+            Button("解除配对并清除数据", role: .destructive) {
+                guard !isInCall else { return }
+                selection = nil
+                state.resetAllCredentialsAndLocalHistory()
+                nodeReports = []
                 syncLocalFieldsFromKeychain()
             }
-            .onChange(of: state.pairingBannerMessage) { _, msg in
-                guard msg != nil else { return }
-                syncLocalFieldsFromKeychain()
-            }
-            .sheet(isPresented: $showQRScanner) {
-                PairingQRScannerSheet { scannedCode in
-                    showQRScanner = false
-                    if let url = URL(string: scannedCode), scannedCode.lowercased().hasPrefix("cellbridge://") {
-                        state.handlePairingDeepLink(url)
-                        bannerMessage = "已识别二维码，正在完成配对…"
-                    } else {
-                        showPairingSheet = true
+            Button("取消", role: .cancel) {}
+        }
+        .overlay(alignment: .top) {
+            if let msg = bannerMessage {
+                AirCallBanner(message: msg)
+                    .task(id: msg) {
+                        try? await Task.sleep(for: .seconds(2.3))
+                        guard !Task.isCancelled, bannerMessage == msg else { return }
+                        bannerMessage = nil
                     }
-                }
             }
-            .sheet(isPresented: $showPairingSheet) {
-                ManualPairingSheet(state: state) { successMsg in
+        }
+    }
+
+    @ViewBuilder private var detail: some View {
+        switch selection {
+        case .advanced:
+            if let profile {
+                AdvancedGatewaySettingsView(state: state, profile: profile, activeNode: nodeSelection) { msg in
+                    selection = nil
                     syncLocalFieldsFromKeychain()
-                    bannerMessage = successMsg
+                    bannerMessage = msg
                 }
-                .presentationDetents([.medium, .large])
             }
-            .confirmationDialog(
-                "确认解除当前网关配对，并清除本机缓存的短信与通话记录？",
-                isPresented: $confirmClearData,
-                titleVisibility: .visible
-            ) {
-                Button("解除配对并清除数据", role: .destructive) {
-                    guard !isInCall else { return }
-                    state.resetAllCredentialsAndLocalHistory()
-                    nodeReports = []
-                    syncLocalFieldsFromKeychain()
+        case .audio:
+            GatewayAudioSettings(state: state)
+        case .alerts:
+            List(state.latestAlerts) { alert in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(alert.title ?? "系统通知").font(.headline)
+                    if let body = alert.body { Text(body).font(.subheadline).foregroundStyle(.secondary) }
                 }
-                Button("取消", role: .cancel) {}
             }
-            .overlay(alignment: .top) {
-                if let msg = bannerMessage {
-                    Text(msg)
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.top, 8)
-                        .task(id: msg) {
-                            try? await Task.sleep(for: .seconds(2.3))
-                            bannerMessage = nil
-                        }
+            .navigationTitle("网关告警")
+            .navigationBarTitleDisplayMode(.inline)
+        case .device, nil:
+            if hasGateway {
+                GatewayDeviceDetails(state: state)
+            } else {
+                ContentUnavailableView {
+                    Label("尚未连接网关", systemImage: "antenna.radiowaves.left.and.right")
+                } description: {
+                    Text("在安卓网关上打开配对二维码，或使用服务器生成的一次性配对码。")
+                } actions: {
+                    pairingActions
                 }
             }
         }
@@ -389,16 +448,7 @@ public struct GatewaySettingsView: View {
 
     private var alertSection: some View {
         Section {
-            NavigationLink {
-                List(state.latestAlerts) { alert in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(alert.title ?? "系统通知").font(.headline)
-                        if let body = alert.body { Text(body).font(.subheadline).foregroundStyle(.secondary) }
-                    }
-                }
-                .navigationTitle("网关告警")
-                .navigationBarTitleDisplayMode(.inline)
-            } label: {
+            NavigationLink(value: GatewayDestination.alerts) {
                 Label {
                     Text(state.latestAlerts.first?.title ?? "网关告警").lineLimit(2)
                 } icon: {
@@ -519,7 +569,7 @@ public struct GatewaySettingsView: View {
         let reports = await SharedKeychain.probeServerHealthNodes(
             wssOrBaseURL: wssURL,
             secondaryWSSOrBaseURL: secondaryWSSURL,
-            rootCAPEM: rootCAPEM
+            rootCAPEM: profile?.ca ?? ""
         )
         // The user may have pinned a node or changed credentials while the requests were in flight.
         guard currentProbe == probe else { return }
@@ -540,17 +590,18 @@ public struct GatewaySettingsView: View {
     }
 
     private func syncLocalFieldsFromKeychain() {
-        if nodeSelection != SharedKeychain.nodeSelection || wssURL != SharedKeychain.serverWSSURL ||
-            secondaryWSSURL != SharedKeychain.secondaryServerWSSURL || rootCAPEM != SharedKeychain.serverRootCAPEM {
+        let current = GatewayProfile.current
+        let node = SharedKeychain.nodeSelection
+        if profile != current || nodeSelection != node {
             nodeReports = []
             currentProbe = nil
         }
-        nodeSelection = SharedKeychain.nodeSelection
-        wssURL = SharedKeychain.serverWSSURL
-        secondaryWSSURL = SharedKeychain.secondaryServerWSSURL
-        signedJWT = SharedKeychain.iosSignedJWT
-        smsAESKeyB64 = SharedKeychain.smsAESKeyBase64
-        rootCAPEM = SharedKeychain.serverRootCAPEM
+        if let profile, profile != current, selection == .advanced {
+            // Both columns can be active while another gateway gets paired.
+            selection = nil
+        }
+        profile = current
+        nodeSelection = node
         selectedMode = CallUIModePreference(rawValue: SharedKeychain.callUIModeRaw) ?? .auto
     }
 }
@@ -677,20 +728,35 @@ private struct ManualPairingSheet: View {
 // MARK: - Clean Advanced Sub-Page (Nodes, TLS Certificate & E2EE Keys)
 
 private struct AdvancedGatewaySettingsView: View {
-    @Environment(\.dismiss) private var dismiss
     @Bindable var state: BridgeAppState
-    let onSaved: (String) -> Void
+    let profile: GatewayProfile
+    let activeNode: SharedKeychain.NodeSelection
+    let onFinish: (String) -> Void
 
-    @State private var primaryHostInput: String = SharedKeychain.compactHostPort(SharedKeychain.serverWSSURL)
-    @State private var secondaryHostInput: String = SharedKeychain.compactHostPort(SharedKeychain.secondaryServerWSSURL)
-    @State private var nodeSelection = SharedKeychain.nodeSelection
-    @State private var signedJWT: String = SharedKeychain.iosSignedJWT
-    @State private var smsAESKeyB64: String = SharedKeychain.smsAESKeyBase64
-    @State private var rootCAPEM: String = SharedKeychain.serverRootCAPEM
+    @State private var primaryHostInput: String
+    @State private var secondaryHostInput: String
+    @State private var nodeSelection: SharedKeychain.NodeSelection
+    @State private var signedJWT: String
+    @State private var smsAESKeyB64: String
+    @State private var rootCAPEM: String
     @State private var isFetchingCA: Bool = false
     @State private var showRawCAPEM: Bool = false
     @State private var showRawSecrets: Bool = false
     @State private var localStatus: String?
+
+    init(state: BridgeAppState, profile: GatewayProfile, activeNode: SharedKeychain.NodeSelection,
+         onFinish: @escaping (String) -> Void) {
+        self.state = state
+        self.profile = profile
+        self.activeNode = activeNode
+        self.onFinish = onFinish
+        _primaryHostInput = State(initialValue: SharedKeychain.compactHostPort(profile.primary))
+        _secondaryHostInput = State(initialValue: SharedKeychain.compactHostPort(profile.secondary))
+        _nodeSelection = State(initialValue: activeNode)
+        _signedJWT = State(initialValue: profile.jwt)
+        _smsAESKeyB64 = State(initialValue: profile.aes)
+        _rootCAPEM = State(initialValue: profile.ca)
+    }
 
     private var pinnedCACount: Int { SharedKeychain.parsePEMCertificates(rootCAPEM).count }
 
@@ -709,11 +775,11 @@ private struct AdvancedGatewaySettingsView: View {
     }
 
     private var primaryEndpoint: String {
-        SharedKeychain.endpointForHostInput(primaryHostInput, stored: SharedKeychain.serverWSSURL)
+        SharedKeychain.endpointForHostInput(primaryHostInput, stored: profile.primary)
     }
 
     private var secondaryEndpoint: String {
-        SharedKeychain.endpointForHostInput(secondaryHostInput, stored: SharedKeychain.secondaryServerWSSURL)
+        SharedKeychain.endpointForHostInput(secondaryHostInput, stored: profile.secondary)
     }
 
     private var endpoints: [String] {
@@ -798,7 +864,7 @@ private struct AdvancedGatewaySettingsView: View {
                     Button("清除自建 CA (改用 Let's Encrypt / 系统证书)", role: .destructive) {
                         DialerFeedbackEngine.shared.playSelectionTick()
                         rootCAPEM = ""
-                        localStatus = "已清除自建 CA，点击右上角保存后生效"
+                        localStatus = "已清除自建 CA，点击「保存并重连」后生效"
                     }
                 }
 
@@ -868,6 +934,7 @@ private struct AdvancedGatewaySettingsView: View {
                 }
             }
         }
+        .onChange(of: activeNode) { _, node in nodeSelection = node }
         .navigationTitle("节点与证书")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -892,7 +959,7 @@ private struct AdvancedGatewaySettingsView: View {
             do {
                 let fetched = try await SharedKeychain.fetchServerRootCAPEM(candidates: candidates)
                 rootCAPEM = fetched.pem
-                localStatus = "已获取 \(fetched.summary)（指纹 \(fetched.sha256Hex.prefix(12))…），点击右上角保存即可生效"
+                localStatus = "已获取 \(fetched.summary)（指纹 \(fetched.sha256Hex.prefix(12))…），点击「保存并重连」即可生效"
             } catch {
                 localStatus = "获取失败：\(error.localizedDescription)"
             }
@@ -902,6 +969,10 @@ private struct AdvancedGatewaySettingsView: View {
 
     private func saveChanges() {
         guard !isInCall else { return }
+        guard profile == .current else {
+            onFinish("网关配置已更新，请重新打开后编辑")
+            return
+        }
         guard !primaryEndpoint.isEmpty else {
             localStatus = "请在第一栏填写有效的节点地址"
             return
@@ -921,8 +992,7 @@ private struct AdvancedGatewaySettingsView: View {
             uiMode: currentMode,
             nodeSelection: nodeSelection.available(hasSecondary: hasSecondary)
         )
-        onSaved("已保存节点配置并重新连接")
-        dismiss()
+        onFinish("已保存节点配置并重新连接")
     }
 }
 
@@ -951,7 +1021,10 @@ private struct PairingQRScannerSheet: View {
                 } else {
                     RoundedRectangle(cornerRadius: 20)
                         .stroke(Color.green, lineWidth: 3)
-                        .frame(width: 240, height: 240)
+                        .aspectRatio(1, contentMode: .fit)
+                        .frame(maxWidth: 280, maxHeight: 280)
+                        .padding(24)
+                        .accessibilityHidden(true)
                 }
             }
             .navigationTitle("扫描配对二维码")
@@ -982,7 +1055,10 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
         var onCodeScanned: ((String) -> Void)?
         var onCameraUnavailable: ((String) -> Void)?
         private let session = AVCaptureSession()
+        private let sessionQueue = DispatchQueue(label: "com.cellbridge.pairing-camera", qos: .userInitiated)
         private var previewLayer: AVCaptureVideoPreviewLayer?
+        private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+        private var rotationObservation: NSKeyValueObservation?
         private var didEmit = false
 
         override func viewDidLoad() {
@@ -1009,26 +1085,38 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
             layer.frame = view.layer.bounds
             view.layer.addSublayer(layer)
             previewLayer = layer
-
-            let captureSession = session
-            DispatchQueue.global(qos: .userInitiated).async {
-                captureSession.startRunning()
+            let coordinator = AVCaptureDevice.RotationCoordinator(device: videoDevice, previewLayer: layer)
+            rotationCoordinator = coordinator
+            rotationObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] _, _ in
+                Task { @MainActor in self?.updatePreviewRotation() }
             }
+        }
+
+        private func updatePreviewRotation() {
+            guard let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelPreview,
+                  let connection = previewLayer?.connection,
+                  connection.isVideoRotationAngleSupported(angle),
+                  connection.videoRotationAngle != angle else { return }
+            connection.videoRotationAngle = angle
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            guard previewLayer != nil, !didEmit else { return }
+            let captureSession = session
+            sessionQueue.async { captureSession.startRunning() }
         }
 
         override func viewDidLayoutSubviews() {
             super.viewDidLayoutSubviews()
             previewLayer?.frame = view.layer.bounds
+            updatePreviewRotation()
         }
 
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
             let captureSession = session
-            if captureSession.isRunning {
-                DispatchQueue.global(qos: .background).async {
-                    captureSession.stopRunning()
-                }
-            }
+            sessionQueue.async { captureSession.stopRunning() }
         }
 
         func metadataOutput(
@@ -1042,7 +1130,7 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
                   let val = obj.stringValue,
                   !val.isEmpty else { return }
             didEmit = true
-            session.stopRunning()
+            // The sheet dismisses on success. Stop on the same serial queue in viewWillDisappear.
             onCodeScanned?(val)
         }
     }

@@ -22,9 +22,7 @@ struct GatewayStatusView: View {
 
     var body: some View {
         Section {
-            NavigationLink {
-                GatewayDeviceDetails(state: state)
-            } label: {
+            NavigationLink(value: GatewayDestination.device) {
                 VStack(alignment: .leading, spacing: 15) {
                     HStack(spacing: 12) {
                         Image(systemName: "antenna.radiowaves.left.and.right")
@@ -94,7 +92,7 @@ struct GatewayStatusView: View {
 
     private func simRow(_ sim: SimCardStatusWire) -> some View {
         let slot = (sim.slot_index ?? 0) + 1
-        let carrier = sim.carrier_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let carrier = SimCardStatusWire.compactCarrierName(sim.carrier_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
         let number = sim.phone_number?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let signal = sim.signal
         let network = signal == .noService ? "无服务" : sim.network_type ?? "—"
@@ -107,14 +105,11 @@ struct GatewayStatusView: View {
             : AnyLayout(HStackLayout(spacing: 8))
         return layout {
             HStack(spacing: 10) {
-                Text("\(slot)")
-                    .font(.system(.subheadline, design: .rounded, weight: .bold))
-                    .frame(minWidth: 25, minHeight: 29)
-                    .background(.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
-                    .foregroundStyle(.tint)
-                    .accessibilityLabel("SIM 卡 \(slot)")
+                SIMSlotBadge(slot: Int(slot))
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(carrier.isEmpty ? "SIM \(slot)" : carrier).font(.body.weight(.medium))
+                    Text(carrier.isEmpty ? "SIM \(slot)" : carrier)
+                        .font(.body.weight(.medium))
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
                     if !details.isEmpty { Text(details).font(.caption).foregroundStyle(.secondary) }
                 }
             }
@@ -130,9 +125,11 @@ struct GatewayStatusView: View {
                     Text("\(dbm) dBm").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
             }
+            .layoutPriority(1)
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
+        .accessibilityHint(sim.carrier_name ?? "")
     }
 
     private func uptime(_ seconds: Int64) -> String {
@@ -145,7 +142,7 @@ struct GatewayStatusView: View {
     }
 }
 
-private struct GatewayDeviceDetails: View {
+struct GatewayDeviceDetails: View {
     let state: BridgeAppState
     @State private var confirmReset = false
 

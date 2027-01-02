@@ -2,13 +2,19 @@ import SwiftUI
 
 public struct RootTabView: View {
     @Bindable var state: BridgeAppState
-    @State private var isCallMinimized: Bool = false
+    @State private var isCallMinimized = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var callAnimation: Animation? {
+        reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.86)
+    }
 
     public init(state: BridgeAppState) {
         self.state = state
     }
 
     public var body: some View {
+        let showingCall = state.activeCall != nil && !isCallMinimized
         ZStack {
             TabView(selection: $state.selectedTab) {
                 DualSimDialerView(state: state)
@@ -38,6 +44,11 @@ public struct RootTabView: View {
                     }
                     .tag(BridgeTab.gateway)
             }
+            .allowsHitTesting(!showingCall)
+            .accessibilityHidden(showingCall)
+            #if compiler(>=6.2)
+            .modifier(AdaptiveTabBar(reduceMotion: reduceMotion))
+            #endif
 
             if let call = state.activeCall, !isCallMinimized {
                 ActiveCallOverlayView(
@@ -45,47 +56,49 @@ public struct RootTabView: View {
                     call: call,
                     onMinimize: {
                         DialerFeedbackEngine.shared.playSelectionTick()
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                        withAnimation(callAnimation) {
                             isCallMinimized = true
                         }
                     },
                     onOpenCallerSms: {
                         DialerFeedbackEngine.shared.playSelectionTick()
                         state.openSMS(to: call.remoteNumber, subID: call.subID)
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                        withAnimation(callAnimation) {
                             isCallMinimized = true
                         }
                     }
                 )
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .id(call.uuid)
+                .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
                 .zIndex(10)
             }
         }
         .safeAreaInset(edge: .top) {
             if let call = state.activeCall, isCallMinimized {
                 minimizedCallStatusBar(call: call)
+                    .adaptiveStatusPlacement()
             }
         }
-        .onChange(of: state.activeCall?.callID) { _, newCallID in
+        .onChange(of: state.activeCall?.callID, initial: true) { _, newCallID in
             isCallMinimized = false
             UIApplication.shared.isIdleTimerDisabled = (newCallID != nil)
         }
+        .onChange(of: showingCall, initial: true) { _, visible in
+            if visible {
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            }
+        }
         .overlay(alignment: .top) {
             if let banner = state.pairingBannerMessage {
-                Text(banner)
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.top, 8)
-                    .zIndex(20)
+                AirCallBanner(message: banner)
                     .task(id: banner) {
                         try? await Task.sleep(for: .seconds(2.5))
+                        guard !Task.isCancelled, state.pairingBannerMessage == banner else { return }
                         state.pairingBannerMessage = nil
                     }
             }
         }
-        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: state.activeCall != nil)
+        .animation(callAnimation, value: showingCall)
     }
 
     private func minimizedCallStatusBar(call: ActiveCallSession) -> some View {
@@ -96,7 +109,7 @@ public struct RootTabView: View {
 
         return Button {
             DialerFeedbackEngine.shared.playSelectionTick()
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+            withAnimation(callAnimation) {
                 isCallMinimized = false
             }
         } label: {
@@ -113,7 +126,7 @@ public struct RootTabView: View {
                     .foregroundStyle(.white)
                     .lineLimit(1)
 
-                Spacer(minLength: 8)
+                Spacer(minLength: 0)
 
                 if call.isOnHold {
                     Text("保留")
@@ -137,16 +150,15 @@ public struct RootTabView: View {
                     .foregroundStyle(.white.opacity(0.85))
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .background(
-                Color(red: 0.17, green: 0.74, blue: 0.34).gradient,
-                in: Capsule()
-            )
-            .padding(.horizontal, 14)
-            .padding(.top, 4)
-            .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+            .padding(.vertical, 6)
+            .frame(minHeight: 44)
+            .modifier(StatusSurface(isCall: true))
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .padding(.top, 4)
+        .accessibilityHint("返回通话")
+        .accessibilityIdentifier("call.restore")
     }
 
     fileprivate static func formatElapsedDuration(_ seconds: Int) -> String {
@@ -164,6 +176,93 @@ public struct RootTabView: View {
     }
 }
 
+#if compiler(>=6.2)
+private struct AdaptiveTabBar: ViewModifier {
+    let reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.tabBarMinimizeBehavior(reduceMotion ? .never : .onScrollDown)
+        } else {
+            content
+        }
+    }
+}
+#endif
+
+struct AirCallBanner: View {
+    let message: String
+
+    var body: some View {
+        Text(message)
+            .font(.subheadline.weight(.medium))
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .modifier(StatusSurface(isCall: false))
+            .padding(.top, 8)
+            .adaptiveStatusPlacement()
+            .allowsHitTesting(false)
+    }
+}
+
+private struct StatusSurface: ViewModifier {
+    let isCall: Bool
+    private let green = Color(red: 0.03, green: 0.46, blue: 0.23)
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            content.glassEffect(isCall ? .regular.tint(green).interactive() : .regular, in: Capsule())
+        } else {
+            fallback(content)
+        }
+        #else
+        fallback(content)
+        #endif
+    }
+
+    @ViewBuilder private func fallback(_ content: Content) -> some View {
+        if isCall {
+            content.background(green.gradient, in: Capsule())
+        } else {
+            content.background(.regularMaterial, in: Capsule())
+        }
+    }
+}
+
+private extension View {
+    // Status capsules sit above the tabs, outside any navigation split view.
+    // Keep the entire control on one side of an active vertical division.
+    func adaptiveStatusPlacement() -> some View {
+        modifier(StatusPlacement())
+    }
+}
+
+private struct StatusPlacement: ViewModifier {
+    @State private var excludedWidth: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: 480)
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity)
+            .padding(.trailing, excludedWidth)
+            #if compiler(>=6.4) && !AIRCALL_SDK_27_0
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                if #available(iOS 27.1, *),
+                   let fold = proxy.reservedRegions(kind: .division).first(where: { $0.frame.height > $0.frame.width }),
+                   fold.frame.minX > 0, fold.frame.minX < proxy.size.width {
+                    return min(proxy.size.width, proxy.size.width - fold.frame.minX + fold.margins.leading)
+                }
+                return 0
+            } action: { width in
+                excludedWidth = width
+            }
+            #endif
+    }
+}
+
 // MARK: - Native iOS In-Call Fullscreen Experience
 
 private struct ActiveCallOverlayView: View {
@@ -172,62 +271,131 @@ private struct ActiveCallOverlayView: View {
     let onMinimize: () -> Void
     let onOpenCallerSms: () -> Void
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .footnote) private var captionHeight: CGFloat = 18
+
+    // These belong to the session, above the layout that changes during a fold.
     @State private var showKeypad = false
     @State private var showQuality = false
     @State private var dtmfHistory = ""
     @State private var isSendingOtpDtmf = false
 
-    private let dtmfKeypadRows: [[(digit: String, sub: String)]] = [
+    private static let dtmfKeypadRows: [[(digit: String, sub: String)]] = [
         [("1", ""), ("2", "ABC"), ("3", "DEF")],
         [("4", "GHI"), ("5", "JKL"), ("6", "MNO")],
         [("7", "PQRS"), ("8", "TUV"), ("9", "WXYZ")],
         [("*", ""), ("0", "+"), ("#", "")]
     ]
 
+    private var isRinging: Bool {
+        !call.isOutgoing && call.connectedAt == nil
+    }
+
     private var recentFreshOtp: String? {
         let cutoffMs = Int64(Date().timeIntervalSince1970 * 1000) - 10 * 60 * 1000
-        return state.allMessages.reversed().first {
-            $0.direction == "inbound" && $0.timestampMs >= cutoffMs && ($0.extractedOtp?.isEmpty == false)
-        }?.extractedOtp
+        // The message store is chronological. Resizing the controls only needs
+        // the recent window, even when the inbox contains thousands of messages.
+        for message in state.allMessages.reversed() {
+            guard message.timestampMs >= cutoffMs else { break }
+            if message.direction == "inbound", let otp = message.extractedOtp, !otp.isEmpty {
+                return otp
+            }
+        }
+        return nil
     }
 
     var body: some View {
-        GeometryReader { geo in
-            let buttonSize = min(80.0, max(70.0, floor((geo.size.width - 108.0) / 3.0)))
-            let columnSpacing = min(28.0, max(20.0, floor((geo.size.width - buttonSize * 3.0) / 4.2)))
-
-            ZStack {
-                nativeInCallBackdrop
-                    .ignoresSafeArea()
-
-                VStack(spacing: 0) {
-                    topBar
-                        .padding(.horizontal, 22)
-                        .padding(.top, 10)
-
-                    Spacer(minLength: showKeypad ? 12 : 26)
-
-                    callerIdentityHeader
-
-                    Spacer(minLength: showKeypad ? 16 : 36)
-
-                    if !call.isOutgoing && call.connectedAt == nil {
-                        incomingRingingSection(buttonSize: buttonSize)
-                    } else if showKeypad {
-                        inCallDtmfKeypadSection(buttonSize: buttonSize, columnSpacing: columnSpacing)
-                            .transition(.opacity.combined(with: .scale(scale: 0.97)))
-                    } else {
-                        inCallControlsSection(buttonSize: buttonSize, columnSpacing: columnSpacing)
-                            .transition(.opacity.combined(with: .scale(scale: 0.97)))
-                    }
+        GeometryReader { proxy in
+            #if compiler(>=6.4) && !AIRCALL_SDK_27_0
+            if #available(iOS 27.1, *), horizontalSizeClass == .regular, verticalSizeClass == .regular {
+                // The system keeps controls below or beside the fold, even if its
+                // reserved region moves. A compact split can hide its secondary.
+                ArrangementView {
+                    callerPane
+                } secondary: {
+                    controlsPane
                 }
-                .padding(.bottom, max(26, geo.safeAreaInsets.bottom > 0 ? 18 : 30))
+                .arrangementViewStyle(.split)
+            } else {
+                compactCall(in: proxy.size)
             }
+            #else
+            compactCall(in: proxy.size)
+            #endif
         }
+        .background { nativeInCallBackdrop.ignoresSafeArea() }
         .foregroundStyle(.white)
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         .sheet(isPresented: $showQuality) {
             CallQualityView(state: state, callID: call.callID, live: true)
+        }
+    }
+
+    @ViewBuilder
+    private func compactCall(in size: CGSize) -> some View {
+        if size.width > size.height && size.width >= 480 {
+            HStack(spacing: 0) {
+                callerPane
+                controlsPane
+            }
+        } else {
+            let maxControlsHeight: CGFloat = isRinging ? 278 : (showKeypad ? 492 : 390)
+            let identityHeight: CGFloat = showKeypad ? 150 : 186
+            VStack(spacing: 0) {
+                callerPane
+                controlsPane
+                    .frame(height: min(maxControlsHeight, max(size.height * 0.52, size.height - identityHeight)))
+            }
+        }
+    }
+
+    private var callerPane: some View {
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 8) {
+                    topBar
+                        .padding(.horizontal, 14)
+                        .padding(.top, 6)
+                    Spacer(minLength: 0)
+                    callerIdentityHeader(availableHeight: proxy.size.height)
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
+    private var controlsPane: some View {
+        GeometryReader { proxy in
+            let metrics = InCallGridMetrics(
+                size: proxy.size, keypad: showKeypad, ringing: isRinging, captionHeight: captionHeight
+            )
+            VStack(spacing: metrics.gap) {
+                // Keep answer, end and hide-keypad reachable at any text size.
+                ScrollView {
+                    Group {
+                        if isRinging {
+                            ringingShortcuts
+                        } else if showKeypad {
+                            dtmfKeypad(metrics)
+                        } else {
+                            callControls(metrics)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: max(0, proxy.size.height - metrics.footerSpace))
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                if isRinging {
+                    answerControls(metrics)
+                } else {
+                    keypadFooter(metrics)
+                }
+            }
+            .padding(.vertical, metrics.gap)
+            .callGlassGroup()
         }
     }
 
@@ -257,332 +425,244 @@ private struct ActiveCallOverlayView: View {
         }
     }
 
-    // MARK: - Top Minimize & SIM Line Pill
-
     private var topBar: some View {
-        let simDisplay = CallLineDisplay(subID: call.subID, label: call.simLabel, sims: state.sims)
-        return HStack {
+        let sim = CallLineDisplay(subID: call.subID, label: call.simLabel, sims: state.sims)
+        return HStack(spacing: 6) {
             Button(action: onMinimize) {
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.88))
-                    .frame(width: 36, height: 36)
-                    .background(Color.white.opacity(0.14), in: Circle())
+                    .frame(width: 44, height: 44)
+                    .callGlassCircle()
             }
-            .buttonStyle(.plain)
             .accessibilityLabel("收起通话页面")
 
-            Spacer()
-
+            Spacer(minLength: 0)
             HStack(spacing: 6) {
-                SIMSlotBadge(slot: simDisplay.slotNumber)
-                    .environment(\.colorScheme, .dark)
-
-                Text(simDisplay.carrierName)
+                SIMSlotBadge(slot: sim.slotNumber)
+                Text(sim.carrierName)
                     .font(.footnote.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.9))
                     .lineLimit(1)
-
-                if simDisplay.isVoLTE {
+                    .minimumScaleFactor(0.75)
+                if sim.isVoLTE {
                     Text("HD")
-                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 1.5)
-                        .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 3.5, style: .continuous))
-                        .foregroundStyle(.white.opacity(0.85))
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                        .background(.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
                 }
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .background(Color.white.opacity(0.11), in: Capsule())
-
-            Spacer()
+            .accessibilityElement(children: .combine)
+            .foregroundStyle(.white.opacity(0.9))
+            Spacer(minLength: 0)
 
             Button { showQuality = true } label: {
                 Image(systemName: "chart.xyaxis.line")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 36, height: 36)
-                    .background(Color.white.opacity(0.14), in: Circle())
+                    .frame(width: 44, height: 44)
+                    .callGlassCircle()
             }
-            .buttonStyle(.plain)
             .accessibilityLabel("实时通话质量")
         }
+        .font(.body.weight(.semibold))
+        .buttonStyle(.plain)
+        .callGlassGroup()
     }
 
-    // MARK: - Native Caller Name & Live Timer Header
-
-    private var callerIdentityHeader: some View {
-        let resolvedName = call.remoteDisplayName ?? state.displayName(for: call.remoteNumber)
-        let formattedNumber = DualSimDialerView.formatDialedDisplay(call.remoteNumber)
-
-        return VStack(spacing: 8) {
-            if showKeypad && !dtmfHistory.isEmpty {
-                let visibleDtmf = dtmfHistory.count > 15 ? String(dtmfHistory.suffix(15)) : dtmfHistory
-                Text(visibleDtmf)
-                    .font(.system(size: 34, weight: .regular))
-                    .foregroundStyle(.white)
+    private func callerIdentityHeader(availableHeight: CGFloat) -> some View {
+        let name = call.remoteDisplayName ?? state.displayName(for: call.remoteNumber)
+        let number = DualSimDialerView.formatDialedDisplay(call.remoteNumber)
+        let typing = showKeypad && !dtmfHistory.isEmpty
+        return VStack(spacing: 7) {
+            if availableHeight >= 320 && !showKeypad {
+                Image(systemName: "person.crop.circle.fill")
+                    .resizable()
+                    .scaledToFit()
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(height: min(108, availableHeight * 0.24))
+                    .accessibilityHidden(true)
+            }
+            callStatusSubtitle
+                .font(.headline.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.78))
+            Text(typing ? String(dtmfHistory.suffix(15)) : name ?? number)
+                .font(showKeypad ? .title : .largeTitle.weight(.semibold))
+                .multilineTextAlignment(.center)
+                .lineLimit(showKeypad ? 1 : 2)
+                .minimumScaleFactor(0.62)
+            if name != nil && !showKeypad {
+                Text(number)
+                    .font(.body)
+                    .foregroundStyle(.white.opacity(0.7))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.65)
-                    .padding(.horizontal, 28)
-            } else {
-                callStatusSubtitle
-
-                Text(resolvedName ?? formattedNumber)
-                    .font(.system(size: showKeypad ? 28 : 34, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.72)
-                    .padding(.horizontal, 24)
-
-                if resolvedName != nil && !showKeypad {
-                    Text(formattedNumber)
-                        .font(.system(size: 16, weight: .regular))
-                        .foregroundStyle(.white.opacity(0.64))
-                }
+                    .minimumScaleFactor(0.7)
             }
         }
+        .padding(.horizontal, 16)
     }
 
     @ViewBuilder
     private var callStatusSubtitle: some View {
         if call.isOnHold {
             Text("保留")
-                .font(.system(size: 19, weight: .medium))
-                .foregroundStyle(.white.opacity(0.72))
         } else if let connectedAt = call.connectedAt {
-            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            TimelineView(.periodic(from: connectedAt, by: 1)) { context in
                 let elapsed = max(0, Int(context.date.timeIntervalSince(connectedAt)))
                 Text(RootTabView.formatElapsedDuration(elapsed))
-                    .font(.system(size: 20, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.76))
             }
         } else if !call.isOutgoing {
             Text("AirCall 语音来电")
-                .font(.system(size: 18, weight: .regular))
-                .foregroundStyle(.white.opacity(0.72))
         } else if call.state == .alerting {
             Text("对方振铃中…")
-                .font(.system(size: 19, weight: .regular))
-                .foregroundStyle(.white.opacity(0.76))
         } else {
             Text("正在呼叫…")
-                .font(.system(size: 19, weight: .regular))
-                .foregroundStyle(.white.opacity(0.72))
         }
     }
 
-    // MARK: - 2x3 Native iOS In-Call Control Grid + Red End Button
+    private func setKeypadVisible(_ visible: Bool) {
+        DialerFeedbackEngine.shared.playSelectionTick()
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+            showKeypad = visible
+        }
+    }
 
-    private func inCallControlsSection(buttonSize: CGFloat, columnSpacing: CGFloat) -> some View {
-        let isConnected = (call.connectedAt != nil)
+    private func callControls(_ metrics: InCallGridMetrics) -> some View {
+        let isConnected = call.connectedAt != nil
         let freshOtp = recentFreshOtp
-        let canAutoTypeOtp = isConnected && freshOtp != nil && !isSendingOtpDtmf
-
-        return VStack(spacing: 36) {
-            VStack(spacing: 22) {
-                // Row 1: 静音 | 拨号键盘 | 免提 (Classic native iOS Phone primary row)
-                HStack(spacing: columnSpacing) {
-                    InCallGridButton(
-                        icon: call.isMuted ? "mic.slash.fill" : "mic.slash.fill",
-                        title: "静音",
-                        size: buttonSize,
-                        isActive: call.isMuted,
-                        isEnabled: true
-                    ) {
-                        DialerFeedbackEngine.shared.playSelectionTick()
-                        state.callUIManager.setMutedLocally(!call.isMuted)
-                    }
-
-                    InCallGridButton(
-                        icon: "circle.grid.3x3.fill",
-                        title: "拨号键盘",
-                        size: buttonSize,
-                        isActive: showKeypad,
-                        isEnabled: true
-                    ) {
-                        DialerFeedbackEngine.shared.playSelectionTick()
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            showKeypad = true
-                        }
-                    }
-
-                    InCallGridButton(
-                        icon: "speaker.wave.3.fill",
-                        title: "免提",
-                        size: buttonSize,
-                        isActive: call.isSpeakerOn,
-                        isEnabled: true
-                    ) {
-                        DialerFeedbackEngine.shared.playSelectionTick()
-                        state.callUIManager.setSpeakerLocally(!call.isSpeakerOn)
-                    }
+        return VStack(spacing: metrics.gap) {
+            HStack(spacing: 0) {
+                InCallGridButton(icon: "mic.slash.fill", title: "静音", metrics: metrics, isActive: call.isMuted) {
+                    DialerFeedbackEngine.shared.playSelectionTick()
+                    state.callUIManager.setMutedLocally(!call.isMuted)
                 }
-
-                // Row 2: 保留 | 信息 | 验证码
-                HStack(spacing: columnSpacing) {
-                    InCallGridButton(
-                        icon: "pause.fill",
-                        title: "保留",
-                        size: buttonSize,
-                        isActive: call.isOnHold,
-                        isEnabled: isConnected
-                    ) {
-                        DialerFeedbackEngine.shared.playSelectionTick()
-                        state.callUIManager.setOnHoldLocally(!call.isOnHold)
-                    }
-
-                    InCallGridButton(
-                        icon: "message.fill",
-                        title: "信息",
-                        size: buttonSize,
-                        isActive: false,
-                        isEnabled: true,
-                        action: onOpenCallerSms
-                    )
-
-                    InCallGridButton(
-                        icon: "key.fill",
-                        title: freshOtp.map { "验证码 \($0)" } ?? "验证码",
-                        size: buttonSize,
-                        isActive: isSendingOtpDtmf,
-                        isEnabled: canAutoTypeOtp,
-                        hasNotificationDot: isConnected && freshOtp != nil
-                    ) {
-                        guard let otp = freshOtp else { return }
-                        transmitOtpDigitsSequentially(otp)
-                    }
+                InCallGridButton(icon: "circle.grid.3x3.fill", title: "拨号键盘", metrics: metrics) {
+                    setKeypadVisible(true)
+                }
+                InCallGridButton(icon: "speaker.wave.3.fill", title: "免提", metrics: metrics, isActive: call.isSpeakerOn) {
+                    DialerFeedbackEngine.shared.playSelectionTick()
+                    state.callUIManager.setSpeakerLocally(!call.isSpeakerOn)
                 }
             }
-
-            hangupCircleButton(size: buttonSize)
+            HStack(spacing: 0) {
+                InCallGridButton(
+                    icon: "pause.fill", title: "保留", metrics: metrics,
+                    isActive: call.isOnHold, isEnabled: isConnected
+                ) {
+                    DialerFeedbackEngine.shared.playSelectionTick()
+                    state.callUIManager.setOnHoldLocally(!call.isOnHold)
+                }
+                InCallGridButton(icon: "message.fill", title: "信息", metrics: metrics, action: onOpenCallerSms)
+                InCallGridButton(
+                    icon: "key.fill", title: freshOtp.map { "验证码 \($0)" } ?? "验证码",
+                    metrics: metrics, isActive: isSendingOtpDtmf,
+                    isEnabled: isConnected && !call.isOnHold && freshOtp != nil && !isSendingOtpDtmf,
+                    hasNotificationDot: isConnected && freshOtp != nil
+                ) {
+                    guard let otp = freshOtp else { return }
+                    transmitOtpDigitsSequentially(otp)
+                }
+            }
         }
     }
 
-    // MARK: - Native In-Call 4x3 DTMF Keypad + "隐藏" Footer
-
-    private func inCallDtmfKeypadSection(buttonSize: CGFloat, columnSpacing: CGFloat) -> some View {
-        VStack(spacing: 20) {
-            VStack(spacing: 14) {
-                ForEach(0..<dtmfKeypadRows.count, id: \.self) { rowIdx in
-                    HStack(spacing: columnSpacing) {
-                        ForEach(dtmfKeypadRows[rowIdx], id: \.digit) { item in
-                            Button {
-                                DialerFeedbackEngine.shared.playKeypadPress(item.digit, playTone: true)
-                                dtmfHistory.append(item.digit)
-                                state.sendDTMF(item.digit)
-                            } label: {
-                                VStack(spacing: item.digit == "*" || item.digit == "#" ? 0 : 1) {
-                                    if item.digit == "*" {
-                                        Image(systemName: "asterisk")
-                                            .font(.system(size: 24, weight: .regular))
-                                            .frame(height: 36)
-                                    } else {
-                                        Text(item.digit)
-                                            .font(.system(size: 34, weight: .regular))
-                                            .frame(height: 36)
-                                    }
-                                    if !(item.digit == "*" || item.digit == "#") {
+    private func dtmfKeypad(_ metrics: InCallGridMetrics) -> some View {
+        let size = metrics.diameter
+        return VStack(spacing: metrics.gap) {
+            ForEach(Self.dtmfKeypadRows.indices, id: \.self) { rowIdx in
+                HStack(spacing: 0) {
+                    ForEach(Self.dtmfKeypadRows[rowIdx], id: \.digit) { item in
+                        Button {
+                            DialerFeedbackEngine.shared.playKeypadPress(item.digit, playTone: true)
+                            dtmfHistory.append(item.digit)
+                            state.sendDTMF(item.digit)
+                        } label: {
+                            VStack(spacing: 0) {
+                                if item.digit == "*" {
+                                    Image(systemName: "asterisk")
+                                        .font(.system(size: size * 0.32))
+                                } else {
+                                    Text(item.digit)
+                                        .font(.system(size: size * 0.44))
+                                    if item.digit != "#" {
                                         Text(item.sub.isEmpty ? " " : item.sub)
-                                            .font(.system(size: 9.5, weight: .bold))
-                                            .tracking(1.8)
-                                            .foregroundStyle(.white.opacity(0.68))
-                                            .frame(height: 11)
+                                            .font(.system(size: max(8, size * 0.13), weight: .bold))
+                                            .tracking(1)
+                                            .foregroundStyle(.white.opacity(0.75))
                                     }
                                 }
-                                .foregroundStyle(.white)
-                                .frame(width: buttonSize, height: buttonSize)
-                                .contentShape(Circle())
                             }
-                            .buttonStyle(InCallGlassCircleStyle(isActive: false))
+                            .frame(width: size, height: size)
+                            .callGlassCircle()
                         }
+                        .accessibilityLabel(item.digit)
+                        .buttonStyle(.plain)
+                        .frame(width: metrics.columnWidth)
                     }
                 }
             }
-
-            // Native iOS Phone in-call keypad footer: [empty] | [Red Hangup] | ["隐藏"]
-            HStack(spacing: columnSpacing) {
-                Color.clear
-                    .frame(width: buttonSize, height: buttonSize)
-
-                hangupCircleButton(size: buttonSize)
-
-                Button {
-                    DialerFeedbackEngine.shared.playSelectionTick()
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        showKeypad = false
-                    }
-                } label: {
-                    Text("隐藏")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(.white)
-                        .frame(width: buttonSize, height: buttonSize)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.top, 4)
         }
     }
 
-    // MARK: - Incoming Call Fullscreen Ringing Controls
-
-    private func incomingRingingSection(buttonSize: CGFloat) -> some View {
-        VStack(spacing: 34) {
-            HStack(spacing: 96) {
-                Button(action: onOpenCallerSms) {
-                    VStack(spacing: 7) {
-                        Image(systemName: "message.fill")
-                            .font(.system(size: 20, weight: .medium))
-                            .foregroundStyle(.white)
-                        Text("信息")
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.82))
+    private func keypadFooter(_ metrics: InCallGridMetrics) -> some View {
+        HStack(spacing: 0) {
+            Color.clear.frame(width: metrics.columnWidth, height: 1)
+            hangupCircleButton(size: metrics.diameter)
+                .frame(width: metrics.columnWidth)
+            Group {
+                if showKeypad {
+                    Button { setKeypadVisible(false) } label: {
+                        Text("隐藏")
+                            .font(.body.weight(.medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.65)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("隐藏拨号键盘")
+                } else {
+                    Color.clear
                 }
-                .buttonStyle(.plain)
-
-                Button(action: onMinimize) {
-                    VStack(spacing: 7) {
-                        Image(systemName: "iphone")
-                            .font(.system(size: 20, weight: .medium))
-                            .foregroundStyle(.white)
-                        Text("收起")
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.82))
-                    }
-                }
-                .buttonStyle(.plain)
             }
+            .frame(width: metrics.columnWidth, height: metrics.diameter)
+        }
+    }
 
-            HStack(spacing: 84) {
-                VStack(spacing: 10) {
-                    hangupCircleButton(size: buttonSize)
-                    Text("拒绝")
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(.white.opacity(0.9))
-                }
-
-                VStack(spacing: 10) {
-                    Button {
-                        DialerFeedbackEngine.shared.playCallAction()
-                        state.callUIManager.answerActiveCallLocally()
-                    } label: {
-                        Image(systemName: "phone.fill")
-                            .font(.system(size: 31, weight: .medium))
-                            .foregroundStyle(.white)
-                            .frame(width: buttonSize, height: buttonSize)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(InCallActionCircleStyle(fillColor: Color(red: 0.20, green: 0.78, blue: 0.35)))
-
-                    Text("接听")
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(.white.opacity(0.9))
-                }
+    private var ringingShortcuts: some View {
+        HStack(spacing: 48) {
+            Button(action: onOpenCallerSms) {
+                Label("信息", systemImage: "message.fill")
+                    .frame(minWidth: 64, minHeight: 44)
+            }
+            Button(action: onMinimize) {
+                Label("收起", systemImage: "iphone")
+                    .frame(minWidth: 64, minHeight: 44)
             }
         }
-        .padding(.bottom, 10)
+        .font(.subheadline)
+        .buttonStyle(.plain)
+    }
+
+    private func answerControls(_ metrics: InCallGridMetrics) -> some View {
+        HStack(spacing: metrics.columnWidth * 0.6) {
+            VStack(spacing: 6) {
+                hangupCircleButton(size: metrics.diameter)
+                Text("拒绝").accessibilityHidden(true)
+            }
+            VStack(spacing: 6) {
+                Button {
+                    DialerFeedbackEngine.shared.playCallAction()
+                    state.callUIManager.answerActiveCallLocally()
+                } label: {
+                    Image(systemName: "phone.fill")
+                        .font(.system(size: metrics.diameter * 0.4, weight: .medium))
+                        .frame(width: metrics.diameter, height: metrics.diameter)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(InCallActionCircleStyle(fillColor: .green))
+                .accessibilityLabel("接听")
+                Text("接听").accessibilityHidden(true)
+            }
+        }
+        .font(.footnote)
     }
 
     private func hangupCircleButton(size: CGFloat) -> some View {
@@ -591,13 +671,12 @@ private struct ActiveCallOverlayView: View {
             state.callUIManager.hangupActiveCallLocally()
         } label: {
             Image(systemName: "phone.down.fill")
-                .font(.system(size: 31, weight: .medium))
-                .foregroundStyle(.white)
+                .font(.system(size: size * 0.4, weight: .medium))
                 .frame(width: size, height: size)
                 .contentShape(Circle())
         }
-        .buttonStyle(InCallActionCircleStyle(fillColor: Color(red: 0.92, green: 0.23, blue: 0.21)))
-        .accessibilityLabel("挂断")
+        .buttonStyle(InCallActionCircleStyle(fillColor: .red))
+        .accessibilityLabel(isRinging ? "拒绝" : "挂断")
     }
 
     private func transmitOtpDigitsSequentially(_ otp: String) {
@@ -605,6 +684,9 @@ private struct ActiveCallOverlayView: View {
         isSendingOtpDtmf = true
         Task { @MainActor in
             for ch in otp {
+                // The user can minimize the controls or change calls between digits.
+                guard let active = state.activeCall, active.uuid == call.uuid,
+                      active.callID == call.callID, active.connectedAt != nil, !active.isOnHold else { break }
                 let digit = String(ch)
                 DialerFeedbackEngine.shared.playKeypadPress(digit, playTone: true)
                 dtmfHistory.append(ch)
@@ -616,110 +698,91 @@ private struct ActiveCallOverlayView: View {
     }
 }
 
-// MARK: - Native In-Call Frosted Button Components
+// MARK: - In-call controls
+
+private extension View {
+    @ViewBuilder
+    func callGlassGroup() -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26, *) {
+            GlassEffectContainer(spacing: 0) { self }
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
+    }
+
+    @ViewBuilder
+    func callGlassCircle(active: Bool = false) -> some View {
+        if active {
+            background(.white, in: Circle())
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26, *) {
+                glassEffect(.regular.interactive(), in: Circle())
+            } else {
+                background(.white.opacity(0.15), in: Circle())
+            }
+            #else
+            background(.white.opacity(0.15), in: Circle())
+            #endif
+        }
+    }
+}
 
 private struct InCallGridButton: View {
     let icon: String
     let title: String
-    let size: CGFloat
-    let isActive: Bool
-    let isEnabled: Bool
-    var hasNotificationDot: Bool = false
+    let metrics: InCallGridMetrics
+    var isActive = false
+    var isEnabled = true
+    var hasNotificationDot = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 9) {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: icon)
-                        .font(.system(size: 27, weight: .regular))
-                        .foregroundStyle(isActive ? Color.black : Color.white.opacity(isEnabled ? 1.0 : 0.36))
-                        .frame(width: size, height: size)
-                        .contentShape(Circle())
-
-                    if hasNotificationDot {
-                        Circle()
-                            .fill(Color(red: 0.20, green: 0.84, blue: 0.38))
-                            .frame(width: 11, height: 11)
-                            .overlay(Circle().stroke(Color.black.opacity(0.45), lineWidth: 1.5))
-                            .offset(x: -4, y: 4)
+            VStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: metrics.diameter * 0.36))
+                    .foregroundStyle(isActive ? .black : .white)
+                    .frame(width: metrics.diameter, height: metrics.diameter)
+                    .callGlassCircle(active: isActive)
+                    .overlay(alignment: .topTrailing) {
+                        if hasNotificationDot {
+                            Circle()
+                                .fill(.green)
+                                .frame(width: 11, height: 11)
+                                .overlay(Circle().stroke(.black.opacity(0.45), lineWidth: 1.5))
+                                .offset(x: -4, y: 4)
+                        }
                     }
-                }
-                .background(
-                    Circle()
-                        .fill(isActive ? Color.white : Color.white.opacity(isEnabled ? 0.15 : 0.08))
-                )
-
                 Text(title)
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(.white.opacity(isEnabled ? 0.90 : 0.38))
+                    .font(.footnote)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                    .frame(width: size + 16)
+                    .minimumScaleFactor(0.7)
+                    .padding(.horizontal, 2)
             }
+            .frame(width: metrics.columnWidth)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(InCallGridPressStyle())
+        .buttonStyle(.plain)
         .disabled(!isEnabled)
-    }
-}
-
-private struct InCallGridPressStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.93 : 1.0)
-            .opacity(configuration.isPressed ? 0.84 : 1.0)
-            .animation(
-                configuration.isPressed
-                    ? .easeOut(duration: 0.05)
-                    : .easeOut(duration: 0.20),
-                value: configuration.isPressed
-            )
-    }
-}
-
-private struct InCallGlassCircleStyle: ButtonStyle {
-    let isActive: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .background(
-                Circle()
-                    .fill(
-                        isActive
-                            ? Color.white
-                            : Color.white.opacity(configuration.isPressed ? 0.34 : 0.15)
-                    )
-            )
-            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
-            .animation(
-                configuration.isPressed
-                    ? .easeOut(duration: 0.04)
-                    : .easeOut(duration: 0.22),
-                value: configuration.isPressed
-            )
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 }
 
 private struct InCallActionCircleStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let fillColor: Color
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .background(
-                Circle()
-                    .fill(fillColor)
-                    .overlay(
-                        Circle()
-                            .fill(Color.black.opacity(configuration.isPressed ? 0.22 : 0.0))
-                    )
-                    .shadow(color: fillColor.opacity(0.32), radius: 10, y: 4)
-            )
-            .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
-            .animation(
-                configuration.isPressed
-                    ? .easeOut(duration: 0.05)
-                    : .spring(response: 0.25, dampingFraction: 0.78),
-                value: configuration.isPressed
-            )
+            .background(fillColor, in: Circle())
+            .opacity(configuration.isPressed ? 0.78 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.92 : 1)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: configuration.isPressed)
     }
 }

@@ -100,11 +100,17 @@ struct SIMSlotBadge: View {
 
 public struct DualSimDialerView: View {
     @Bindable var state: BridgeAppState
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .largeTitle) private var numberSize: CGFloat = 40
     @State private var dialedNumber: String = ""
     @State private var showHistorySheet = false
     @State private var showContactPicker = false
+    @State private var qualityCall: CallLogEntryWire?
+    @State private var historyQualityCall: CallLogEntryWire?
     @State private var suppressedZeroTap = false
-    @State private var backspaceTimer: Timer?
     @AppStorage("aircall_last_viewed_call_history_ms") private var lastViewedCallHistoryMs: Double = 0
 
     private let keypadRows: [[(digit: String, sub: String)]] = [
@@ -137,130 +143,217 @@ public struct DualSimDialerView: View {
         lastViewedCallHistoryMs = Double(max(nowMs, maxLogMs))
     }
 
+    // In a compact landscape split, the system can hide the secondary pane.
+    // Always keep the keypad visible there, with recents available as a sheet.
+    private var showsInlineHistory: Bool {
+        horizontalSizeClass == .regular && verticalSizeClass != .compact
+    }
+
     public var body: some View {
         NavigationStack {
-            GeometryReader { geo in
-                let keySize = min(88.0, max(75.0, floor((geo.size.width - 92.0) / 3.0)))
-                let colSpacing = min(28.0, max(18.0, floor((geo.size.width - keySize * 3.0) / 4.1)))
-                let rowSpacing = min(17.0, max(11.0, floor(geo.size.height * 0.021)))
-
-                VStack(spacing: 0) {
-                    compactSimAndGatewayBar
-                        .padding(.top, 4)
-
-                    Spacer(minLength: 10)
-
-                    numberDisplayHeader
-                        .padding(.horizontal, 24)
-
-                    Spacer(minLength: 14)
-
-                    // Native 4x3 Numeric Keypad Grid
-                    VStack(spacing: rowSpacing) {
-                        ForEach(0..<keypadRows.count, id: \.self) { rowIdx in
-                            HStack(spacing: colSpacing) {
-                                ForEach(keypadRows[rowIdx], id: \.digit) { item in
-                                    keypadButton(item: item, size: keySize)
-                                }
-                            }
-                        }
-
-                        // Native 3-Column Bottom Action Row (aligned strictly under *, 0, #)
-                        HStack(spacing: colSpacing) {
-                            leadingUtilityButton(size: keySize)
-                            nativeCallButton(size: keySize)
-                            trailingBackspaceButton(size: keySize)
-                        }
-                        .padding(.top, 2)
-                    }
-
-                    Spacer(minLength: 16)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .navigationTitle("拨号键盘")
-            .navigationBarTitleDisplayMode(.inline)
-            .onAppear {
-                DialerFeedbackEngine.shared.prepareAll()
-            }
-            .onDisappear {
-                stopBackspaceTimer()
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 16) {
+            dialerLayout
+                .navigationTitle("拨号键盘")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             DialerFeedbackEngine.shared.playSelectionTick()
                             showContactPicker = true
                         } label: {
-                            Image(systemName: "person.crop.circle.badge.plus")
+                            Label("通讯录选号", systemImage: "person.crop.circle.badge.plus")
                         }
-                        .accessibilityLabel("通讯录选号")
+                    }
+                    if !showsInlineHistory {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            historyButton
+                        }
+                    }
+                }
+        }
+        .onAppear { DialerFeedbackEngine.shared.prepareAll() }
+        .sheet(isPresented: $showContactPicker) {
+            SystemContactPhonePicker { pickedNumber in
+                let cleaned = pickedNumber.filter { $0.isNumber || $0 == "+" || $0 == "*" || $0 == "#" }
+                if !cleaned.isEmpty {
+                    DialerFeedbackEngine.shared.playSelectionTick()
+                    dialedNumber = cleaned
+                }
+            }
+        }
+        .sheet(item: $qualityCall) { item in
+            CallQualityView(state: state, callID: item.call_id, live: false)
+        }
+        .sheet(isPresented: $showHistorySheet) {
+            NavigationStack {
+                historyList(quality: $historyQualityCall)
+                    .navigationTitle("最近通话")
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showHistorySheet = false }
+                        }
+                    }
+            }
+            .sheet(item: $historyQualityCall) { item in
+                CallQualityView(state: state, callID: item.call_id, live: false)
+            }
+        }
+    }
 
-                        Button {
-                            DialerFeedbackEngine.shared.playSelectionTick()
-                            markCallHistoryViewedNow()
-                            showHistorySheet = true
-                        } label: {
-                            ZStack(alignment: .topTrailing) {
-                                Image(systemName: "clock.arrow.circlepath")
-                                if unreadMissedCallCount > 0 {
-                                    Circle()
-                                        .fill(Color.red)
-                                        .frame(width: 7, height: 7)
-                                        .offset(x: 3, y: -2)
-                                }
-                            }
-                        }
-                        .accessibilityLabel("最近通话")
-                    }
+    private var historyButton: some View {
+        let missedCalls = unreadMissedCallCount
+        return Button {
+            DialerFeedbackEngine.shared.playSelectionTick()
+            showHistorySheet = true
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "clock.arrow.circlepath")
+                if missedCalls > 0 {
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 7, height: 7)
+                        .offset(x: 3, y: -2)
                 }
             }
-            .sheet(isPresented: $showContactPicker) {
-                SystemContactPhonePicker { pickedNumber in
-                    let cleaned = pickedNumber.filter { $0.isNumber || $0 == "+" || $0 == "*" || $0 == "#" }
-                    if !cleaned.isEmpty {
-                        DialerFeedbackEngine.shared.playSelectionTick()
-                        dialedNumber = cleaned
-                    }
+        }
+        .accessibilityLabel("最近通话")
+        .accessibilityValue(missedCalls > 0 ? "\(missedCalls) 个未接来电" : "")
+    }
+
+    @ViewBuilder private var dialerLayout: some View {
+        if showsInlineHistory {
+            #if compiler(>=6.4) && !AIRCALL_SDK_27_0
+            if #available(iOS 27.1, *) {
+                ArrangementView {
+                    inlineHistory
+                        .splitArrangementLayoutRatio(idealVertical: 0.42)
+                } secondary: {
+                    dialPad
                 }
+                .arrangementViewStyle(.split)
+            } else {
+                sideBySideLayout
             }
-            .sheet(isPresented: $showHistorySheet) {
-                CallHistorySheetView(
-                    state: state,
-                    onSelect: { selectedNumber, subId in
-                        DialerFeedbackEngine.shared.playSelectionTick()
-                        dialedNumber = selectedNumber
-                        if let subId {
-                            state.selectedDialSubID = subId
-                        }
-                        showHistorySheet = false
-                    },
-                    onOpenSms: { selectedNumber, subID in
-                        showHistorySheet = false
-                        state.openSMS(to: selectedNumber, subID: subID)
+            #else
+            sideBySideLayout
+            #endif
+        } else {
+            dialPad
+        }
+    }
+
+    private var sideBySideLayout: some View {
+        HStack(spacing: 0) {
+            inlineHistory
+            Divider()
+            dialPad
+        }
+    }
+
+    private var inlineHistory: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("最近通话")
+                .font(.title2.bold())
+                .accessibilityAddTraits(.isHeader)
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+            historyList(quality: $qualityCall)
+        }
+        .background(Color(.systemGroupedBackground))
+    }
+
+    private func historyList(quality: Binding<CallLogEntryWire?>) -> some View {
+        CallHistoryList(
+            state: state,
+            qualityCall: quality,
+            onSelect: { selectedNumber, subID in
+                DialerFeedbackEngine.shared.playSelectionTick()
+                dialedNumber = selectedNumber
+                if let subID { state.selectedDialSubID = subID }
+                showHistorySheet = false
+            },
+            onOpenSms: { selectedNumber, subID in
+                showHistorySheet = false
+                state.openSMS(to: selectedNumber, subID: subID)
+            }
+        )
+        .onAppear { markCallHistoryViewedNow() }
+    }
+
+    // A short pane (including below a horizontal fold) keeps the number
+    // and line controls beside the keys, using the pane's own safe bounds.
+    private var dialPad: some View {
+        GeometryReader { geometry in
+            let size = geometry.size
+            let grid = KeypadMetrics(size: size, accessibility: typeSize.isAccessibilitySize, simCount: state.sims.count)
+            let wide = grid.wide
+            let layout = wide ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 0))
+
+            ScrollView {
+                layout {
+                    VStack(spacing: 0) {
+                        compactSimAndGatewayBar(stacked: grid.stackSIMs)
+                        Spacer(minLength: 8)
+                        numberDisplayHeader
+                            .padding(.horizontal, 12)
+                        if grid.actionsByNumber { keypadActions(grid) }
+                        if !wide { Spacer(minLength: 8) }
                     }
-                )
-                .onAppear {
-                    markCallHistoryViewedNow()
+                    .frame(width: wide ? grid.headerWidth : nil)
+                    .fixedSize(horizontal: false, vertical: wide)
+                    keypad(grid)
+                        .frame(maxWidth: .infinity)
+                    if !wide { Spacer(minLength: 4) }
+                }
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, minHeight: size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .onDisappear { suppressedZeroTap = false }
+            .transaction { transaction in
+                if reduceMotion {
+                    transaction.animation = nil
+                    transaction.disablesAnimations = true
                 }
             }
         }
     }
 
-    // MARK: - Top Dual-SIM & Live Gateway Capsule
+    private func keypad(_ grid: KeypadMetrics) -> some View {
+        VStack(spacing: grid.rowSpacing) {
+            ForEach(keypadRows.indices, id: \.self) { row in
+                HStack(spacing: grid.columnSpacing) {
+                    ForEach(keypadRows[row], id: \.digit) { item in
+                        keypadButton(item: item, size: grid.keySize)
+                    }
+                }
+            }
+            if !grid.actionsByNumber { keypadActions(grid) }
+        }
+    }
 
-    private var compactSimAndGatewayBar: some View {
-        VStack(spacing: 8) {
+    private func keypadActions(_ grid: KeypadMetrics) -> some View {
+        HStack(spacing: grid.columnSpacing) {
+            leadingUtilityButton(size: grid.keySize)
+            nativeCallButton(size: grid.keySize)
+            trailingBackspaceButton(size: grid.keySize)
+        }
+    }
+
+    // MARK: - SIM selection and gateway status
+
+    private func compactSimAndGatewayBar(stacked: Bool) -> some View {
+        let layout = stacked ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
+        return VStack(spacing: 8) {
             HStack(spacing: 6) {
                 Circle()
                     .fill(state.serverConnected && state.androidOnline ? Color.green : Color.orange)
                     .frame(width: 7, height: 7)
                 Text(state.serverConnected && state.androidOnline
                      ? "\(state.gatewayModel) 在线"
-                     : (state.serverConnected ? "等待网关上线" : "正在连接服务器..."))
+                     : (state.serverConnected ? "等待网关上线" : "正在连接服务器…"))
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
+                    .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
                 if state.serverConnected, let rtt = state.signalingRttMs {
                     Text("· \(rtt)ms")
                         .font(.caption2.monospacedDigit())
@@ -268,7 +361,7 @@ public struct DualSimDialerView: View {
                 }
             }
 
-            HStack(spacing: 6) {
+            layout {
                 if state.sims.isEmpty {
                     ForEach([Int32(1), Int32(2)], id: \.self) { fallbackSub in
                         compactSimPill(
@@ -306,9 +399,9 @@ public struct DualSimDialerView: View {
                 }
             }
             .padding(4)
-            .background(Color(.secondarySystemBackground), in: Capsule())
-            .padding(.horizontal, 14)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 26))
         }
+        .padding(.horizontal, 12)
     }
 
     private func compactSimPill(
@@ -329,11 +422,11 @@ public struct DualSimDialerView: View {
 
                 SIMSignalIndicator(signal: signal)
                     .font(.caption.weight(.medium))
-                    .frame(width: 18)
+                    .frame(minWidth: 18)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .background(
                 selected ? Color.accentColor : Color.clear,
                 in: Capsule()
@@ -342,58 +435,53 @@ public struct DualSimDialerView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     // MARK: - Native Number Display & Contact Live Match
 
     private var numberDisplayHeader: some View {
-        VStack(spacing: 6) {
-            ZStack {
-                if dialedNumber.isEmpty {
-                    Text(" ")
-                        .font(.system(size: 40, weight: .regular))
-                } else {
-                    Text(Self.formatDialedDisplay(dialedNumber))
-                        .font(.system(size: 40, weight: .regular, design: .default))
-                        .monospacedDigit()
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.52)
-                        .contentTransition(.numericText())
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 48)
-            .contentShape(Rectangle())
-            .contextMenu {
-                Button {
-                    if let clip = UIPasteboard.general.string {
-                        let filtered = clip.filter { $0.isNumber || $0 == "+" || $0 == "*" || $0 == "#" }
-                        if !filtered.isEmpty {
+        VStack(spacing: 2) {
+            Text(dialedNumber.isEmpty ? " " : Self.formatDialedDisplay(dialedNumber))
+                .font(.system(size: min(numberSize, 54)))
+                .monospacedDigit()
+                .lineLimit(1)
+                .truncationMode(.head)
+                .minimumScaleFactor(0.4)
+                .contentTransition(.numericText())
+                .accessibilityLabel(dialedNumber.isEmpty ? "输入号码" : dialedNumber)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 48)
+                .contentShape(Rectangle())
+                .contextMenu {
+                    Button {
+                        if let clip = UIPasteboard.general.string {
+                            let filtered = clip.filter { $0.isNumber || $0 == "+" || $0 == "*" || $0 == "#" }
+                            if !filtered.isEmpty {
+                                DialerFeedbackEngine.shared.playSelectionTick()
+                                dialedNumber = filtered
+                            }
+                        }
+                    } label: {
+                        Label("粘贴号码", systemImage: "doc.on.clipboard")
+                    }
+                    if !dialedNumber.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = dialedNumber
                             DialerFeedbackEngine.shared.playSelectionTick()
-                            dialedNumber = filtered
+                        } label: {
+                            Label("拷贝号码", systemImage: "doc.on.doc")
+                        }
+                        Button(role: .destructive) {
+                            DialerFeedbackEngine.shared.playBackspaceTick()
+                            dialedNumber.removeAll()
+                        } label: {
+                            Label("清空输入", systemImage: "trash")
                         }
                     }
-                } label: {
-                    Label("粘贴号码", systemImage: "doc.on.clipboard")
                 }
-                if !dialedNumber.isEmpty {
-                    Button {
-                        UIPasteboard.general.string = dialedNumber
-                        DialerFeedbackEngine.shared.playSelectionTick()
-                    } label: {
-                        Label("拷贝号码", systemImage: "doc.on.doc")
-                    }
-                    Button(role: .destructive) {
-                        DialerFeedbackEngine.shared.playBackspaceTick()
-                        dialedNumber.removeAll()
-                    } label: {
-                        Label("清空输入", systemImage: "trash")
-                    }
-                }
-            }
 
-            // Subtitle slot: Exact Contact Name -> Prefix Contact Suggestion -> Recent Call Suggestion -> Add/Paste hint
+            // Reserve the suggestion row so typing never moves the keys.
             Group {
                 if !dialedNumber.isEmpty, let exactName = state.displayName(for: dialedNumber) {
                     HStack(spacing: 5) {
@@ -401,6 +489,7 @@ public struct DualSimDialerView: View {
                             .font(.caption)
                         Text(exactName)
                             .font(.subheadline.weight(.medium))
+                            .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                     }
                     .foregroundStyle(.blue)
                 } else if !dialedNumber.isEmpty, let suggestion = suggestedMatch(for: dialedNumber) {
@@ -413,12 +502,15 @@ public struct DualSimDialerView: View {
                                 .font(.caption2)
                             Text("\(suggestion.name) · \(Self.formatDialedDisplay(suggestion.number))")
                                 .font(.caption.weight(.medium))
-                                .lineLimit(1)
+                                .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+                                .truncationMode(.middle)
                         }
                         .foregroundStyle(.blue)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 3)
                         .background(Color.blue.opacity(0.1), in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 } else {
@@ -426,7 +518,7 @@ public struct DualSimDialerView: View {
                         .font(.subheadline)
                 }
             }
-            .frame(height: 24)
+            .frame(minHeight: 44)
         }
     }
 
@@ -449,7 +541,8 @@ public struct DualSimDialerView: View {
     // MARK: - Native Circular Keypad Buttons
 
     private func keypadButton(item: (digit: String, sub: String), size: CGFloat) -> some View {
-        Button {
+        let digitSize = min(37, size * 0.47)
+        return Button {
             if item.digit == "0" && suppressedZeroTap {
                 suppressedZeroTap = false
                 return
@@ -460,18 +553,18 @@ public struct DualSimDialerView: View {
             VStack(spacing: item.digit == "*" || item.digit == "#" ? 0 : -1) {
                 if item.digit == "*" {
                     Text("∗")
-                        .font(.system(size: 38, weight: .regular))
+                        .font(.system(size: digitSize + 1))
                         .offset(y: 2)
                 } else if item.digit == "#" {
                     Text("#")
-                        .font(.system(size: 31, weight: .regular))
+                        .font(.system(size: digitSize * 0.85))
                 } else {
                     Text(item.digit)
-                        .font(.system(size: 37, weight: .regular))
+                        .font(.system(size: digitSize))
                     // Keep uniform vertical baseline across row 1 ("1" has no letters while "2"/"3" do)
                     Text(item.sub.isEmpty ? " " : item.sub)
-                        .font(.system(size: 10.5, weight: .bold))
-                        .tracking(2.0)
+                        .font(.system(size: min(10.5, size * 0.185), weight: .bold))
+                        .tracking(size < 60 ? 0.8 : 2)
                         .foregroundStyle(.primary.opacity(0.68))
                 }
             }
@@ -479,6 +572,9 @@ public struct DualSimDialerView: View {
             .contentShape(Circle())
         }
         .buttonStyle(NativeKeypadCircleStyle())
+        .accessibilityLabel(item.digit)
+        .accessibilityIdentifier("dialer.key.\(item.digit)")
+        .accessibilityHint(item.digit == "0" ? "按住输入加号" : "")
         .simultaneousGesture(
             LongPressGesture(minimumDuration: 0.42).onEnded { _ in
                 if item.digit == "0" {
@@ -556,7 +652,7 @@ public struct DualSimDialerView: View {
             state.placeCall(to: target, subID: state.selectedDialSubID)
         } label: {
             Image(systemName: "phone.fill")
-                .font(.system(size: 32, weight: .medium))
+                .font(.system(size: min(32, size * 0.45), weight: .medium))
                 .foregroundStyle(.white)
                 .frame(width: size, height: size)
                 .contentShape(Circle())
@@ -570,7 +666,7 @@ public struct DualSimDialerView: View {
             if !dialedNumber.isEmpty {
                 Button {
                     guard !dialedNumber.isEmpty else { return }
-                    DialerFeedbackEngine.shared.playBackspaceTick(isRepeat: false)
+                    DialerFeedbackEngine.shared.playBackspaceTick()
                     _ = dialedNumber.popLast()
                 } label: {
                     Image(systemName: "delete.left.fill")
@@ -580,18 +676,9 @@ public struct DualSimDialerView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(NativeSubtleActionStyle())
-                .simultaneousGesture(
-                    LongPressGesture(minimumDuration: 0.38)
-                        .onEnded { _ in
-                            startContinuousBackspace()
-                        }
-                )
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 0)
-                        .onEnded { _ in
-                            stopBackspaceTimer()
-                        }
-                )
+                .accessibilityLabel("删除上一位")
+                .accessibilityHint("按住连续删除")
+                .buttonRepeatBehavior(.enabled)
                 .transition(.scale.combined(with: .opacity))
             } else {
                 Color.clear
@@ -599,28 +686,6 @@ public struct DualSimDialerView: View {
             }
         }
         .animation(.easeInOut(duration: 0.14), value: dialedNumber.isEmpty)
-    }
-
-    private func startContinuousBackspace() {
-        stopBackspaceTimer()
-        guard !dialedNumber.isEmpty else { return }
-        DialerFeedbackEngine.shared.playBackspaceTick(isRepeat: true)
-        _ = dialedNumber.popLast()
-        backspaceTimer = Timer.scheduledTimer(withTimeInterval: 0.085, repeats: true) { _ in
-            Task { @MainActor in
-                if dialedNumber.isEmpty {
-                    stopBackspaceTimer()
-                } else {
-                    DialerFeedbackEngine.shared.playBackspaceTick(isRepeat: true)
-                    _ = dialedNumber.popLast()
-                }
-            }
-        }
-    }
-
-    private func stopBackspaceTimer() {
-        backspaceTimer?.invalidate()
-        backspaceTimer = nil
     }
 
     // MARK: - Smart Native Phone Number Formatting
@@ -695,7 +760,21 @@ private struct NativeKeypadCircleStyle: ButtonStyle {
 }
 
 private struct NativeGreenCallCircleStyle: ButtonStyle {
+    @ViewBuilder
     func makeBody(configuration: Configuration) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            configuration.label
+                .glassEffect(.regular.tint(.green).interactive(), in: Circle())
+        } else {
+            classicButton(configuration)
+        }
+        #else
+        classicButton(configuration)
+        #endif
+    }
+
+    private func classicButton(_ configuration: Configuration) -> some View {
         configuration.label
             .background(
                 Circle()
@@ -746,73 +825,87 @@ struct SIMSignalIndicator: View {
 
 // MARK: - Recent Calls & Contact Picker Sheets
 
-private struct CallHistorySheetView: View {
-    @State private var qualityCall: CallLogEntryWire?
+private struct CallHistoryList: View {
     let state: BridgeAppState
+    @Binding var qualityCall: CallLogEntryWire?
     let onSelect: (String, Int32?) -> Void
     let onOpenSms: (String, Int32?) -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        NavigationStack {
-            List {
-                if state.recentCalls.isEmpty {
-                    ContentUnavailableView("暂无通话记录", systemImage: "phone.badge.clock")
-                } else {
-                    ForEach(state.recentCalls) { item in
-                        HStack(spacing: 12) {
-                            Button {
-                                guard let number = item.callableNumber else { return }
-                                onSelect(number, item.sub_id)
+        GeometryReader { geometry in
+            List(state.recentCalls) { item in
+                HStack(spacing: 4) {
+                    Button {
+                        guard let number = item.callableNumber else { return }
+                        onSelect(number, item.sub_id)
+                    } label: {
+                        CallRecordLabel(state: state, item: item)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(item.callableNumber == nil)
+                    .accessibilityHint("在拨号键盘中填入号码")
+
+                    if geometry.size.width < 380 || typeSize > .large {
+                        if item.callableNumber != nil || !item.isIntercepted {
+                            Menu {
+                                actions(for: item)
                             } label: {
-                                CallRecordLabel(state: state, item: item)
+                                Image(systemName: "ellipsis.circle")
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
-                            .disabled(item.callableNumber == nil)
-
-                            if !item.isIntercepted {
-                                Button { qualityCall = item } label: {
-                                    Image(systemName: "chart.xyaxis.line")
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(.blue)
-                                        .frame(width: 34, height: 44)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("通话质量")
-                            }
-
-                            if let num = item.callableNumber {
-                                Button {
-                                    onOpenSms(num, item.sub_id)
-                                } label: {
-                                    Image(systemName: "message.circle.fill")
-                                        .font(.title3)
-                                        .foregroundStyle(.blue)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("发送短信")
-                            }
+                            .accessibilityLabel("更多通话操作")
                         }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            if let num = item.callableNumber {
-                                Button(role: .destructive) {
-                                    state.addToBlacklist(num)
-                                } label: {
-                                    Label("拉黑", systemImage: "hand.raised.slash.fill")
-                                }
-                                Button {
-                                    state.addToWhitelist(num)
-                                } label: {
-                                    Label("加入白名单", systemImage: "checkmark.shield.fill")
-                                }
-                                .tint(.green)
-                            }
+                    } else {
+                        actions(for: item)
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                    }
+                }
+                .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                    if let number = item.callableNumber {
+                        Button { onOpenSms(number, item.sub_id) } label: {
+                            Label("发送短信", systemImage: "message.fill")
                         }
+                        .tint(.green)
+                    }
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    if let number = item.callableNumber {
+                        Button(role: .destructive) { state.addToBlacklist(number) } label: {
+                            Label("拉黑", systemImage: "hand.raised.slash.fill")
+                        }
+                        Button { state.addToWhitelist(number) } label: {
+                            Label("加入白名单", systemImage: "checkmark.shield.fill")
+                        }
+                        .tint(.green)
                     }
                 }
             }
-            .navigationTitle("最近通话")
-            .sheet(item: $qualityCall) { item in
-                CallQualityView(state: state, callID: item.call_id, live: false)
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .overlay {
+                if state.recentCalls.isEmpty {
+                    ContentUnavailableView("暂无通话记录", systemImage: "phone.badge.clock")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func actions(for item: CallLogEntryWire) -> some View {
+        if !item.isIntercepted {
+            Button { qualityCall = item } label: {
+                Label("通话质量", systemImage: "chart.xyaxis.line")
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+        }
+        if let number = item.callableNumber {
+            Button { onOpenSms(number, item.sub_id) } label: {
+                Label("发送短信", systemImage: "message.circle.fill")
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
         }
     }

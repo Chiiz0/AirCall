@@ -100,6 +100,8 @@ flowchart LR
 - **Self-Hosted Threat Intelligence**: Aggregates OEM spam marks (`OEM_CLOUD_MARK`), periodic remote TXT/JSON blocklist feeds, and optional custom HTTP lookup webhooks (`< 250 ms` budget).
 
 ### 5. Native iOS Client (`ios/`, `iOS 17.4+`)
+- **iPhone Duo** keeps conversations, call screening and gateway details beside their lists when space permits. The dialer and in-call controls adapt to the fold. Build with the [iOS 27.1 SDK or later](https://developer.apple.com/iphone-duo/prepare/) for full display support.
+- **ProMotion** lets the system vary refresh rates during scrolling and transitions. The app keeps the call timer on a one-second schedule.
 - **Global & China `CH/A` Call UI**: Unified adapter supporting both `CallKit` (`CXProvider`) and China-compliant `LiveCommunicationKit` (`ConversationManager`), complete with call hold, mute, speaker/Bluetooth routing, and local contact resolution.
 - **In-Call 1-Tap OTP Auto-DTMF**: Native Phone-style frosted-glass call overlay detects fresh verification codes received within the last 10 minutes and transmits them as sequential DTMF tones in one tap.
 - **Lock-Screen E2EE SMS & OTP Extraction**: `NotificationServiceExt` decrypts `AES-256-GCM` SMS notifications locally in the App Group, persists to SQLite WAL, and extracts 4–8 digit OTP codes for lock-screen copy and per-SIM quick reply.

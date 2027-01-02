@@ -37,6 +37,7 @@
 		BB55C0DE0000000000000206 /* ShieldCloudView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000106; };
 		BB55C0DE0000000000000207 /* ShieldRuleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000107; };
 		BB55C0DE0000000000000208 /* CallRecordLabel.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000108; };
+		BB55C0DE0000000000000209 /* PhoneLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000109; };
 		9527C03327569929DA1D559A /* SmsConversationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C2A39BFBA89E7509E7FA1BB; };
 		66EB470AAC0CC6AE0D53FA98 /* GatewayStatusView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6DA1CF5DF748CC971A67C00; };
 		D4C3B2A10011223344556677 /* CallShieldView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5D4C3B20011223344556688; };
@@ -120,6 +121,7 @@
 		BB55C0DE0000000000000106 /* ShieldCloudView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ShieldCloudView.swift"; path = "CellBridgeApp/UI/ShieldCloudView.swift"; sourceTree = "<group>"; };
 		BB55C0DE0000000000000107 /* ShieldRuleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ShieldRuleView.swift"; path = "CellBridgeApp/UI/ShieldRuleView.swift"; sourceTree = "<group>"; };
 		BB55C0DE0000000000000108 /* CallRecordLabel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CallRecordLabel.swift"; path = "CellBridgeApp/UI/CallRecordLabel.swift"; sourceTree = "<group>"; };
+		BB55C0DE0000000000000109 /* PhoneLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PhoneLayout.swift"; path = "CellBridgeApp/Shared/PhoneLayout.swift"; sourceTree = "<group>"; };
 		5C2A39BFBA89E7509E7FA1BB /* SmsConversationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SmsConversationsView.swift"; path = "CellBridgeApp/UI/SmsConversationsView.swift"; sourceTree = "<group>"; };
 		5AF28E5BDDB050E05EF4934B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "Info.plist"; path = "NotificationServiceExt/Info.plist"; sourceTree = "<group>"; };
 		AA11BB22CC33DD44EE550004 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "PrivacyInfo.xcprivacy"; path = "NotificationServiceExt/PrivacyInfo.xcprivacy"; sourceTree = "<group>"; };
@@ -192,6 +194,7 @@
 				BB55C0DE0000000000000106,
 				BB55C0DE0000000000000107,
 				BB55C0DE0000000000000108,
+				BB55C0DE0000000000000109,
 				5C2A39BFBA89E7509E7FA1BB,
 				5AF28E5BDDB050E05EF4934B,
 				AA11BB22CC33DD44EE550004,
@@ -353,6 +356,7 @@
 				BB55C0DE0000000000000206,
 				BB55C0DE0000000000000207,
 				BB55C0DE0000000000000208,
+				BB55C0DE0000000000000209,
 				9527C03327569929DA1D559A,
 				66EB470AAC0CC6AE0D53FA98,
 				D4C3B2A10011223344556677,
@@ -419,6 +423,8 @@
 				);
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.cellbridge.ios;
+				"SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphoneos27.0*]" = "$(inherited) AIRCALL_SDK_27_0";
+				"SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphonesimulator27.0*]" = "$(inherited) AIRCALL_SDK_27_0";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 			}; name = Debug; };
 		70A5F3AAC43D0790B57ED51A /* Release */ = {isa = XCBuildConfiguration; buildSettings = {
@@ -435,6 +441,8 @@
 				);
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.cellbridge.ios;
+				"SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphoneos27.0*]" = "$(inherited) AIRCALL_SDK_27_0";
+				"SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphonesimulator27.0*]" = "$(inherited) AIRCALL_SDK_27_0";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 			}; name = Release; };
 		3E65CD39BD3F94C3918904FE /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {
