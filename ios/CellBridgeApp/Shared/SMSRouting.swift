@@ -8,6 +8,8 @@ struct SMSLine: Identifiable, Hashable, Sendable {
 
     var slotIndex: Int32 { Int32(slot - 1) }
     var displayLabel: String { "SIM\(slot) \(carrier)" }
+
+    var pickerName: String { SimCardStatusWire.compactCarrierName(carrier) }
 }
 
 enum SMSRouting {

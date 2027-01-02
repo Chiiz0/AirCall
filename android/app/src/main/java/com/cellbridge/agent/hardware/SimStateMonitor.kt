@@ -4,6 +4,9 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Build
 import android.os.SystemClock
+import android.telephony.CarrierConfigManager
+import android.telephony.CellSignalStrengthLte
+import android.telephony.CellSignalStrengthNr
 import android.telephony.NetworkRegistrationInfo
 import android.telephony.ServiceState
 import android.telephony.SignalStrength
@@ -43,14 +46,15 @@ class SimStateMonitor(
     private val registeredImsCallbacks = ConcurrentHashMap<Int, RegistrationManager.RegistrationCallback>()
     private val imsRegisteredCache = ConcurrentHashMap<Int, Boolean>()
     private val everImsRegisteredSubIds = ConcurrentHashMap.newKeySet<Int>()
-    private val signalCacheDbm = ConcurrentHashMap<Int, Int>()
-    private val signalCacheLevel = ConcurrentHashMap<Int, Int>()
+    private val signalCache = ConcurrentHashMap<Int, SignalStrength>()
+    private val nrConfigs = ConcurrentHashMap<Int, NrConfig>()
     private val serviceStateCache = ConcurrentHashMap<Int, ServiceState>()
     @Volatile
     private var lastSignalOnlyEmitMs: Long = 0L
 
     private val subChangedListener = object : SubscriptionManager.OnSubscriptionsChangedListener() {
         override fun onSubscriptionsChanged() {
+            nrConfigs.clear()
             refreshCallbackRegistrations()
             emitCurrentSnapshot()
         }
@@ -76,6 +80,9 @@ class SimStateMonitor(
             }
         }
         registeredCallbacks.clear()
+        signalCache.clear()
+        nrConfigs.clear()
+        serviceStateCache.clear()
 
         val imsMgr = context.getSystemService(ImsManager::class.java)
         for ((subId, imsCb) in registeredImsCallbacks) {
@@ -100,6 +107,9 @@ class SimStateMonitor(
                     telephonyManager?.createForSubscriptionId(subId)?.unregisterTelephonyCallback(cb)
                 }
                 registeredCallbacks.remove(subId)
+                signalCache.remove(subId)
+                nrConfigs.remove(subId)
+                serviceStateCache.remove(subId)
             }
         }
         for ((subId, imsCb) in registeredImsCallbacks) {
@@ -163,17 +173,16 @@ class SimStateMonitor(
             val svcState = serviceStateCache[meta.subId] ?: runCatching { subTm.serviceState }.getOrNull()
             val inService = svcState?.state == ServiceState.STATE_IN_SERVICE
 
-            val sigStrength = runCatching { subTm.signalStrength }.getOrNull()
-            val dbm = signalCacheDbm[meta.subId] ?: extractDbm(sigStrength)
-            val level = signalCacheLevel[meta.subId] ?: (sigStrength?.level ?: 0)
             val netType = runCatching {
                 val dataNet = runCatching { subTm.dataNetworkType }.getOrDefault(TelephonyManager.NETWORK_TYPE_UNKNOWN)
                 val voiceNet = runCatching { subTm.voiceNetworkType }.getOrDefault(TelephonyManager.NETWORK_TYPE_UNKNOWN)
                 val regTechs = svcState?.networkRegistrationInfoList
                     ?.map { it.accessNetworkTechnology }
                     .orEmpty()
-                networkTypeLabel(resolveBestNetworkType(dataNet, voiceNet, regTechs))
-            }.getOrDefault("CELLULAR")
+                resolveBestNetworkType(dataNet, voiceNet, regTechs)
+            }.getOrDefault(TelephonyManager.NETWORK_TYPE_UNKNOWN)
+            val strength = signalCache[meta.subId] ?: runCatching { subTm.signalStrength }.getOrNull()
+            val signal = readSignal(meta.subId, strength, netType, inService)
             val volteReg = checkImsRegistered(meta.subId, inService)
             val hasCsVoiceReg = svcState?.networkRegistrationInfoList?.any { reg ->
                 reg.domain == NetworkRegistrationInfo.DOMAIN_CS && reg.isNetworkRegistered
@@ -197,10 +206,10 @@ class SimStateMonitor(
                     .setSubId(meta.subId)
                     .setCarrierName(meta.carrierName)
                     .setPhoneNumber(meta.phoneNumber)
-                    .setNetworkType(netType)
+                    .setNetworkType(networkTypeLabel(netType))
                     .setVolteRegistered(volteReg)
-                    .setSignalDbm(dbm)
-                    .setSignalLevel(level)
+                    .setSignalDbm(signal.dbm)
+                    .setSignalLevel(signal.level)
                     .setInService(inService)
                     .setIccidSuffix(meta.iccidSuffix)
                     .build()
@@ -235,32 +244,78 @@ class SimStateMonitor(
         TelephonyCallback.SignalStrengthsListener {
 
         override fun onServiceStateChanged(serviceState: ServiceState) {
-            serviceStateCache[subId] = serviceState
+            if (registeredCallbacks[subId] !== this) return
+            val previous = serviceStateCache.put(subId, serviceState)
+            if (previous?.state != serviceState.state) signalCache.remove(subId)
             emitCurrentSnapshot()
         }
 
         override fun onSignalStrengthsChanged(signalStrength: SignalStrength) {
-            val newDbm = extractDbm(signalStrength)
-            val newLevel = signalStrength.level
-            val prevLevel = signalCacheLevel.put(subId, newLevel)
-            signalCacheDbm[subId] = newDbm
+            if (registeredCallbacks[subId] !== this) return
+            val previous = signalCache.put(subId, signalStrength)
+            // A vendor threshold can be crossed without changing Android's generic level.
+            val thresholds = nrConfigs[subId]?.thresholds
+            val levelChanged = previous?.level != signalStrength.level ||
+                (thresholds != null && previous.nrLevel(thresholds) != signalStrength.nrLevel(thresholds))
 
             val now = SystemClock.elapsedRealtime()
             // Emit immediately if visible signal bar level (0..4) changed; otherwise debounce 1-2 dBm RF jitter to 15s
-            if (prevLevel == null || prevLevel != newLevel || now - lastSignalOnlyEmitMs >= SIGNAL_DEBOUNCE_INTERVAL_MS) {
+            if (levelChanged || now - lastSignalOnlyEmitMs >= SIGNAL_DEBOUNCE_INTERVAL_MS) {
                 lastSignalOnlyEmitMs = now
                 emitCurrentSnapshot()
             }
         }
     }
 
-    private fun extractDbm(ss: SignalStrength?): Int {
-        if (ss == null) return -110
-        val cellDbm = ss.cellSignalStrengths
-            .map { it.dbm }
-            .firstOrNull { it in -140..-40 }
-        return cellDbm ?: -105
+    private fun readSignal(subId: Int, strength: SignalStrength?, networkType: Int, inService: Boolean): SimSignal {
+        if (!inService || strength == null) return SimSignal.UNKNOWN
+        val level = strength.level.takeIf { it in 0..4 } ?: 0
+        if (networkType == TelephonyManager.NETWORK_TYPE_NR) {
+            val rsrp = strength.nrRsrp() ?: return SimSignal(0, level)
+            return SimSignal.fromNr(rsrp, nrThresholds(subId, rsrp, level)) ?: SimSignal(rsrp, level)
+        }
+        // The list is unordered. Don't pair an unrelated secondary radio's dBm with the primary bars.
+        val cell = strength.cellSignalStrengths.firstOrNull {
+            it.level == level && it.dbm in SimSignal.VALID_DBM &&
+                (networkType != TelephonyManager.NETWORK_TYPE_LTE || it is CellSignalStrengthLte)
+        }
+        return SimSignal(cell?.dbm ?: 0, level)
     }
+
+    private fun SignalStrength.nrRsrp(): Int? =
+        getCellSignalStrengths(CellSignalStrengthNr::class.java)
+            .firstOrNull { it.ssRsrp in SimSignal.VALID_DBM }?.ssRsrp
+
+    private fun SignalStrength.nrLevel(thresholds: IntArray): Int? =
+        nrRsrp()?.let { SimSignal.fromNr(it, thresholds)?.level }
+
+    private data class NrConfig(val loadedAt: Long, val thresholds: IntArray?)
+
+    // Cache misses too. Older devices require loading the entire carrier bundle.
+    private fun nrThresholds(subId: Int, rsrp: Int, level: Int): IntArray? {
+        val now = SystemClock.elapsedRealtime()
+        return nrConfigs.compute(subId) { _, cached ->
+            if (cached != null && now - cached.loadedAt < NR_CONFIG_TTL_MS) return@compute cached
+            val thresholds = loadNrThresholds(subId)
+            val calibrated = SimSignal.fromNr(rsrp, thresholds)
+            Log.i(TAG, "NR SS-RSRP dbm=$rsrp systemLevel=$level " +
+                "displayLevel=${calibrated?.level ?: level} oplus=${thresholds != null}")
+            NrConfig(now, thresholds)
+        }?.thresholds
+    }
+
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
+    private fun loadNrThresholds(subId: Int): IntArray? = runCatching {
+        val manager = context.getSystemService(CarrierConfigManager::class.java)
+        val config = if (Build.VERSION.SDK_INT >= 34) {
+            manager.getConfigForSubId(subId, NR_PARAMETERS, NR_THRESHOLDS_OPLUS)
+        } else {
+            manager.getConfigForSubId(subId)
+        }
+        // Combined SS-RSRP/RSRQ/SINR rules must keep the system's result.
+        SimSignal.nrThresholds(config?.getInt(NR_PARAMETERS), config?.getIntArray(NR_THRESHOLDS_OPLUS))
+    }.getOrNull()
 
     @SuppressLint("MissingPermission")
     private fun checkImsRegistered(subId: Int, inService: Boolean): Boolean {
@@ -302,6 +357,9 @@ class SimStateMonitor(
     companion object {
         private const val TAG = "SimStateMonitor"
         private const val SIGNAL_DEBOUNCE_INTERVAL_MS = 15_000L
+        private const val NR_CONFIG_TTL_MS = 60_000L
+        private const val NR_PARAMETERS = "parameters_use_for_5g_nr_signal_bar_int"
+        private const val NR_THRESHOLDS_OPLUS = "5g_nr_ssrsrp_thresholds_int_array_oplus"
 
         internal fun isSimRadioHealthy(
             inService: Boolean,

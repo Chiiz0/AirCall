@@ -254,6 +254,32 @@ public struct SimCardStatusWire: Codable, Hashable, Identifiable, Sendable {
         let carrier = (carrier_name?.isEmpty == false) ? carrier_name! : "运营商"
         return "SIM\(slot) \(carrier)"
     }
+
+    /// The gateway appends the visited network as "card (network)". Keep the
+    /// full label for history and diagnostics, but use just the card in pickers.
+    static func compactCarrierName(_ carrier: String) -> String {
+        guard let suffix = carrier.firstMatch(of: #/ \([^()]+\)$/#) else { return carrier }
+        let name = carrier[..<suffix.range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? carrier : name
+    }
+
+    enum Signal: Equatable, Sendable {
+        case noService, unknown, bars(Int)
+    }
+
+    var measuredDBm: Int32? {
+        guard in_service == true, let signal_dbm, (-160 ... -1).contains(signal_dbm) else { return nil }
+        return signal_dbm
+    }
+
+    var signal: Signal {
+        // ProtoJSON omits false and zero. A registered radio with a measured
+        // signal can legitimately report zero bars. No sample is different.
+        guard in_service == true else { return .noService }
+        guard let signal_level else { return measuredDBm == nil ? .unknown : .bars(0) }
+        guard (0...4).contains(signal_level) else { return .unknown }
+        return .bars(Int(signal_level))
+    }
 }
 
 public struct BatteryTelemetryWire: Codable, Hashable, Sendable {

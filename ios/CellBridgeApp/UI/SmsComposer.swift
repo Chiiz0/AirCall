@@ -7,6 +7,8 @@ struct SMSComposer: View {
     @FocusState.Binding var focused: Bool
     let onSent: (String, Int32) -> Void
     @State private var sendFailed = false
+    @State private var choosingLine = false
+    @ScaledMetric(relativeTo: .body) private var pickerWidth: CGFloat = 276
 
     private var lines: [SMSLine] { SMSRouting.lines(state.sims) }
     private var selected: SMSLine? { lines.first { $0.id == draft.subID } }
@@ -61,7 +63,7 @@ struct SMSComposer: View {
                     .buttonStyle(.plain)
                     .disabled(!hasText || number == nil || selected == nil)
                     .accessibilityLabel("发送短信")
-                    .accessibilityHint(selected.map { "使用 SIM 卡 \($0.slot)，\($0.carrier)" } ?? "")
+                    .accessibilityHint(selected.map { "使用 SIM 卡 \($0.slot)，\($0.pickerName)" } ?? "")
                     .accessibilityIdentifier("sms.send")
                 }
                 .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 22))
@@ -75,6 +77,7 @@ struct SMSComposer: View {
         .padding(.vertical, 6)
         .background(.bar)
         .onChange(of: lines, initial: true) {
+            if lines.isEmpty { choosingLine = false }
             if draft.subID == nil, !lines.isEmpty {
                 draft.subID = lines.first(where: { $0.id == state.selectedDialSubID })?.id ?? lines.first?.id
             }
@@ -87,18 +90,8 @@ struct SMSComposer: View {
     }
 
     private var lineMenu: some View {
-        Menu {
-            Picker("发送号码", selection: $draft.subID) {
-                if selected == nil {
-                    Text("请选择 SIM 卡").tag(draft.subID).disabled(true)
-                }
-                ForEach(lines) { line in
-                    let suffix = line.phoneNumber.map { "\n\($0)" } ?? ""
-                    Label("\(line.carrier)\(suffix)", systemImage: "\(line.slot).square.fill")
-                        .tag(Optional(line.id))
-                }
-            }
-            .pickerStyle(.inline)
+        Button {
+            choosingLine = true
         } label: {
             HStack(spacing: 5) {
                 if let selected {
@@ -115,12 +108,63 @@ struct SMSComposer: View {
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
-        .menuOrder(.fixed)
+        .buttonStyle(.plain)
         .disabled(lines.isEmpty)
         .accessibilityLabel("选择发送卡")
-        .accessibilityValue(selected.map { "SIM 卡 \($0.slot)，\($0.carrier)" } ?? "未选择")
+        .accessibilityValue(selected.map { "SIM 卡 \($0.slot)，\($0.pickerName)" } ?? "未选择")
         .accessibilityIdentifier("sms.line")
         .sensoryFeedback(.selection, trigger: draft.subID)
+        .popover(isPresented: $choosingLine, arrowEdge: .bottom) {
+            VStack(spacing: 0) {
+                ForEach(lines) { line in
+                    if line.id != lines.first?.id { Divider().padding(.leading, 54) }
+                    lineOption(line)
+                }
+            }
+            .frame(idealWidth: min(max(pickerWidth, 276), 328), maxWidth: 328)
+            .padding(.vertical, 6)
+            .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private func lineOption(_ line: SMSLine) -> some View {
+        let active = line.id == draft.subID
+        return Button {
+            draft.subID = line.id
+            choosingLine = false
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "\(line.slot).square.fill")
+                    .font(.title2)
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .foregroundStyle(active ? Color.accentColor : Color.secondary)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(line.pickerName)
+                        .font(.body.weight(.medium))
+                    Text(line.phoneNumber ?? "号码未知")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .truncationMode(.middle)
+                }
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "checkmark")
+                    .font(.body.bold())
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 20)
+                    .opacity(active ? 1 : 0)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 11)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("SIM 卡 \(line.slot)，\(line.pickerName)")
+        .accessibilityValue(line.phoneNumber ?? "号码未知")
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityIdentifier("sms.line.\(line.slot)")
     }
 }
 

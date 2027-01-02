@@ -274,7 +274,7 @@ public struct DualSimDialerView: View {
                         compactSimPill(
                             slotNumber: Int(fallbackSub),
                             carrierTitle: "待同步",
-                            signalLevel: 0,
+                            signal: .unknown,
                             selected: state.selectedDialSubID == fallbackSub
                         ) {
                             guard state.selectedDialSubID != fallbackSub else { return }
@@ -292,8 +292,8 @@ public struct DualSimDialerView: View {
                         } ?? "卡\(slotNum)"
                         compactSimPill(
                             slotNumber: slotNum,
-                            carrierTitle: carrierOnly,
-                            signalLevel: Int(sim.signal_level ?? 4),
+                            carrierTitle: SimCardStatusWire.compactCarrierName(carrierOnly),
+                            signal: sim.signal,
                             selected: state.selectedDialSubID == sim.sub_id
                         ) {
                             guard state.selectedDialSubID != sim.sub_id else { return }
@@ -314,7 +314,7 @@ public struct DualSimDialerView: View {
     private func compactSimPill(
         slotNumber: Int,
         carrierTitle: String,
-        signalLevel: Int,
+        signal: SimCardStatusWire.Signal,
         selected: Bool,
         onTap: @escaping () -> Void
     ) -> some View {
@@ -327,7 +327,9 @@ public struct DualSimDialerView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.76)
 
-                SignalBarsMiniView(level: signalLevel, tint: selected ? .white : .secondary)
+                SIMSignalIndicator(signal: signal)
+                    .font(.caption.weight(.medium))
+                    .frame(width: 18)
             }
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 10)
@@ -726,19 +728,19 @@ private struct NativeSubtleActionStyle: ButtonStyle {
     }
 }
 
-private struct SignalBarsMiniView: View {
-    let level: Int
-    let tint: Color
+struct SIMSignalIndicator: View {
+    let signal: SimCardStatusWire.Signal
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 1.5) {
-            ForEach(1...4, id: \.self) { bar in
-                RoundedRectangle(cornerRadius: 0.8)
-                    .fill(bar <= max(1, level) ? tint : tint.opacity(0.28))
-                    .frame(width: 2.2, height: CGFloat(3 + bar * 2))
-            }
+        switch signal {
+        case .bars(let level):
+            Image(systemName: "cellularbars", variableValue: Double(level) / 4)
+                .accessibilityLabel("信号 \(level) 格")
+        case .unknown:
+            Image(systemName: "minus").accessibilityLabel("信号未知")
+        case .noService:
+            Image(systemName: "antenna.radiowaves.left.and.right.slash").accessibilityLabel("无服务")
         }
-        .frame(height: 11)
     }
 }
 

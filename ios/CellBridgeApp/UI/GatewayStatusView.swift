@@ -96,7 +96,8 @@ struct GatewayStatusView: View {
         let slot = (sim.slot_index ?? 0) + 1
         let carrier = sim.carrier_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let number = sim.phone_number?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let network = sim.in_service == false ? "无服务" : sim.network_type ?? "—"
+        let signal = sim.signal
+        let network = signal == .noService ? "无服务" : sim.network_type ?? "—"
         let details = [
             number.isEmpty ? sim.iccid_suffix.map { "ICCID ···\($0)" } : number,
             sim.volte_registered.map { $0 ? "VoLTE" : "VoLTE 未注册" }
@@ -120,15 +121,12 @@ struct GatewayStatusView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             VStack(alignment: typeSize.isAccessibilitySize ? .leading : .trailing, spacing: 4) {
                 HStack(spacing: 4) {
-                    if sim.in_service == true, let level = sim.signal_level, (0...4).contains(level) {
-                        Image(systemName: "cellularbars", variableValue: Double(level) / 4)
-                            .accessibilityLabel("信号 \(level) 格")
-                    }
+                    if signal != .noService { SIMSignalIndicator(signal: signal) }
                     Text(network)
                 }
                 .font(.subheadline.weight(.medium))
-                .foregroundStyle(!online ? Color.secondary : sim.in_service == false ? .orange : .primary)
-                if let dbm = sim.signal_dbm, (-160 ... -1).contains(dbm), sim.in_service != false {
+                .foregroundStyle(!online ? Color.secondary : signal == .noService ? .orange : .primary)
+                if let dbm = sim.measuredDBm {
                     Text("\(dbm) dBm").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
             }

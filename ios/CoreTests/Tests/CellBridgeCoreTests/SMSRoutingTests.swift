@@ -50,4 +50,22 @@ struct SMSRoutingTests {
         #expect(lines.map(\.slot) == [1, 2])
         #expect(SMSRouting.lines([]).isEmpty)
     }
+
+    @Test("The picker omits the gateway's network suffix without altering message or routing metadata")
+    func cardName() {
+        let card = SMSLine(id: 42, slot: 1, carrier: "RedPocket (China Mobile)", phoneNumber: "+12025550123")
+        #expect(card.pickerName == "RedPocket")
+        #expect(card.displayLabel == "SIM1 RedPocket (China Mobile)")
+        #expect(card.id == 42)
+        #expect(card.phoneNumber == "+12025550123")
+        for (raw, expected) in [
+            ("中国电信", "中国电信"),
+            ("工作卡 (私人) (China Mobile)", "工作卡 (私人)"),
+            ("(工作卡)", "(工作卡)"),
+            ("Test (unclosed", "Test (unclosed"),
+            ("工作卡 (副卡) 5G", "工作卡 (副卡) 5G")
+        ] {
+            #expect(SMSLine(id: 7, slot: 2, carrier: raw, phoneNumber: nil).pickerName == expected)
+        }
+    }
 }
