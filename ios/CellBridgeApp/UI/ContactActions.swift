@@ -211,7 +211,7 @@ private struct ContactCard: View {
         }
         .task {
             guard matches == nil else { return }
-            let found = await Self.fetch(identifiers, number: action.number)
+            let found = await ContactSnapshot(identifiers, number: action.number).matches
             guard !Task.isCancelled else { return }
             matches = found
             if found.count == 1 { selected = found.first }
@@ -221,30 +221,36 @@ private struct ContactCard: View {
         }
     }
 
-    private static func contactKeys() -> sending [any CNKeyDescriptor] {
-        [CNContactViewController.descriptorForRequiredKeys(),
-         CNContactThumbnailImageDataKey as CNKeyDescriptor]
-    }
-
     private func refreshSelection() {
         guard let id = selected?.identifier else { return }
         Task {
-            let fresh = await Self.fetch([id], number: action.number)
+            let fresh = await ContactSnapshot([id], number: action.number).matches
             guard let contact = fresh.first else { dismiss(); return }
             selected = contact
             Task.detached(priority: .userInitiated) { ContactResolver.shared.reloadIndexNow() }
         }
     }
+}
 
-    nonisolated private static func fetch(_ ids: [String], number: String) async -> sending [CNContact] {
-        guard !ids.isEmpty else { return [] }
-        // Only ContactsUI's descriptor needs the main actor. Transfer fresh keys directly to the reader.
+// CNContact.h guarantees thread safety for immutable contacts. Only store results
+// cross the actor boundary here, never mutable contacts or the store itself.
+private struct ContactSnapshot: @unchecked Sendable {
+    let matches: [CNContact]
+
+    init(_ ids: [String], number: String) async {
+        guard !ids.isEmpty else { matches = []; return }
         let keys = await Self.contactKeys()
         let predicate = CNContact.predicateForContacts(withIdentifiers: ids)
         let contacts = try? CNContactStore().unifiedContacts(matching: predicate, keysToFetch: keys)
-        return contacts?.filter { contact in
+        matches = contacts?.filter { contact in
             contact.phoneNumbers.contains { PhoneNumberDisplay.matchesForContact($0.value.stringValue, number) }
         } ?? []
+    }
+
+    @MainActor
+    private static func contactKeys() -> sending [any CNKeyDescriptor] {
+        [CNContactViewController.descriptorForRequiredKeys(),
+         CNContactThumbnailImageDataKey as CNKeyDescriptor]
     }
 }
 
