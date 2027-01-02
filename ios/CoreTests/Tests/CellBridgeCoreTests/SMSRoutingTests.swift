@@ -4,6 +4,35 @@ import Testing
 
 @Suite("SMS addressing and line selection")
 struct SMSRoutingTests {
+    @Test("SMS titles lead with the contact or the original number and omit empty fields")
+    func notificationTitles() {
+        let sender = "+86 138-0013-8000"
+        #expect(SMSRouting.notificationTitle(sender: sender, contactName: " 小杨 ", region: "上海", slotIndex: 1)
+                == "小杨 · 卡 2")
+        #expect(SMSRouting.notificationTitle(sender: sender, contactName: "  ", region: " 上海 ", slotIndex: 0)
+                == "+86 138-0013-8000 · 上海 · 卡 1")
+        #expect(SMSRouting.notificationTitle(sender: "0086 13800138000", region: "上海")
+                == "0086 13800138000 · 上海")
+        #expect(SMSRouting.notificationTitle(sender: sender, region: " ", slotIndex: -1) == sender)
+        #expect(SMSRouting.notificationTitle(sender: sender, slotIndex: .max) == sender)
+        #expect(SMSRouting.notificationTitle(sender: "Unknown", isFlash: true) == "未知发件人 · 闪信")
+        #expect(SMSRouting.notificationTitle(sender: "  ", slotIndex: 0) == "未知发件人 · 卡 1")
+        #expect(SMSRouting.notificationTitle(sender: "10086", region: "上海", slotIndex: 1, isFlash: true)
+                == "10086 · 卡 2 · 闪信")
+    }
+
+    @Test("SMS titles never turn malformed addresses into contacts or expose injected lines")
+    func notificationSenderSafety() {
+        for sender in ["Bank13800138000", "138****8000", "*123#", "ABC-12"] {
+            #expect(SMSRouting.notificationTitle(sender: sender, contactName: "小杨", region: "上海") == sender)
+        }
+        #expect(SMSRouting.notificationTitle(sender: "10086\r\n验证码 012345", slotIndex: 0) == "10086 · 卡 1")
+        #expect(SMSRouting.notificationTitle(sender: "13800138000", contactName: "👩‍💻小杨\u{2028}卡 1", slotIndex: 1)
+                == "👩‍💻小杨 · 卡 2")
+        #expect(SMSRouting.notificationTitle(sender: "13800138000", region: "\u{202E}上海\n额外内容", slotIndex: 0)
+                == "13800138000 · 上海 · 卡 1")
+    }
+
     @Test("Calls and SMS share a first choice, then restore independent defaults across launches")
     func rememberedLines() throws {
         let suite = "CellBridgeTests.\(UUID().uuidString)"

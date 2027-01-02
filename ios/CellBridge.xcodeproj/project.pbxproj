@@ -57,6 +57,7 @@
 		CB18FA91D43E8E5B71C2DA20 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8D68D730C11AC60919428AC0; };
 		AA11BB22CC33DD44EE550003 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE550004; };
 		CB1200000000000000000003 /* PhoneRegion.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1200000000000000000000; };
+		CB1200000000000000000009 /* SMSRouting.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB55C0DE0000000000000101; };
 		CB1200000000000000000006 /* PhoneRegion.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1200000000000000000000; };
 		CB1200000000000000000004 /* PhoneRegions.idx in Resources */ = {isa = PBXBuildFile; fileRef = CB1200000000000000000001; };
 		CB1200000000000000000007 /* PhoneRegions.idx in Resources */ = {isa = PBXBuildFile; fileRef = CB1200000000000000000001; };
@@ -388,6 +389,7 @@
 				F2680A21038DD3E87B033666,
 				7F29E72F684050E84309FC41,
 				2B72D3F23ED01A7C044E845C,
+				CB1200000000000000000009,
 				CB1200000000000000000006,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

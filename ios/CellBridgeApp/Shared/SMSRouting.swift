@@ -63,6 +63,39 @@ struct SIMPreferences: Codable, Equatable {
 }
 
 enum SMSRouting {
+    /// The notification body and OTP stay separate from the lock-screen title.
+    /// Pass only a confirmed, zero-based Android slot index.
+    static func notificationTitle(
+        sender: String, contactName: String? = nil, region: String? = nil,
+        slotIndex: Int32? = nil, isFlash: Bool = false
+    ) -> String {
+        // Alphanumeric service IDs and masked numbers can share digits with a
+        // contact. Keep their original spelling and avoid matching by digits.
+        let number = recipient(sender)
+        let name = number == nil ? nil : titleLine(contactName)
+        let address = titleLine(sender)
+        let fallback = address?.lowercased() == "unknown" ? nil : address
+        var parts = [name ?? fallback ?? "未知发件人"]
+        if name == nil, let number, number.filter(\.isNumber).count >= 7, let place = titleLine(region) {
+            parts.append(place)
+        }
+        if let slotIndex, (0...1).contains(slotIndex) {
+            parts.append("卡 \(slotIndex + 1)")
+        }
+        if isFlash { parts.append("闪信") }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func titleLine(_ value: String?) -> String? {
+        guard let value else { return nil }
+        // Drop injected lines and explicit text-direction changes while keeping
+        // formatting in phone numbers and emoji sequences in contact names.
+        let first = value.trimmingCharacters(in: .whitespacesAndNewlines).prefix { !$0.isNewline }
+        let safe = first.unicodeScalars.filter { !$0.properties.isBidiControl && $0.properties.generalCategory != .control }
+        let line = String(String.UnicodeScalarView(safe)).trimmingCharacters(in: .whitespaces)
+        return line.isEmpty ? nil : line
+    }
+
     /// Validate a single address before removing formatting. Filtering for digits
     /// alone can append an extension or a second pasted recipient to the number.
     static func recipient(_ raw: String) -> String? {
