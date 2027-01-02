@@ -33,6 +33,8 @@ type legDiagnostics struct {
 	iceAddErrors     atomic.Uint64
 	received         atomic.Uint64
 	firstMs, lastMs  atomic.Int64
+	maxGap           atomic.Pointer[rtpGap]
+	maxLagMs         atomic.Int64
 	readErrors       atomic.Uint64
 	writeAttempts    atomic.Uint64
 	writesBeforePair atomic.Uint64
@@ -94,13 +96,105 @@ func (s *BridgeSession) recordPair(leg Leg, pair *webrtc.ICECandidatePair) {
 
 // Only count packets read from a local WebRTC leg, never peer injections.
 // All times are monotonic offsets from the creation of this bridge session.
-func (d *mediaDiagnostics) recordRTP(from Leg) {
+func (d *mediaDiagnostics) recordRTP(from Leg, timing *rtpTiming, pkt *rtp.Packet) {
 	l := d.leg(from)
-	ms := time.Since(d.start).Milliseconds()
+	at := time.Since(d.start)
+	ms := at.Milliseconds()
 	if l.received.Add(1) == 1 {
 		l.firstMs.Store(ms)
 	}
 	l.lastMs.Store(ms)
+	timing.observe(l, at, pkt.SSRC, pkt.SequenceNumber, pkt.Timestamp)
+}
+
+// The gap is between consecutive reads on this relay, not between packets at
+// the remote decoder. Signed deltas keep duplicates and late arrivals visible.
+// LagAfter1sMs compares elapsed time and media advance from just before the
+// gap to the first in-order packet at least one second after it. -1 means no
+// comparable observation. It is neither absolute path delay nor NetEq depth.
+type rtpGap struct {
+	GapMs        int64 `json:"gap_ms"`
+	AtMs         int64 `json:"at_ms"`
+	RTPAdvanceMs int64 `json:"rtp_advance_ms"`
+	SeqAdvance   int16 `json:"seq_advance"`
+	InOrder      bool  `json:"in_order"`
+	LagAfter1sMs int64 `json:"lag_after_1s_ms"`
+	FollowupMs   int64 `json:"followup_ms,omitempty"`
+}
+
+// Only the reader goroutine holds the previous headers. Neither stream
+// identifiers nor absolute timestamps/sequence numbers enter the summary.
+type rtpMark struct {
+	at  time.Duration
+	seq uint16
+	ts  uint32
+}
+
+type rtpTiming struct {
+	started          bool
+	ssrc             uint32
+	previous, newest rtpMark
+	lag              time.Duration
+	pending          *rtpGap
+	before, after    rtpMark
+}
+
+// Opus RTP always uses a 48 kHz clock. Subtract before converting for wrap.
+func mediaDelta(ts, prev uint32) time.Duration {
+	return time.Duration(int32(ts-prev)) * time.Second / 48000
+}
+
+func (t *rtpTiming) observe(l *legDiagnostics, at time.Duration, ssrc uint32, seq uint16, ts uint32) {
+	mark := rtpMark{at, seq, ts}
+	if !t.started || t.ssrc != ssrc {
+		*t = rtpTiming{started: true, ssrc: ssrc, previous: mark, newest: mark}
+		return
+	}
+	prev := t.previous
+	t.previous = mark
+	step := mediaDelta(ts, t.newest.ts)
+	forward := int16(seq-t.newest.seq) > 0
+	inOrder := forward && step >= 0 && prev == t.newest
+	gap := (at - prev.at).Round(time.Millisecond).Milliseconds()
+	for old := l.maxGap.Load(); old == nil || gap > old.GapMs; old = l.maxGap.Load() {
+		next := &rtpGap{
+			GapMs: gap, AtMs: at.Milliseconds(),
+			RTPAdvanceMs: mediaDelta(ts, prev.ts).Round(time.Millisecond).Milliseconds(),
+			SeqAdvance:   int16(seq - prev.seq), InOrder: inOrder, LagAfter1sMs: -1,
+		}
+		if l.maxGap.CompareAndSwap(old, next) {
+			if inOrder {
+				t.pending, t.before, t.after = next, prev, mark
+			}
+			break
+		}
+	}
+	if !forward { // Do not move the media clock back for duplicates or reordering.
+		return
+	}
+	if step < 0 { // A forward sequence number with a restarted timestamp.
+		t.newest, t.lag, t.pending = mark, 0, nil
+		return
+	}
+
+	// Positive deviation from this stream's lowest transit time so far.
+	// A burst of catch-up packets consumes lag, whereas DTX advances both clocks.
+	t.lag = max(0, t.lag+at-t.newest.at-step)
+	t.newest = mark
+	lag := t.lag.Round(time.Millisecond).Milliseconds()
+	for old := l.maxLagMs.Load(); lag > old; old = l.maxLagMs.Load() {
+		if l.maxLagMs.CompareAndSwap(old, lag) {
+			break
+		}
+	}
+	if t.pending != nil && at-t.after.at >= time.Second {
+		updated := *t.pending
+		residual := at - t.before.at - mediaDelta(ts, t.before.ts)
+		updated.LagAfter1sMs = max(0, residual.Round(time.Millisecond).Milliseconds())
+		updated.FollowupMs = (at - t.after.at).Milliseconds()
+		l.maxGap.CompareAndSwap(t.pending, &updated)
+		t.pending = nil
+	}
 }
 
 // A successful WriteRTP does not imply delivery. In particular, the unused
@@ -137,6 +231,8 @@ type legSummary struct {
 	RTPReceived      uint64       `json:"rtp_received"`
 	FirstRTPMs       int64        `json:"first_rtp_ms"`
 	LastRTPMs        int64        `json:"last_rtp_ms"`
+	MaxRTPGap        rtpGap       `json:"max_rtp_gap,omitzero"`
+	MaxRTPLagMs      int64        `json:"max_rtp_lag_ms"`
 	ReadErrors       uint64       `json:"read_errors"`
 	WriteAttempts    uint64       `json:"write_attempts"`
 	WritesBeforePair uint64       `json:"writes_before_pair"`
@@ -150,6 +246,10 @@ func (l *legDiagnostics) summary() legSummary {
 		FirstRTPMs: -1, LastRTPMs: -1, ReadErrors: l.readErrors.Load(),
 		WriteAttempts: l.writeAttempts.Load(), WritesBeforePair: l.writesBeforePair.Load(),
 		WriteErrors: l.writeErrors.Load(),
+	}
+	s.MaxRTPLagMs = l.maxLagMs.Load()
+	if gap := l.maxGap.Load(); gap != nil {
+		s.MaxRTPGap = *gap
 	}
 	if pair := l.lastPair.Load(); pair != nil {
 		s.LastPair = *pair

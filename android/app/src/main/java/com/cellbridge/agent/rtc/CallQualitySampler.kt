@@ -5,12 +5,23 @@ import org.webrtc.RTCStats
 import org.webrtc.RTCStatsReport
 import kotlin.math.roundToInt
 
+/** Per-window inbound statistics for the local journal only. */
+internal data class NetEqWindow(
+    val targetMs: Int?, val minimumMs: Int?,
+    val inserted: Long?, val removed: Long?, val discarded: Long?
+)
+
 /** One instance per PeerConnection. Never serialize RTCStats, candidate IDs, addresses or SDP. */
 internal class CallQualitySampler(private val callId: String) {
     private data class Window(
         val delay: Double?, val emitted: Double?,
-        val concealed: Double?, val total: Double?
+        val concealed: Double?, val total: Double?,
+        val target: Double?, val minimum: Double?,
+        val inserted: Long?, val removed: Long?, val discarded: Long?
     )
+
+    var netEq: NetEqWindow? = null
+        private set
 
     private class StreamEpoch {
         private var id: String? = null
@@ -60,7 +71,10 @@ internal class CallQualitySampler(private val callId: String) {
         val sent = outgoing?.count("packetsSent")
         val now = Window(
             incoming?.number("jitterBufferDelay"), incoming?.number("jitterBufferEmittedCount"),
-            incoming?.number("concealedSamples"), incoming?.number("totalSamplesReceived")
+            incoming?.number("concealedSamples"), incoming?.number("totalSamplesReceived"),
+            incoming?.number("jitterBufferTargetDelay"), incoming?.number("jitterBufferMinimumDelay"),
+            incoming?.counter("insertedSamplesForDeceleration"), incoming?.counter("removedSamplesForAcceleration"),
+            incoming?.counter("packetsDiscarded")
         )
         val prev = if (inboundEpoch.update(incoming, received)) null else previous
         outboundEpoch.update(outgoing, sent)
@@ -76,6 +90,16 @@ internal class CallQualitySampler(private val callId: String) {
             deltaRatio(now.concealed, prev.concealed, now.total, prev.total)
                 ?.takeIf { it <= 1.0 }?.let { result.setConcealmentPct(it * 100.0) }
         }
+        // Both delay sums use the same emitted samples as jitterBufferDelay.
+        // Counts are independent deltas and remain meaningful when no samples were emitted.
+        netEq = if (prev == null ||
+            (now.emitted != null && prev.emitted != null && now.emitted < prev.emitted)
+        ) null else NetEqWindow(
+            deltaRatio(now.target, prev.target, now.emitted, prev.emitted)?.milliseconds(),
+            deltaRatio(now.minimum, prev.minimum, now.emitted, prev.emitted)?.milliseconds(),
+            deltaCount(now.inserted, prev.inserted), deltaCount(now.removed, prev.removed),
+            deltaCount(now.discarded, prev.discarded)
+        )
         previous = now
 
         rxQueue.peakMs?.let(result::setQueueMs)
@@ -117,6 +141,12 @@ internal class CallQualitySampler(private val callId: String) {
         (members[key] as? Number)?.toDouble()?.takeIf { it.isFinite() && it >= 0 }
     private fun RTCStats.count(key: String) = number(key)?.takeIf { it <= Int.MAX_VALUE }?.toInt()
     private fun Double.milliseconds() = (this * 1000).takeIf { it <= Int.MAX_VALUE }?.roundToInt()
+
+    private fun RTCStats.counter(key: String): Long? =
+        number(key)?.takeIf { it < Long.MAX_VALUE.toDouble() && it % 1.0 == 0.0 }?.toLong()
+
+    private fun deltaCount(value: Long?, old: Long?): Long? =
+        if (value == null || old == null || value < old) null else value - old
 
     private fun deltaRatio(value: Double?, old: Double?, count: Double?, oldCount: Double?): Double? {
         if (value == null || old == null || count == null || oldCount == null ||

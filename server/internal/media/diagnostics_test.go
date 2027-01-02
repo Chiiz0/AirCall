@@ -163,3 +163,70 @@ func TestMediaDiagnosticsSelectedTURN(t *testing.T) {
 		t.Fatal("no selected client TURN pair")
 	}
 }
+
+func TestRTPGapRecoveryAndClockAdvance(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		advance, burst, peak, residual int
+	}{
+		{"stalled_clock", 20, 0, 280, 280},
+		{"late_burst", 20, 14, 280, 0},
+		{"silence_timestamp_jump", 300, 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var l legDiagnostics
+			var timing rtpTiming
+			var seq uint16 = 65535
+			var ts uint32 = 0xfffffe00
+			step := func(ms, media int) {
+				seq++
+				ts += uint32(media * 48)
+				timing.observe(&l, time.Duration(ms)*time.Millisecond, 987654321, seq, ts)
+			}
+			timing.observe(&l, 35*time.Millisecond, 987654321, seq, ts)
+			step(335, tc.advance) // both sequence and timestamp wrap
+			initial := l.summary()
+			for range tc.burst {
+				step(335, 20)
+			}
+			for ms := 355; ms <= 1335; ms += 20 {
+				step(ms, 20)
+			}
+			s := l.summary()
+			g := s.MaxRTPGap
+			if initial.MaxRTPGap.LagAfter1sMs != -1 || g.AtMs != 335 || g.GapMs != 300 ||
+				g.SeqAdvance != 1 || !g.InOrder || g.RTPAdvanceMs != int64(tc.advance) ||
+				g.FollowupMs != 1000 || g.LagAfter1sMs != int64(tc.residual) || s.MaxRTPLagMs != int64(tc.peak) {
+				t.Fatalf("unexpected timing: %+v", s)
+			}
+			data, err := json.Marshal(s)
+			if err != nil || strings.Contains(string(data), "987654321") || strings.Contains(string(data), "65535") ||
+				strings.Contains(string(data), "4294966784") {
+				t.Fatalf("raw header values leaked: %s", data)
+			}
+		})
+	}
+}
+
+func TestRTPGapReorderAndSourceSwitch(t *testing.T) {
+	var l legDiagnostics
+	var timing rtpTiming
+	timing.observe(&l, 0, 99, 20, 9600)
+	timing.observe(&l, 40*time.Millisecond, 99, 22, 11520)
+	timing.observe(&l, 42*time.Millisecond, 99, 21, 10560)
+	timing.observe(&l, 44*time.Millisecond, 99, 22, 11520)
+	timing.observe(&l, 60*time.Millisecond, 99, 23, 12480)
+	timing.observe(&l, 2*time.Second, 100, 100, 123)
+	timing.observe(&l, 2020*time.Millisecond, 100, 101, 1083)
+	s := l.summary()
+	if s.MaxRTPLagMs != 0 || s.MaxRTPGap.GapMs != 40 || s.MaxRTPGap.RTPAdvanceMs != 40 ||
+		s.MaxRTPGap.SeqAdvance != 2 || s.MaxRTPGap.LagAfter1sMs != -1 {
+		t.Fatalf("source switch or reordered packet distorted timing: %+v", s)
+	}
+	timing.observe(&l, 2100*time.Millisecond, 100, 100, 123)
+	s = l.summary()
+	if g := s.MaxRTPGap; g.GapMs != 80 || g.InOrder || g.SeqAdvance != -1 ||
+		g.RTPAdvanceMs != -20 || s.MaxRTPLagMs != 0 {
+		t.Fatalf("gap ending in a late packet: %+v", s)
+	}
+}

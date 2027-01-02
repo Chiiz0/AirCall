@@ -3,6 +3,7 @@ package com.cellbridge.agent.rtc
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.webrtc.RTCStats
 import org.webrtc.RTCStatsReport
@@ -137,5 +138,57 @@ class CallQualitySamplerTest {
         val restarted = sample(22, 0, 0.0, 0, 0)
         assertEquals(switched.streamEpoch + 1, restarted.streamEpoch)
         assertFalse(restarted.hasBufferMs())
+    }
+
+    @Test
+    fun netEqWindowIsLocalOnlyAndUsesEmittedSamplesForBothDelays() {
+        fun observe(n: Int, target: Double, minimum: Double, inserted: Long, removed: Long, discarded: Long) =
+            requireNotNull(sampler.sample(report(stat("in", "inbound-rtp",
+                "packetsReceived" to 20, "jitterBufferEmittedCount" to n,
+                "jitterBufferTargetDelay" to target, "jitterBufferMinimumDelay" to minimum,
+                "insertedSamplesForDeceleration" to BigInteger.valueOf(inserted),
+                "removedSamplesForAcceleration" to removed, "packetsDiscarded" to discarded
+            )), empty, empty))
+        val first = observe(10_000, 101.0, 77.0, 3_000_000_000L, 10, 7)
+        assertNull(sampler.netEq)
+        val second = observe(11_000, 144.6, 79.0, 3_000_000_480L, 10, 9)
+        assertEquals(first, second) // No additional fields on the wire.
+        assertEquals(NetEqWindow(44, 2, 480, 0, 2), sampler.netEq)
+        val row = CallRecord.encode(1, "one", CallEvent.QUALITY, "active", null, second, null, sampler.netEq)
+        assertTrue(row.contains("\"buffer_target_ms\":44"))
+        assertTrue(row.contains("\"buffer_minimum_ms\":2"))
+        assertTrue(row.contains("\"inserted_samples_for_deceleration_delta\":480"))
+        assertTrue(row.contains("\"removed_samples_for_acceleration_delta\":0"))
+        assertTrue(row.contains("\"packets_discarded_delta\":2"))
+        val mismatch = CallRecord.encode(1, "other", CallEvent.QUALITY, null, null, second, null, sampler.netEq)
+        assertFalse(mismatch.contains("buffer_target_ms"))
+        observe(11_000, 144.6, 79.0, 3_000_000_480L, 10, 9)
+        assertEquals(NetEqWindow(null, null, 0, 0, 0), sampler.netEq)
+        observe(12_000, 144.6, 79.0, 3_000_000_480L, 13, 9)
+        assertEquals(NetEqWindow(0, 0, 0, 3, 0), sampler.netEq)
+        observe(13_000, 0.0, 0.0, 0, 0, 0)
+        assertEquals(NetEqWindow(null, null, null, null, null), sampler.netEq)
+        observe(1, 0.1, 0.1, 10, 10, 10)
+        assertNull(sampler.netEq)
+    }
+
+    @Test
+    fun netEqOmitsInvalidOrMissingCountersAndNeverBridgesStreamEpochs() {
+        fun observe(ssrc: Int, n: Int, vararg extra: Pair<String, Any>) {
+            sampler.sample(report(stat("in", "inbound-rtp", "ssrc" to ssrc,
+                "packetsReceived" to n, "jitterBufferEmittedCount" to n,
+                "jitterBufferTargetDelay" to n * 0.05, *extra)), empty, empty)
+        }
+        observe(7, 1, "packetsDiscarded" to 0)
+        observe(7, 2, "jitterBufferMinimumDelay" to Double.NaN, "packetsDiscarded" to -1,
+            "insertedSamplesForDeceleration" to 1.25, "removedSamplesForAcceleration" to -3)
+        assertEquals(NetEqWindow(50, null, null, null, null), sampler.netEq)
+        observe(7, 3, "packetsDiscarded" to 5, "insertedSamplesForDeceleration" to 4)
+        assertEquals(NetEqWindow(50, null, null, null, null), sampler.netEq)
+        observe(8, 4, "packetsDiscarded" to 9)
+        assertNull(sampler.netEq)
+        sampler.sample(report(), empty, empty)
+        observe(8, 6, "packetsDiscarded" to 15)
+        assertEquals(NetEqWindow(null, null, null, null, null), sampler.netEq)
     }
 }

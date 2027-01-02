@@ -36,14 +36,24 @@ internal object CallRecord {
 
     fun encode(
         ts: Long, callId: String, event: CallEvent, phase: String?,
-        ice: PeerConnection.IceConnectionState?, quality: CallQuality?, tx: TxWindow?
+        ice: PeerConnection.IceConnectionState?, quality: CallQuality?, tx: TxWindow?,
+        netEq: NetEqWindow? = null
     ): String = buildString {
         append("{\"ts_ms\":").append(ts)
         append(",\"source\":\"android\",\"trace\":\"").append(trace(callId))
         append("\",\"event\":\"").append(event.wire).append('"')
         if (phase in phases) append(",\"phase\":\"").append(phase).append('"')
         if (ice != null) append(",\"state\":\"").append(ice.name.lowercase()).append('"')
-        if (quality != null && quality.callId == callId) qualityFields(quality)
+        if (quality != null && quality.callId == callId) {
+            qualityFields(quality)
+            if (event == CallEvent.QUALITY && netEq != null) {
+                number("buffer_target_ms", netEq.targetMs)
+                number("buffer_minimum_ms", netEq.minimumMs)
+                number("inserted_samples_for_deceleration_delta", netEq.inserted)
+                number("removed_samples_for_acceleration_delta", netEq.removed)
+                number("packets_discarded_delta", netEq.discarded)
+            }
+        }
         if (tx != null) txFields(tx)
         append('}')
     }
@@ -174,10 +184,13 @@ internal class CallJournal(
 
     fun record(
         id: String, event: CallEvent, phase: String? = null, ice: PeerConnection.IceConnectionState? = null,
-        quality: CallQuality? = null, tx: TxWindow? = null
+        quality: CallQuality? = null, tx: TxWindow? = null, netEq: NetEqWindow? = null
     ) {
         if (id.isBlank()) return
         val ts = System.currentTimeMillis()
-        submit { files.maintain(System.currentTimeMillis(), CallRecord.encode(ts, id, event, phase, ice, quality, tx)) }
+        submit {
+            val line = CallRecord.encode(ts, id, event, phase, ice, quality, tx, netEq)
+            files.maintain(System.currentTimeMillis(), line)
+        }
     }
 }

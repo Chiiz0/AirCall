@@ -433,6 +433,7 @@ func drainRTCP(sender *webrtc.RTPSender) {
 }
 
 func (s *BridgeSession) pumpRTP(fromLeg Leg, src *webrtc.TrackRemote, dst *webrtc.TrackLocalStaticRTP, counter *atomic.Uint64) {
+	var timing rtpTiming
 	toLeg := LegIOS
 	if fromLeg == LegIOS {
 		toLeg = LegAndroid
@@ -449,7 +450,7 @@ func (s *BridgeSession) pumpRTP(fromLeg Leg, src *webrtc.TrackRemote, dst *webrt
 			return
 		}
 		if s.diagnostics != nil {
-			s.diagnostics.recordRTP(fromLeg)
+			s.diagnostics.recordRTP(fromLeg, &timing, pkt)
 		}
 		// Strip hop-by-hop RTP header extensions negotiated independently per leg so Pion's egress
 		// interceptors attach clean extension IDs without cross-leg ID collisions.

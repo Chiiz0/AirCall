@@ -608,7 +608,7 @@ class WebRtcBridgeEngine(
                         "switches=${quality.routeSwitches} switchMs=${quality.routeSwitchMaxMs}")
                 }
                 if (currentCallId == callId) {
-                    journal.record(callId, CallEvent.QUALITY, quality.phase, quality = quality)
+                    journal.record(callId, CallEvent.QUALITY, quality.phase, quality = quality, netEq = sampler.netEq)
                     onCallQuality(quality)
                 }
             } catch (e: CancellationException) {
