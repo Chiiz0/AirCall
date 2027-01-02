@@ -4,6 +4,7 @@ import SwiftUI
 struct CallRecordLabel: View {
     let state: BridgeAppState
     let item: CallLogEntryWire
+    var isRecent = false
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var missed: Bool {
@@ -23,27 +24,34 @@ struct CallRecordLabel: View {
         return (item.hangup_reason ?? .unspecified).localizedLabel
     }
 
+    private var direction: some View {
+        Image(systemName: icon)
+            .font(isRecent ? .caption.weight(.semibold) : .body.weight(.medium))
+            .foregroundStyle(item.isIntercepted ? Color.orange : missed ? .red : .secondary)
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .accessibilityLabel(item.isIntercepted ? "已拦截" : item.direction == "outbound" ? "去电" : "来电")
+    }
+
     var body: some View {
         let number = item.callableNumber
         let name = number.flatMap { state.displayName(for: $0) }
-        let displayNumber = number.map(PhoneNumberDisplay.grouped)
+        let peer = PhonePeerDisplay(number ?? "未知号码", name: name)
         let isLarge = typeSize.isAccessibilitySize
         let layout = isLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3)) : AnyLayout(HStackLayout(spacing: 5))
-        HStack(spacing: 10) {
-            Image(systemName: icon)
-                .font(.body.weight(.medium))
-                .foregroundStyle(item.isIntercepted ? Color.orange : missed ? .red : .secondary)
-                .frame(width: 24)
-                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                .accessibilityLabel(item.isIntercepted ? "已拦截" : item.direction == "outbound" ? "去电" : "来电")
+        HStack(spacing: isRecent ? 12 : 10) {
+            if !isRecent {
+                direction.frame(width: 24)
+            } else if !isLarge {
+                ContactAvatar(name: peer.name, size: 48)
+            }
             VStack(alignment: .leading, spacing: 4) {
                 layout {
-                    Text(name ?? displayNumber ?? "未知号码")
-                        .font(.body.weight(.medium))
+                    Text(peer.title)
+                        .font(isRecent ? .headline : .body.weight(.medium))
                         .foregroundStyle(missed ? Color.red : .primary)
                         .lineLimit(isLarge ? nil : 1)
                         .minimumScaleFactor(isLarge ? 1 : 0.85)
-                        .truncationMode(.middle)
+                        .truncationMode(peer.name == nil ? .middle : .tail)
                     if !isLarge { Spacer(minLength: 0) }
                     if let ms = item.started_at_ms?.value, ms > 0 {
                         Text(BridgeTimestampFormatter.formatListTimestamp(ms: ms))
@@ -51,17 +59,22 @@ struct CallRecordLabel: View {
                             .layoutPriority(1)
                     }
                 }
-                if name != nil, let displayNumber {
-                    Text(displayNumber).font(.subheadline).foregroundStyle(.secondary)
+                if isRecent, let region = peer.region {
+                    SMSPeerMetadata(primary: nil, region: region)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if !isRecent, peer.name != nil {
+                    Text(peer.number).font(.subheadline).foregroundStyle(.secondary)
                 }
                 layout {
                     HStack(spacing: 5) {
+                        if isRecent { direction }
                         SIMSlotBadge(slot: Int(item.historySlot(in: state.sims)) + 1)
                         Text(item.historyCarrier(in: state.sims)).lineLimit(1)
                     }
                     if !isLarge { Text("·").accessibilityHidden(true) }
                     Text(reason).lineLimit(isLarge ? nil : 1).layoutPriority(1)
-                    if let number, let region = PhoneRegion.label(for: number) {
+                    if !isRecent, let number, let region = PhoneRegion.label(for: number) {
                         Text(region)
                             .lineLimit(isLarge ? nil : 1)
                             .minimumScaleFactor(0.8)

@@ -51,7 +51,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>AirCall 仅在您点击扫码配对时使用相机识别自建服务器二维码 (cellbridge://enroll)。</string>
 	<key>NSContactsUsageDescription</key>
-	<string>AirCall 使用本地通讯录在双卡来电界面、通话记录与短信会话中显示联系人姓名，并在短信通知中显示姓名和头像，通讯录数据绝不上传服务器。</string>
+	<string>AirCall 使用通讯录显示来电、通话记录和短信的联系人姓名与头像，并在你确认后保存号码。开启通话拦截时，会向自建服务器同步号码摘要以识别联系人。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>AirCall 需要麦克风权限以通过安卓蜂窝网关进行高清双向通话。</string>
 	<key>UIBackgroundModes</key>

@@ -836,83 +836,74 @@ private struct CallHistoryList: View {
     @Binding var qualityCall: CallLogEntryWire?
     let onSelect: (String, Int32?) -> Void
     let onOpenSms: (String, Int32?) -> Void
-    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var contactRequest: ContactRequest?
 
     var body: some View {
-        GeometryReader { geometry in
-            List(state.recentCalls) { item in
-                HStack(spacing: 4) {
-                    Button {
-                        guard let number = item.callableNumber else { return }
-                        onSelect(number, item.sub_id)
-                    } label: {
-                        CallRecordLabel(state: state, item: item)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(item.callableNumber == nil)
-                    .accessibilityHint("在拨号键盘中填入号码")
+        List(state.recentCalls) { item in
+            HStack(spacing: 4) {
+                Button {
+                    guard let number = item.callableNumber else { return }
+                    onSelect(number, item.sub_id)
+                } label: {
+                    CallRecordLabel(state: state, item: item, isRecent: true)
+                }
+                .buttonStyle(.plain)
+                .disabled(item.callableNumber == nil)
+                .accessibilityHint("在拨号键盘中填入号码")
 
-                    if geometry.size.width < 380 || typeSize > .large {
-                        if item.callableNumber != nil || !item.isIntercepted {
-                            Menu {
-                                actions(for: item)
-                            } label: {
-                                Image(systemName: "ellipsis.circle")
-                                    .frame(width: 44, height: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .accessibilityLabel("更多通话操作")
-                        }
-                    } else {
+                if item.callableNumber != nil || !item.isIntercepted {
+                    Menu {
                         actions(for: item)
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.borderless)
+                    } label: {
+                        Image(systemName: "info.circle")
+                            .font(.title2)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
-                }
-                .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                    if let number = item.callableNumber {
-                        Button { onOpenSms(number, item.sub_id) } label: {
-                            Label("发送短信", systemImage: "message.fill")
-                        }
-                        .tint(.green)
-                    }
-                }
-                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    if let number = item.callableNumber {
-                        Button(role: .destructive) { state.addToBlacklist(number) } label: {
-                            Label("拉黑", systemImage: "hand.raised.slash.fill")
-                        }
-                        Button { state.addToWhitelist(number) } label: {
-                            Label("加入白名单", systemImage: "checkmark.shield.fill")
-                        }
-                        .tint(.green)
-                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("更多通话操作")
+                    .accessibilityIdentifier("recents.info.\(item.id)")
                 }
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .overlay {
-                if state.recentCalls.isEmpty {
-                    ContentUnavailableView("暂无通话记录", systemImage: "phone.badge.clock")
+            .contextMenu { actions(for: item) }
+            .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                if let number = item.callableNumber {
+                    Button { onOpenSms(number, item.sub_id) } label: {
+                        Label("发送短信", systemImage: "message.fill")
+                    }
+                    .tint(.green)
+                }
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                if let number = item.callableNumber {
+                    Button(role: .destructive) { state.addToBlacklist(number) } label: {
+                        Label("拉黑", systemImage: "hand.raised.slash.fill")
+                    }
+                    Button { state.addToWhitelist(number) } label: {
+                        Label("加入白名单", systemImage: "checkmark.shield.fill")
+                    }
+                    .tint(.green)
                 }
             }
         }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .overlay {
+            if state.recentCalls.isEmpty {
+                ContentUnavailableView("暂无通话记录", systemImage: "phone.badge.clock")
+            }
+        }
+        .modifier(ContactActionPresenter(request: $contactRequest))
     }
 
     @ViewBuilder private func actions(for item: CallLogEntryWire) -> some View {
-        if !item.isIntercepted {
-            Button { qualityCall = item } label: {
-                Label("通话质量", systemImage: "chart.xyaxis.line")
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-        }
         if let number = item.callableNumber {
-            Button { onOpenSms(number, item.sub_id) } label: {
-                Label("发送短信", systemImage: "message.circle.fill")
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
+            ContactMenuActions(number: number, known: state.displayName(for: number) != nil,
+                               request: $contactRequest)
+            Button("发送短信", systemImage: "message") { onOpenSms(number, item.sub_id) }
+        }
+        if !item.isIntercepted {
+            Button("通话质量", systemImage: "chart.xyaxis.line") { qualityCall = item }
         }
     }
 }

@@ -303,7 +303,7 @@ struct NewSmsComposeSheet: View {
                             ForEach(suggestions) { thread in
                                 Button { choose(thread.peerNumber) } label: {
                                     HStack(spacing: 12) {
-                                        SMSAvatar(name: thread.peerDisplayName, size: 38)
+                                        ContactAvatar(name: thread.peerDisplayName, size: 38)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(thread.peerDisplayName ?? thread.peerNumber)
                                                 .font(.headline)

@@ -223,7 +223,7 @@ private struct SMSThreadRow: View {
     }
 
     var body: some View {
-        let peer = SMSPeerDisplay(thread.peerNumber, name: thread.peerDisplayName)
+        let peer = PhonePeerDisplay(thread.peerNumber, name: thread.peerDisplayName)
         VStack(alignment: .leading, spacing: 0) {
             Button(action: open) {
                 HStack(spacing: 0) {
@@ -233,7 +233,7 @@ private struct SMSThreadRow: View {
                         .frame(width: 20)
                         .accessibilityLabel(thread.unreadCount > 0 ? "\(thread.unreadCount) 条未读" : "")
                     if !typeSize.isAccessibilitySize {
-                        SMSAvatar(name: peer.name, size: sidebar ? 38 : 48)
+                        ContactAvatar(name: peer.name, size: sidebar ? 38 : 48)
                             .padding(.trailing, sidebar ? 8 : 12)
                     }
                     VStack(alignment: .leading, spacing: 3) {
@@ -318,7 +318,7 @@ struct SMSPeerMetadata: View {
     }
 }
 
-struct SMSAvatar: View {
+struct ContactAvatar: View {
     let name: String?
     let size: CGFloat
 

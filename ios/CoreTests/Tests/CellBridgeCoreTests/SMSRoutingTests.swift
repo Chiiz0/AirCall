@@ -4,17 +4,17 @@ import Testing
 
 @Suite("SMS addressing and line selection")
 struct SMSRoutingTests {
-    @Test("Inbox and chat share a contact title or a grouped number with an optional region")
+    @Test("Recent calls, inbox and chat share a contact title or a grouped number with an optional region")
     func peerDisplay() {
-        let contact = SMSPeerDisplay("13912345678", name: " 林夏 ")
+        let contact = PhonePeerDisplay("13912345678", name: " 林夏 ")
         #expect(contact.title == "林夏")
         #expect(contact.number == "139 1234 5678")
         #expect(contact.region == nil)
-        let unknown = SMSPeerDisplay("13912345678", name: " ")
+        let unknown = PhonePeerDisplay("13912345678", name: " ")
         #expect(unknown.name == nil)
         #expect(unknown.title == "139 1234 5678")
         #expect(unknown.region == "江苏 常州")
-        let bank = SMSPeerDisplay("95555", name: nil)
+        let bank = PhonePeerDisplay("95555", name: nil)
         #expect(bank.title == "95555")
         #expect(bank.region == nil)
     }

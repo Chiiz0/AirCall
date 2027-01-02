@@ -228,7 +228,7 @@ private struct InterceptDetails: View {
         let name = number.flatMap { state.displayName(for: $0) }
         List {
             VStack(spacing: 7) {
-                SMSAvatar(name: name, size: 68)
+                ContactAvatar(name: name, size: 68)
                 Text(name ?? number ?? "未知号码").font(.title2.weight(.semibold))
                 if name != nil, let number { Text(number).foregroundStyle(.secondary) }
             }

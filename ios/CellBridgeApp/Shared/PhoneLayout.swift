@@ -11,11 +11,23 @@ enum PhoneNumberDisplay {
         let mobile = "\(prefix) \(middle) \(last)"
         return country.map { "\($0) \(mobile)" } ?? mobile
     }
+
+    /// Compare complete numbers only. Contact lookup's suffix matching would
+    /// incorrectly merge numbers with distinct international calling codes.
+    static func matchesForContact(_ stored: String, _ incoming: String) -> Bool {
+        guard let lhs = SMSRouting.recipient(stored), let rhs = SMSRouting.recipient(incoming) else { return false }
+        if lhs == rhs { return true }
+        func mobile(_ value: String) -> Substring? {
+            value.wholeMatch(of: #/(?:\+86|0086|86)?(1[3-9][0-9]{9})/#)?.output.1
+        }
+        guard let left = mobile(lhs) else { return false }
+        return left == mobile(rhs)
+    }
 }
 
-/// The inbox and the open conversation share one sender identity. A saved
-/// name replaces both lines, while the number remains available on demand.
-struct SMSPeerDisplay {
+/// A saved name replaces both the number and region in recent calls and SMS.
+/// Keep the formatted number available for the contact menu.
+struct PhonePeerDisplay {
     let name: String?
     let number: String
     let region: String?

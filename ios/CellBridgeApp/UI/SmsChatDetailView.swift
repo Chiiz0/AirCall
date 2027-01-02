@@ -4,6 +4,7 @@ import UIKit
 public struct SmsChatDetailView: View {
     let state: BridgeAppState
     let target: SMSDestination
+    @State private var contactRequest: ContactRequest?
     @State private var draft: SMSDraft
     @FocusState private var focused: Bool
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -37,6 +38,7 @@ public struct SmsChatDetailView: View {
                     .accessibilityLabel(line.map { "用 SIM 卡 \($0.slot) 拨打电话" } ?? "拨打电话")
                 }
             }
+            .modifier(ContactActionPresenter(request: $contactRequest))
             .onChange(of: draft) {
                 if !draft.text.isEmpty || state.smsDrafts[target.peer] != nil {
                     state.smsDrafts[target.peer] = draft.text.isEmpty ? nil : draft
@@ -64,23 +66,17 @@ public struct SmsChatDetailView: View {
 
     @ToolbarContentBuilder private var contactTitle: some ToolbarContent {
         let title = ToolbarItem(placement: .topBarLeading) {
-            let peer = SMSPeerDisplay(target.peer, name: state.displayName(for: target.peer))
+            let peer = PhonePeerDisplay(target.peer, name: state.displayName(for: target.peer))
             let compact = verticalSizeClass == .compact
             let layout = peer.name != nil || compact
                 ? AnyLayout(HStackLayout(spacing: 10))
                 : AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
             Menu {
-                Section {
-                    Button("复制号码", systemImage: "doc.on.doc") {
-                        UIPasteboard.general.string = target.peer
-                    }
-                } header: {
-                    if peer.name != nil { Text(verbatim: peer.number) }
-                }
+                ContactMenuActions(number: target.peer, known: peer.name != nil, request: $contactRequest)
             } label: {
                 layout {
                     if let name = peer.name {
-                        SMSAvatar(name: name, size: compact ? 30 : 36)
+                        ContactAvatar(name: name, size: compact ? 30 : 36)
                     }
                     Text(peer.title)
                         .font(.headline)
@@ -102,7 +98,8 @@ public struct SmsChatDetailView: View {
             }
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
-            .accessibilityHint("轻点可查看和复制号码")
+            .accessibilityHint(peer.name == nil && SMSRouting.recipient(target.peer) != nil
+                                ? "轻点可添加联系人或复制号码" : "轻点可查看和复制号码")
             .accessibilityIdentifier("sms.contact")
         }
         #if compiler(>=6.4) && !AIRCALL_SDK_27_0

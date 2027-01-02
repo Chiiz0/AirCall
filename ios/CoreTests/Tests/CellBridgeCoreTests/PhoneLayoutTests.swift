@@ -4,6 +4,20 @@ import Testing
 
 @Suite("Adaptive phone layout")
 struct PhoneLayoutTests {
+    @Test("Adding a phone avoids duplicate mainland numbers without matching arbitrary suffixes")
+    func contactPhoneMatches() {
+        let number = "13912345678"
+        for value in ["139 1234 5678", "+86 139-1234-5678", "008613912345678", "8613912345678"] {
+            #expect(PhoneNumberDisplay.matchesForContact(value, number))
+            #expect(PhoneNumberDisplay.matchesForContact(number, value))
+        }
+        #expect(PhoneNumberDisplay.matchesForContact("+1 (415) 555-0123", "+14155550123"))
+        #expect(PhoneNumberDisplay.matchesForContact("95555", "95555"))
+        for other in ["+4413912345678", "13912345679", "139****5678", "13912345678,123", ""] {
+            #expect(!PhoneNumberDisplay.matchesForContact(number, other))
+        }
+    }
+
     @Test("The first system line includes the city while the in-app region stays complete")
     func callerAndRegion() {
         let number = "139 1234 5678"
