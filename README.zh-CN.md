@@ -10,9 +10,24 @@
 
 ## 在 iPhone 上使用
 
-| 选卡拨号 | 通话控制 | 短信与验证码 | 骚扰拦截 |
-| :---: | :---: | :---: | :---: |
-| ![双卡信号和拨号键盘](docs/screenshots/air-dial.png) | ![通话中的静音、免提、保留和数字键盘](docs/screenshots/air-call.jpg) | ![标有收信卡的会话列表和验证码复制按钮](docs/screenshots/air-inbox.png) | ![两张卡的拦截规则和来电拦截记录](docs/screenshots/air-shield.png) |
+<table>
+  <thead>
+    <tr>
+      <th width="25%" align="center">双卡拨号</th>
+      <th width="25%" align="center">通话控制</th>
+      <th width="25%" align="center">复制验证码</th>
+      <th width="25%" align="center">骚扰拦截</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><img src="docs/screenshots/air-dial.png" alt="双卡信号和拨号键盘" /></td>
+      <td><img src="docs/screenshots/air-call.jpg" alt="通话中的静音、免提、保留和数字键盘" /></td>
+      <td><img src="docs/screenshots/air-inbox.png" alt="标有收信卡的会话列表和验证码复制按钮" /></td>
+      <td><img src="docs/screenshots/air-shield.png" alt="两张卡的拦截规则和来电拦截记录" /></td>
+    </tr>
+  </tbody>
+</table>
 
 - **接打电话**　拨号前查看每张卡的信号。通话中可以保留、切换免提、输入分机号，或收起通话查看短信。支持 CallKit 和国行 iPhone 的 LiveCommunicationKit。
 - **收发短信**　按联系人、号码或内容搜索。回复时可以切换发送卡，草稿随会话保留。收到验证码后可以直接复制。
@@ -21,18 +36,40 @@
 
 ## 展开 iPhone Duo
 
-| 左边查最近通话，右边拨号 | 对照会话列表阅读和回复 |
-| :---: | :---: |
-| ![内屏同时显示通话记录和双卡拨号键盘](docs/screenshots/duo-dial.png) | ![内屏的短信列表、会话与发信卡选择](docs/screenshots/duo-sms.png) |
+<table>
+  <thead>
+    <tr>
+      <th width="50%" align="center">左边查最近通话，右边拨号</th>
+      <th width="50%" align="center">对照会话列表阅读和回复</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><img src="docs/screenshots/duo-dial.png" alt="内屏同时显示通话记录和双卡拨号键盘" /></td>
+      <td><img src="docs/screenshots/duo-sms.png" alt="内屏的短信列表、会话与发信卡选择" /></td>
+    </tr>
+  </tbody>
+</table>
 
 合上后继续当前会话，保留草稿和发信卡。半折时，通话信息和按键随折叠方向分区。支持 ProMotion 的设备由系统按滚动和转场需要调节刷新率。
 
 <details>
 <summary>查看 Duo 的通话和网关界面</summary>
 
-| 通话信息和控制区 | 两张卡的信号、网关电量和温度 |
-| :---: | :---: |
-| ![Duo 内屏的通话控制](docs/screenshots/duo-call.jpg) | ![Duo 网关概览和设备详情](docs/screenshots/duo-gateway.png) |
+<table>
+  <thead>
+    <tr>
+      <th width="50%" align="center">通话信息和控制区</th>
+      <th width="50%" align="center">两张卡的信号、网关电量和温度</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><img src="docs/screenshots/duo-call.jpg" alt="Duo 内屏的通话控制" /></td>
+      <td><img src="docs/screenshots/duo-gateway.png" alt="Duo 网关概览和设备详情" /></td>
+    </tr>
+  </tbody>
+</table>
 
 </details>
 

@@ -10,9 +10,24 @@ The Android phone connects to your carrier. A server you run relays calls and me
 
 ## On your iPhone
 
-| Choose a line | Manage a call | Read a code | Screen calls |
-| :---: | :---: | :---: | :---: |
-| ![Dialer with signal strength for both SIMs](docs/screenshots/air-dial.png) | ![Mute, hold, speaker and keypad controls](docs/screenshots/air-call.jpg) | ![SMS inbox with line badges and a copy-code button](docs/screenshots/air-inbox.png) | ![Per-line screening rules and blocked calls](docs/screenshots/air-shield.png) |
+<table>
+  <thead>
+    <tr>
+      <th width="25%" align="center">Choose a line</th>
+      <th width="25%" align="center">Manage a call</th>
+      <th width="25%" align="center">Read a code</th>
+      <th width="25%" align="center">Screen calls</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><img src="docs/screenshots/air-dial.png" alt="Dialer with signal strength for both SIMs" /></td>
+      <td><img src="docs/screenshots/air-call.jpg" alt="Mute, hold, speaker and keypad controls" /></td>
+      <td><img src="docs/screenshots/air-inbox.png" alt="SMS inbox with line badges and a copy-code button" /></td>
+      <td><img src="docs/screenshots/air-shield.png" alt="Per-line screening rules and blocked calls" /></td>
+    </tr>
+  </tbody>
+</table>
 
 - **Calls** — Check signal strength before dialing. Put a call on hold, switch to speaker, enter an extension or minimize the call to check a message. AirCall integrates with CallKit and supports LiveCommunicationKit on mainland China models.
 - **Messages** — Search by contact, number or message text. Switch the sending SIM, keep a draft in each conversation and copy a verification code from the inbox.
@@ -21,18 +36,40 @@ The Android phone connects to your carrier. A server you run relays calls and me
 
 ## On the iPhone Duo inner display
 
-| Recent calls beside the dialer | Conversations beside the current thread |
-| :---: | :---: |
-| ![iPhone Duo with recent calls and the dual-SIM keypad](docs/screenshots/duo-dial.png) | ![iPhone Duo with the inbox, current conversation and line selector](docs/screenshots/duo-sms.png) |
+<table>
+  <thead>
+    <tr>
+      <th width="50%" align="center">Recent calls beside the dialer</th>
+      <th width="50%" align="center">Conversations beside the current thread</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><img src="docs/screenshots/duo-dial.png" alt="iPhone Duo with recent calls and the dual-SIM keypad" /></td>
+      <td><img src="docs/screenshots/duo-sms.png" alt="iPhone Duo with the inbox, current conversation and line selector" /></td>
+    </tr>
+  </tbody>
+</table>
 
 Fold the phone to continue the same conversation with your draft and sending line intact. When partially open, caller information and controls occupy separate panes. On ProMotion displays, iOS adjusts the refresh rate for scrolling and transitions.
 
 <details>
 <summary>See in-call controls and gateway status on Duo</summary>
 
-| Caller and controls | Signal, battery and temperature |
-| :---: | :---: |
-| ![In-call controls on the inner display](docs/screenshots/duo-call.jpg) | ![Gateway overview and device details](docs/screenshots/duo-gateway.png) |
+<table>
+  <thead>
+    <tr>
+      <th width="50%" align="center">Caller and controls</th>
+      <th width="50%" align="center">Signal, battery and temperature</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><img src="docs/screenshots/duo-call.jpg" alt="In-call controls on the inner display" /></td>
+      <td><img src="docs/screenshots/duo-gateway.png" alt="Gateway overview and device details" /></td>
+    </tr>
+  </tbody>
+</table>
 
 </details>
 
