@@ -402,6 +402,7 @@ class MainActivity : AppCompatActivity() {
         refreshDiagnostics()
         if (quietSettings.enabled) CoroutineScope(Dispatchers.IO).launch {
             BridgeForegroundService.instance?.checkDisplayAccess()
+            if (quietSettings.inboxMuted == false) quietSettings.syncInbox()
         }
     }
 
@@ -452,6 +453,11 @@ class MainActivity : AppCompatActivity() {
             0 -> if (zh) "关" else "Off"
             else -> if (zh) "开" else "On"
         }
+        val inbox = when (quietSettings.inboxMuted) {
+            true -> if (zh) "已隐藏" else "Hidden"
+            false -> if (zh) "未隐藏，请检查权限或系统短信设置" else "Check root and system Messages settings"
+            null -> if (zh) "待检测" else "Pending"
+        }
         val action = when {
             active -> if (zh) "关闭并恢复" else "Turn off and restore"
             restoring -> if (zh) "重试恢复" else "Retry restore"
@@ -462,14 +468,14 @@ class MainActivity : AppCompatActivity() {
             .setMessage(buildString {
                 if (zh) {
                     appendLine("对方接通或挂断时振动  ·  $vibration")
-                    if (active) appendLine("熄屏所需的 root 权限  ·  $access")
+                    if (active) appendLine("网关控制所需的 root 权限  ·  $access\n本机短信通知  ·  $inbox")
                     appendLine()
-                    append("开启后关闭整台手机的接通和挂断振动。关闭模式时恢复原设置，保留你后续的手动更改。一加 11 锁屏时，若系统电话在远程挂断后唤醒屏幕，将尝试通过 root 恢复熄屏。系统仍可能短暂亮屏并显示通话隐私提示。")
+                    append("在 iPhone 上接听、拨号和管理短信已读状态。一加保留短信，隐藏「信息通知」并关闭接挂振动。中继确认后，若会话未读均已转发，本机将会话标为已读并清除角标。关闭模式时恢复提醒设置，已读状态不回退。\n\n需要 root 控制听筒、短信提醒和熄屏。来电从振铃起保护听筒和麦克风，无法验证静音时会中止转接。锁屏时仅对系统电话唤醒尝试恢复熄屏。仍可能短暂亮屏并显示系统隐私提示。")
                 } else {
                     appendLine("Vibrate on answer or disconnect  ·  $vibration")
-                    if (active) appendLine("Root access for sleep  ·  $access")
+                    if (active) appendLine("Gateway root access  ·  $access\nLocal SMS notifications  ·  $inbox")
                     appendLine()
-                    append("This mode turns off call connection and disconnect vibration for the entire phone. Turning it off restores the previous settings unless you changed them. On a locked OnePlus 11, root may restore sleep after a Telecom wake on disconnect. Brief wakes and privacy indicators may still occur.")
+                    append("Use your iPhone for calls and SMS read status. Root hides local Messages alerts until you turn this mode off. SMS stays on the phone. Messages marks a thread read and clears its badge once all unread SMS have relay receipts. Turning off gateway mode does not undo these reads. Root also controls the receiver. Incoming calls mute the receiver and microphone from ringing until disconnect. If isolation cannot be verified, forwarding stops. This mode also turns off answer and disconnect vibration system-wide. Turning it off restores the previous vibration setting unless you changed it. On a locked OnePlus 11, AirCall uses root to check for a Telecom wake on answer or disconnect and restore sleep. Brief wakes and privacy indicators may still occur.")
                 }
             })
             .setNegativeButton(android.R.string.cancel, null)
@@ -481,9 +487,9 @@ class MainActivity : AppCompatActivity() {
         quietSettingsButton.isEnabled = false
         CoroutineScope(Dispatchers.Main).launch {
             val ok = withContext(Dispatchers.IO) {
-                quietSettings.setEnabled(enable).also {
-                    if (enable && it) BridgeForegroundService.instance?.checkDisplayAccess()
-                }
+                val vibrationOk = quietSettings.setEnabled(enable)
+                if (quietSettings.enabled) BridgeForegroundService.instance?.checkDisplayAccess()
+                quietSettings.syncInbox() && vibrationOk
             }
             if (isFinishing || isDestroyed) return@launch
             quietSettingsButton.isEnabled = true
@@ -493,8 +499,8 @@ class MainActivity : AppCompatActivity() {
             } else {
                 AlertDialog.Builder(this@MainActivity)
                     .setTitle(quietSettingsButton.text)
-                    .setMessage(if (chinese) "未能修改振动设置，请在系统电话的「接听与挂断」中查看。" else
-                        "Could not change vibration. Check Answer & end calls in the Phone settings.")
+                    .setMessage(if (chinese) "部分设置尚未验证，请检查超级用户权限、系统电话振动和短信通知设置。" else
+                        "Some settings could not be verified. Check root access, call vibration and Messages notifications.")
                     .setPositiveButton(android.R.string.ok, null)
                     .setNeutralButton(if (chinese) "系统设置" else "Settings") { _, _ ->
                         runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }

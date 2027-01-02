@@ -45,6 +45,119 @@ class BridgeCallHistoryTest {
         assertFalse(calls.begin(""))
     }
 
+    private class Incoming(private val history: BridgeCallHistory) {
+        val events = mutableListOf<String>()
+        val queue = ArrayDeque<() -> Unit>()
+        var ringing = true
+        var prepare: () -> Boolean = { true }
+        var recheck: () -> Boolean = { true }
+        var submit: () -> Boolean = { true }
+
+        fun answer(id: String) = history.requestAnswer(
+            id,
+            ringing = { ringing },
+            prepare = { events.add("prepare $it"); prepare() },
+            enqueue = { queue.addLast(it) },
+            recheck = { events.add("recheck $it"); recheck() },
+            submit = { events.add("submit $it"); submit() },
+            failed = { failedId, _ ->
+                events.add("failed $failedId")
+                history.end(failedId)
+            }
+        )
+
+        fun drain() {
+            while (queue.isNotEmpty()) queue.removeFirst().invoke()
+        }
+    }
+
+    @Test
+    fun onlyOwnedRingingCallsPrepareAndSubmitOnceEvenBeforeTelecomChangesState() {
+        val incoming = Incoming(calls)
+        assertTrue(calls.begin("in"))
+        incoming.answer("")
+        incoming.answer("stale")
+        incoming.ringing = false
+        incoming.answer("in")
+        assertTrue(incoming.events.isEmpty())
+        incoming.ringing = true
+        incoming.answer("in")
+        incoming.answer("in")
+        assertEquals(listOf("prepare in"), incoming.events)
+        assertFalse(calls.end("other"))
+        incoming.drain()
+        incoming.answer("in")
+        incoming.drain()
+        assertEquals(listOf("prepare in", "recheck in", "submit in"), incoming.events)
+        assertTrue(calls.owns("in"))
+    }
+
+    @Test
+    fun cancellationQueuedDuringSetupWinsEvenIfTheNextCallHasAlreadyStarted() {
+        val incoming = Incoming(calls)
+        assertTrue(calls.begin("in"))
+        incoming.prepare = {
+            incoming.queue.addLast {
+                assertTrue(calls.end("in"))
+                assertTrue(calls.begin("next"))
+                incoming.prepare = { true }
+                incoming.answer("next")
+            }
+            true
+        }
+        incoming.answer("in")
+        incoming.drain()
+        assertEquals(listOf("prepare in", "prepare next", "recheck next", "submit next"), incoming.events)
+        assertTrue(calls.owns("next"))
+    }
+
+    @Test
+    fun expiredIdReuseCannotReviveAQueuedAnswer() {
+        val history = BridgeCallHistory(capacity = 1)
+        val incoming = Incoming(history)
+        assertTrue(history.begin("in"))
+        incoming.answer("in")
+        assertTrue(history.end("in"))
+        assertFalse(history.end("unrelated"))
+        assertTrue(history.begin("in"))
+        incoming.answer("in")
+        incoming.drain()
+        assertEquals(listOf("prepare in", "prepare in", "recheck in", "submit in"), incoming.events)
+    }
+
+    @Test
+    fun removalOrHandsetAnswerDuringSetupSkipsSubmissionAndFailureDisconnect() {
+        val incoming = Incoming(calls)
+        assertTrue(calls.begin("in"))
+        incoming.answer("in")
+        incoming.ringing = false
+        incoming.drain()
+        assertEquals(listOf("prepare in"), incoming.events)
+        assertTrue(calls.end("in"))
+        assertTrue(calls.begin("next"))
+        incoming.ringing = true
+        incoming.recheck = { incoming.ringing = false; true }
+        incoming.answer("next")
+        incoming.drain()
+        assertEquals(listOf("prepare in", "prepare next", "recheck next"), incoming.events)
+    }
+
+    @Test
+    fun anyAnswerFailureEndsOnlyTheStillRingingOwnerAndAllowsTheNextCall() {
+        for (stage in listOf("prepare", "recheck", "submit")) {
+            val incoming = Incoming(calls)
+            assertTrue(calls.begin(stage))
+            incoming.prepare = { stage != "prepare" }
+            incoming.recheck = { if (stage == "recheck") error("HAL unavailable") else true }
+            incoming.submit = { false }
+            incoming.answer(stage)
+            incoming.drain()
+            assertEquals(listOf("$stage $stage", "failed $stage"), incoming.events.takeLast(2))
+            assertTrue(calls.isEnded(stage))
+            assertNull(calls.activeId)
+        }
+    }
+
     @Test
     fun onlyOldestCompletedIdExpiresAtCapacity() {
         val history = BridgeCallHistory(2)

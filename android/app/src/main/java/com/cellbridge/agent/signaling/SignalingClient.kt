@@ -67,6 +67,7 @@ class SignalingClient(
     private val onEnvelopeReceived: (Envelope) -> Unit,
     private val onConnectionChanged: (Boolean) -> Unit,
     private val isCallActive: () -> Boolean = { false },
+    private val onSmsAccepted: (SmsInbound, Long) -> Unit = { _, _ -> },
     private val onNetworkHandoff: (() -> Unit)? = null
 ) {
 
@@ -198,17 +199,19 @@ class SignalingClient(
         scheduleReconnect(100L)
     }
 
-    fun sendReliableInboundSms(sms: SmsInbound) {
+    fun sendReliableInboundSms(sms: SmsInbound, localArrival: Long = 0L) {
         unackedInboundSms[sms.msgId] = sms
-        persistUnackedSms(sms)
+        persistUnackedSms(sms, localArrival)
         sendEnvelope("sms.inbound") {
             setSmsInbound(sms)
         }
     }
 
-    fun markInboundSmsAcked(msgId: String) {
-        unackedInboundSms.remove(msgId)
+    private fun markInboundSmsAcked(msgId: String) {
+        val sms = unackedInboundSms.remove(msgId) ?: return
+        val arrival = durableQueuePrefs.getLong("arrival:$msgId", 0L)
         removePersistedUnackedSms(msgId)
+        if (arrival > 0L) onSmsAccepted(sms, arrival)
     }
 
     /**
@@ -443,7 +446,8 @@ class SignalingClient(
                     if (env.seq > 0) {
                         lastReceivedServerSeq.set(env.seq)
                     }
-                    if (env.hasSmsAck()) {
+                    if (env.hasSmsAck() && env.type == "sms.ack" &&
+                        env.senderRole == DeviceRole.DEVICE_ROLE_SERVER) {
                         markInboundSmsAcked(env.smsAck.msgId)
                     }
                     if (env.type == "pong" && env.hasHeartbeat() && env.heartbeat.clientTimeMs > 0L) {
@@ -501,8 +505,15 @@ class SignalingClient(
     private fun startHeartbeatLoop(ws: WebSocket) {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
+            var lastReplay = android.os.SystemClock.elapsedRealtime()
             while (isActive && connected.get() && activeWebSocket === ws) {
                 delay(20_000L)
+                if (activeWebSocket !== ws) break
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastReplay >= 60_000L) {
+                    lastReplay = now
+                    if (unackedInboundSms.isNotEmpty()) replayUnackedSms()
+                }
                 val silentMs = System.currentTimeMillis() - lastServerMessageMs.get()
                 if (silentMs > READ_LIVENESS_TIMEOUT_MS) {
                     Log.w(TAG, "No server frames/pongs received for ${silentMs}ms; resetting half-open WebSocket")
@@ -562,7 +573,7 @@ class SignalingClient(
                 val raw = Base64.decode(b64, Base64.NO_WRAP)
                 val parsed = SmsInbound.parseFrom(raw)
                 if (parsed.timestampMs in 1 until cutoffMs) {
-                    editor.remove(msgId)
+                    editor.remove(msgId).remove("arrival:$msgId")
                     prunedStale++
                 } else {
                     unackedInboundSms[msgId] = parsed
@@ -579,24 +590,25 @@ class SignalingClient(
         }
     }
 
-    private fun persistUnackedSms(sms: SmsInbound) {
+    private fun persistUnackedSms(sms: SmsInbound, localArrival: Long) {
         runCatching {
             val editor = durableQueuePrefs.edit()
             if (unackedInboundSms.size > 200) {
                 val oldest = unackedInboundSms.values.minByOrNull { it.timestampMs }
                 if (oldest != null && oldest.msgId != sms.msgId) {
                     unackedInboundSms.remove(oldest.msgId)
-                    editor.remove(oldest.msgId)
+                    editor.remove(oldest.msgId).remove("arrival:${oldest.msgId}")
                 }
             }
             val b64 = Base64.encodeToString(sms.toByteArray(), Base64.NO_WRAP)
+            if (localArrival > 0L) editor.putLong("arrival:${sms.msgId}", localArrival)
             editor.putString(sms.msgId, b64).apply()
         }
     }
 
     private fun removePersistedUnackedSms(msgId: String) {
         runCatching {
-            durableQueuePrefs.edit().remove(msgId).apply()
+            durableQueuePrefs.edit().remove(msgId).remove("arrival:$msgId").apply()
         }
     }
 

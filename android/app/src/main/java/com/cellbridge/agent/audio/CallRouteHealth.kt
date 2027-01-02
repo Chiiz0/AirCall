@@ -18,6 +18,10 @@ internal object CallRoutePolicy {
         model.equals("PHB110", ignoreCase = true) && auto && !probe &&
             (phase == CellularPhase.DIALING || phase == CellularPhase.RINGING)
 
+    // A healthy digital RX does not imply an isolated earpiece on ColorOS.
+    // On unrelated HALs muting in mode 5 can mute the independent modem RX.
+    fun protectRedirect(model: String): Boolean = model.equals("PHB110", ignoreCase = true)
+
     // Unregistering the submix also changes output devices. On ColorOS keep it
     // for the life of this outgoing call instead of doing so during ACTIVE.
     fun retainSignallingRoute(model: String): Boolean = model.equals("PHB110", ignoreCase = true)

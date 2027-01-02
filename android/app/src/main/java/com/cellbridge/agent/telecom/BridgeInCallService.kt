@@ -6,6 +6,7 @@ import android.telecom.InCallService
 import android.telecom.TelecomManager
 import android.telecom.VideoProfile
 import android.util.Log
+import com.cellbridge.agent.config.QuietGatewaySettings
 import com.cellbridge.agent.service.BridgeForegroundService
 import com.cellbridge.agent.shield.CallShieldEngine
 import com.cellbridge.agent.shield.CallShieldHub
@@ -47,6 +48,30 @@ interface CallLifecycleObserver {
     )
 }
 
+/** A ringing callback can precede startup of the gateway's signalling FIFO. */
+internal class IncomingDispatch {
+    private var delivered = false
+
+    fun deliver(ringing: Boolean, send: (() -> Unit)?) {
+        if (!ringing || delivered || send == null) return
+        send()
+        delivered = true
+    }
+}
+
+internal data class TelecomOwnership(
+    val pending: Boolean,
+    val tracked: Boolean,
+    val remote: Boolean
+) {
+    fun deferMute(dedicated: Boolean) = pending || remote || (dedicated && tracked)
+
+    // A timed-out pending dial can still be in Telecom without a matching
+    // onCallAdded. Never infer an idle modem from the missing entry alone.
+    fun canRetire(inCall: Boolean?, disconnected: Boolean) =
+        !pending && inCall == false && (!tracked || disconnected)
+}
+
 /**
  * Non-UI Companion InCallService bound automatically by TelecomManager via CONTROL_INCALL_EXPERIENCE.
  * Keeps native system dialer untouched while enabling remote answer, hangup, and DTMF control.
@@ -55,6 +80,7 @@ open class BridgeInCallService : InCallService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var simController: DualSimTelecomController
+    private val quietSettings by lazy { QuietGatewaySettings(this) }
 
     override fun onCreate() {
         super.onCreate()
@@ -126,31 +152,29 @@ open class BridgeInCallService : InCallService() {
                     return
                 }
             }
-            if (this is HeadlessInCallService) {
-                runCatching { getSystemService(TelecomManager::class.java)?.silenceRinger() }
-            }
         }
 
-        val outboundId = if (isIncoming) null else {
-            val extras = details?.intentExtras
-            val marker = extras?.getString(EXTRA_BRIDGE_CALL_ID)
-                ?: extras?.getBundle(TelecomManager.EXTRA_OUTGOING_CALL_EXTRAS)?.getString(EXTRA_BRIDGE_CALL_ID)
-            consumeMatchingPendingOutboundCallId(remoteNumber, marker = marker)
+        val extras = details?.intentExtras
+        val marker = extras?.getString(EXTRA_BRIDGE_CALL_ID)
+            ?: extras?.getBundle(TelecomManager.EXTRA_OUTGOING_CALL_EXTRAS)?.getString(EXTRA_BRIDGE_CALL_ID)
+        // Publish the tracked call in the same critical section as consuming
+        // the pending dial. A racing remote hangup must always see one owner.
+        val entry = synchronized(Companion) {
+            val outboundId = if (isIncoming) null else
+                consumeMatchingPendingOutboundCallId(remoteNumber, marker = marker)
+            TrackedCall(
+                callId = outboundId ?: UUID.randomUUID().toString(),
+                call = call,
+                subId = subId,
+                slotIndex = slotIndex,
+                simLabel = simLabel,
+                remoteNumber = remoteNumber,
+                callerName = callerName,
+                isIncoming = isIncoming,
+                bridgedOutgoing = outboundId != null,
+                wasActive = currentState == Call.STATE_ACTIVE
+            ).also { callById[it.callId] = it }
         }
-        val callId = outboundId ?: UUID.randomUUID().toString()
-
-        val entry = TrackedCall(
-            callId = callId,
-            call = call,
-            subId = subId,
-            slotIndex = slotIndex,
-            simLabel = simLabel,
-            remoteNumber = remoteNumber,
-            callerName = callerName,
-            isIncoming = isIncoming,
-            bridgedOutgoing = outboundId != null,
-            wasActive = currentState == Call.STATE_ACTIVE
-        )
 
         val callback = object : Call.Callback() {
             override fun onStateChanged(call: Call, state: Int) {
@@ -158,10 +182,9 @@ open class BridgeInCallService : InCallService() {
             }
         }
         entry.callback = callback
-        callById[callId] = entry
         call.registerCallback(callback)
 
-        Log.i(TAG, "onCallAdded callId=$callId incoming=$isIncoming state=$currentState remote=$remoteNumber sim=$simLabel")
+        Log.i(TAG, "onCallAdded callId=${entry.callId} incoming=$isIncoming state=$currentState remote=$remoteNumber sim=$simLabel")
         handleTelecomStateChange(entry, currentState)
     }
 
@@ -179,20 +202,12 @@ open class BridgeInCallService : InCallService() {
 
     private fun handleTelecomStateChange(entry: TrackedCall, state: Int) {
         if (state == Call.STATE_RINGING && entry.isIncoming) {
-            synchronized(entry) {
-                if (!entry.inboundRingingDispatched) {
-                    entry.inboundRingingDispatched = true
-                    // Keep handset ringing without answering until iOS sends call.answer.
-                    observer?.onInboundCallRinging(
-                        entry.callId,
-                        entry.subId,
-                        entry.slotIndex,
-                        entry.simLabel,
-                        entry.remoteNumber,
-                        entry.callerName
-                    )
-                }
+            if (callById[entry.callId] !== entry || !entry.canAnswer) return
+            if (callById.size == 1 && (this is HeadlessInCallService || quietSettings.enabled)) {
+                runCatching { getSystemService(TelecomManager::class.java)?.silenceRinger() }
+                    .onFailure { Log.w(TAG, "Unable to silence incoming ringtone", it) }
             }
+            entry.dispatchRinging(observer)
             return
         }
         if (state == Call.STATE_ACTIVE) {
@@ -219,10 +234,24 @@ open class BridgeInCallService : InCallService() {
         val isIncoming: Boolean,
         val bridgedOutgoing: Boolean,
         @Volatile var wasActive: Boolean,
-        @Volatile var inboundRingingDispatched: Boolean = false,
+        @Volatile var answerSubmitted: Boolean = false,
         val dtmfMutex: Mutex = Mutex(),
         var callback: Call.Callback? = null
-    )
+    ) {
+        // Only a successful remote answer may take ownership of an incoming call.
+        // Keep this on the Telecom call through HOLD and late ACTIVE after cancellation.
+        val remotelyBridged: Boolean get() = bridgedOutgoing || answerSubmitted
+        val canAnswer: Boolean
+            get() = isIncoming && !wasActive && !answerSubmitted && call.details?.state == Call.STATE_RINGING
+
+        private val ringing = IncomingDispatch()
+
+        fun dispatchRinging(target: CallLifecycleObserver?) {
+            ringing.deliver(canAnswer && callById[callId] === this, target?.let {
+                { it.onInboundCallRinging(callId, subId, slotIndex, simLabel, remoteNumber, callerName) }
+            })
+        }
+    }
 
     companion object {
         private const val TAG = "BridgeInCallService"
@@ -240,7 +269,17 @@ open class BridgeInCallService : InCallService() {
         private var activeInstance: BridgeInCallService? = null
 
         @Volatile
-        var observer: CallLifecycleObserver? = null
+        private var observer: CallLifecycleObserver? = null
+
+        // Both service lifecycle methods and Telecom callbacks run on main.
+        internal fun attachObserver(target: CallLifecycleObserver) {
+            observer = target
+            callById.values.forEach { it.dispatchRinging(target) }
+        }
+
+        internal fun detachObserver(target: CallLifecycleObserver) {
+            if (observer === target) observer = null
+        }
 
         private var pendingOutbound: PendingOutbound? = null
 
@@ -269,6 +308,28 @@ open class BridgeInCallService : InCallService() {
         }
 
         @Synchronized
+        internal fun ownership(callId: String): TelecomOwnership {
+            val tracked = callById[callId]
+            return TelecomOwnership(
+                pending = hasPendingOutboundCall() && pendingOutbound?.callId == callId,
+                tracked = tracked != null,
+                remote = tracked?.remotelyBridged == true
+            )
+        }
+
+        // Called on main only, serialized with onCallAdded/onCallRemoved. A lost
+        // removal callback must not leave a tombstone blocking every future dial.
+        internal fun retireIfIdle(callId: String, inCall: Boolean?): Boolean {
+            val entry = callById[callId]
+            val disconnected = entry?.call?.details?.state == Call.STATE_DISCONNECTED
+            if (!ownership(callId).canRetire(inCall, disconnected)) return false
+            if (entry != null && callById.remove(callId, entry)) {
+                entry.callback?.let { entry.call.unregisterCallback(it) }
+            }
+            return true
+        }
+
+        @Synchronized
         internal fun consumeMatchingPendingOutboundCallId(
             observedRemoteNumber: String,
             nowMs: Long = System.currentTimeMillis(),
@@ -290,7 +351,16 @@ open class BridgeInCallService : InCallService() {
 
         fun hasActiveCalls(): Boolean = callById.isNotEmpty()
 
-        fun isBridgedOutgoing(callId: String): Boolean = callById[callId]?.bridgedOutgoing == true
+        internal fun isOnlyRemoteCall(callId: String): Boolean =
+            callById.size == 1 && isRemotelyBridged(callId) && isCallAlive(callId)
+
+        internal fun isTracked(callId: String): Boolean = resolveTrackedCall(callId) != null
+
+        fun isBridgedOutgoing(callId: String): Boolean = resolveTrackedCall(callId)?.bridgedOutgoing == true
+
+        internal fun isRemotelyBridged(callId: String): Boolean = resolveTrackedCall(callId)?.remotelyBridged == true
+
+        internal fun isIncomingRinging(callId: String): Boolean = resolveTrackedCall(callId)?.canAnswer == true
 
         fun isCallAlive(callId: String): Boolean {
             val c = callById[callId] ?: return false
@@ -324,24 +394,27 @@ open class BridgeInCallService : InCallService() {
 
         fun answerCall(callId: String): Boolean {
             val entry = resolveTrackedCall(callId) ?: return false
-            if (!entry.isIncoming || entry.call.details?.state != Call.STATE_RINGING) return false
-            return runCatching {
-                entry.call.answer(VideoProfile.STATE_AUDIO_ONLY)
-                Log.i(TAG, "Answered cellular call $callId (STATE_AUDIO_ONLY)")
-                true
-            }.getOrDefault(false)
+            if (!entry.canAnswer || callById[callId] !== entry) return false
+            runCatching { entry.call.answer(VideoProfile.STATE_AUDIO_ONLY) }
+                .onFailure { Log.w(TAG, "Telecom failed to answer $callId", it) }
+                .getOrElse { return false }
+            entry.answerSubmitted = true
+            Log.i(TAG, "Submitted cellular answer $callId (STATE_AUDIO_ONLY)")
+            return true
+        }
+
+        internal fun rejectRinging(callId: String): Boolean {
+            val entry = resolveTrackedCall(callId) ?: return false
+            if (!entry.canAnswer || callById[callId] !== entry) return false
+            return runCatching { entry.call.reject(false, null) }.isSuccess
         }
 
         fun rejectOrHangup(callId: String): Boolean {
             val entry = resolveTrackedCall(callId) ?: return false
-            return runCatching {
-                if (entry.call.details?.state == Call.STATE_RINGING) {
-                    entry.call.reject(false, null)
-                } else {
-                    entry.call.disconnect()
-                }
-                true
-            }.getOrDefault(false)
+            // Telecom can still report RINGING after answer(). A reject may then be
+            // ignored. A handset answer, on the other hand, must never be disconnected.
+            if (!entry.remotelyBridged) return rejectRinging(callId)
+            return runCatching { entry.call.disconnect() }.isSuccess
         }
 
         fun playDtmf(callId: String, digit: Char, durationMs: Long = 160L): Boolean {

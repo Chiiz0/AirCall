@@ -52,8 +52,8 @@ class Phase0DebugReceiver : BroadcastReceiver() {
             }
 
             ACTION_PHASE0_STOP_PROBE -> {
-                BridgeForegroundService.instance?.getAudioEngine()?.stopCallBridge()
-                probeFallbackEngine?.stopCallBridge()
+                BridgeForegroundService.instance?.getAudioEngine()?.stopProbe()
+                probeFallbackEngine?.stopProbe()
                 Log.i(TAG, "Stopped Phase 0 audio probe")
             }
 

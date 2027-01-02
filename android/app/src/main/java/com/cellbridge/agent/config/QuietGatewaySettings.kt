@@ -49,6 +49,8 @@ internal fun transitionCallVibration(
 /** Whole-device preferences. No work on the call path and no polling or notification hooks. */
 internal class QuietGatewaySettings(context: Context) {
     private val resolver = context.contentResolver
+    private val smsReceipts = context.createDeviceProtectedStorageContext()
+        .getSharedPreferences("gateway_sms_receipts", Context.MODE_PRIVATE)
     private val saved = context.createDeviceProtectedStorageContext()
         .getSharedPreferences("quiet_gateway", Context.MODE_PRIVATE)
 
@@ -57,7 +59,15 @@ internal class QuietGatewaySettings(context: Context) {
     val hasCallVibration = DeviceProfile.model.equals("PHB110", true) &&
         DeviceProfile.romFamily.startsWith("ColorOS V16.")
     val enabled: Boolean get() = saved.getBoolean(ENABLED, false)
-    val needsRestore: Boolean get() = saved.contains(VIBRATION)
+    private val inbox = SmsChannelGuard(context.applicationContext)
+    val needsRestore: Boolean get() = saved.contains(VIBRATION) || inbox.needsRestore
+    val inboxMuted: Boolean? get() = inbox.muted
+
+    // Never hold the vibration lock (also used on the main thread) during root I/O.
+    fun syncInbox(): Boolean {
+        if (!hasCallVibration && !inbox.needsRestore) return true
+        return inbox.sync { enabled && hasCallVibration }
+    }
 
     fun vibration(): Int? = runCatching {
         if (hasCallVibration) Settings.System.getInt(resolver, NOTIFICATION_ON_CONNECTED) else null
@@ -66,6 +76,7 @@ internal class QuietGatewaySettings(context: Context) {
     fun setEnabled(enable: Boolean): Boolean = synchronized(editLock) {
         if (enable && (!hasCallVibration || enabled || needsRestore)) return false
         if (!saved.edit().putBoolean(ENABLED, enable).commit()) return false
+        if (!enable) smsReceipts.edit().clear().apply()
         applyVibration(if (enable) QuietAction.ENABLE else QuietAction.DISABLE)
     }
 
@@ -82,7 +93,7 @@ internal class QuietGatewaySettings(context: Context) {
     }
 
     private fun applyVibration(action: QuietAction): Boolean {
-        val backup = if (needsRestore) {
+        val backup = if (saved.contains(VIBRATION)) {
             QuietBackup(saved.getInt(VIBRATION, 0), saved.getBoolean(RELEASED, false))
         } else null
         return transitionCallVibration(

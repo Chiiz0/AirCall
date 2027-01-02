@@ -12,93 +12,179 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.math.abs
 
-/** The signaling FIFO arms the guard. The Telecom callback consumes it exactly once. */
-internal class DisconnectWatch {
-    private var outgoing: String? = null
+/** One answer and one removal per owner. A removal retires an in-flight answer
+ * check even if the same call's media teardown is blocking the signaling FIFO. */
+internal class CallDisplayWatch {
+    private var owner: String? = null
+    private var incoming = false
     @Volatile private var generation = 0L
 
-    @Synchronized fun arm(id: String?) {
+    @Synchronized fun arm(id: String?, outbound: Boolean = true) {
         generation++
-        outgoing = id
+        owner = id
+        incoming = !outbound
     }
 
-    @Synchronized fun take(id: String): Long? {
-        if (outgoing != id) return null
-        outgoing = null
+    @Synchronized fun answer(id: String): Long? {
+        if (!incoming || owner != id) return null
+        incoming = false
         return generation
+    }
+
+    @Synchronized fun remove(id: String): Long? {
+        if (owner != id) return null
+        owner = null
+        return ++generation
     }
 
     fun current(token: Long) = generation == token
 }
 
-/** ColorOS wakes even a locked headless dialer at disconnect. Never override the
- * display controller or inject POWER. An explicit, recent Telecom wake must be
- * corroborated by both clocks. Unknown firmware formats fail open (leave it on). */
-internal object DisconnectWake {
+/** Only the system's OPlus Telecom wake on a locked phone is eligible. */
+internal object TelecomWake {
     const val WINDOW_MS = 2_500L
     private val stamp = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss.SSS", Locale.ROOT)
     private val wakeTime = Regex("""mLastWakeTime=(\d+)""")
     private val activity = Regex("""lastUserActivityTime=(\d+)""")
-    private const val marker = """screenwake=1000:"oplusTelecomPokeUserActivity""""
+    private const val DETAIL = "oplusTelecomPokeUserActivity"
+    private const val MARKER = "screenwake=1000:\"$DETAIL\""
+    private val logTime = Regex("""^(\d+)\.(\d{3})\s+1000\s+""")
+    private val eventTime = Regex("""\beventTime=(\d+),""")
 
     enum class Check(val retry: Boolean = false) {
         SCREEN_OFF(true), DRAINING(true), JUST_WOKE(true),
         CANCELLED, NEW_CALL, UNLOCKED, EXPIRED, UNKNOWN_WAKE, CLOCK_MISMATCH, USER_ACTIVITY, READY
     }
 
+    private fun matchesWallTime(line: String, at: Long, zone: ZoneId): Boolean =
+        listOf(-1L, 0L, 1L).any { day ->
+            // The battery timestamp omits the year. Compare milliseconds, including
+            // a possible minute, date or year rollover within the tolerance.
+            val local = Instant.ofEpochMilli(at).atZone(zone).plusDays(day)
+            val prefix = stamp.format(local).take(6)
+            if (!line.startsWith(prefix)) return@any false
+            val time = runCatching { java.time.LocalTime.parse(line.substring(6, 18)) }.getOrNull()
+                ?: return@any false
+            abs(local.with(time).toInstant().toEpochMilli() - at) <= 200L
+        }
+
+    // This ROM logs both the wake issuer and the exact PowerManager uptime.
+    // A missing pair can use the slower battery history path. An observed
+    // different wake (power button, lift, fingerprint, etc.) is a hard veto.
     fun inspect(
-        evidence: String, endedMs: Long, wallMs: Long, uptimeMs: Long, zone: ZoneId = ZoneId.systemDefault()
+        evidence: String, eventMs: Long, wallMs: Long, uptimeMs: Long, zone: ZoneId = ZoneId.systemDefault()
     ): Check {
-        if (wallMs - endedMs !in 0L..WINDOW_MS) return Check.EXPIRED
-        val line = evidence.lineSequence().lastOrNull { "screenwake=" in it }?.trim() ?: return Check.UNKNOWN_WAKE
-        if (!line.contains(marker)) return Check.UNKNOWN_WAKE
-        val wake = wakeTime.find(evidence)?.groupValues?.get(1)?.toLongOrNull() ?: return Check.UNKNOWN_WAKE
-        val last = activity.find(evidence)?.groupValues?.get(1)?.toLongOrNull() ?: return Check.UNKNOWN_WAKE
-        // OPlus follows its wake with userActivity. A later gesture is a veto.
-        if (last - wake !in 0L..200L) return Check.USER_ACTIVITY
+        if (wallMs - eventMs !in 0L..WINDOW_MS) return Check.EXPIRED
+        val (wake, last) = sample(evidence) ?: return Check.UNKNOWN_WAKE
+        if (last - wake !in 0L..200L || last > uptimeMs) return Check.USER_ACTIVITY
         val age = uptimeMs - wake
         if (age !in 0L..WINDOW_MS) return Check.EXPIRED
         val at = wallMs - age
-        if (abs(at - endedMs) > 1_500L) return Check.CLOCK_MISMATCH
-        // Battery history has wall time without a year. Compare its whole second
-        // with the clock projection, allowing for the Binder round trip.
-        if (listOf(-200L, 0L, 200L).none {
-            line.startsWith(stamp.format(Instant.ofEpochMilli(at + it).atZone(zone)).take(14) + ".")
-        }) return Check.CLOCK_MISMATCH
+        if (abs(at - eventMs) > 1_500L) return Check.CLOCK_MISMATCH
+
+        val logs = evidence.lineSequence().filter { "Waking up from " in it || "onWakeFullnessChanged:" in it }
+            .map { it.trim() }.toList()
+        if (logs.isNotEmpty()) {
+            if (logs.size != 2 ||
+                !logs[0].contains("PowerManagerService: Waking up from ") ||
+                !logs[0].endsWith("(uid=1000, reason=WAKE_REASON_APPLICATION, details=$DETAIL)...") ||
+                !logs[1].contains("OplusPowerManagerServiceFeature: onWakeFullnessChanged: wakefulness=1, reason=2,") ||
+                !logs[1].endsWith(", details=$DETAIL")) return Check.UNKNOWN_WAKE
+            if (eventTime.find(logs[1])?.groupValues?.get(1)?.toLongOrNull() != wake) return Check.CLOCK_MISMATCH
+            for (line in logs) {
+                val match = logTime.find(line) ?: return Check.UNKNOWN_WAKE
+                val logged = match.groupValues[1].toLong() * 1000 + match.groupValues[2].toLong()
+                if (abs(logged - at) > 200L) return Check.CLOCK_MISMATCH
+            }
+            return Check.READY
+        }
+
+        val line = evidence.lineSequence().lastOrNull { "screenwake=" in it }?.trim() ?: return Check.UNKNOWN_WAKE
+        if (!line.contains(MARKER)) return Check.UNKNOWN_WAKE
+        if (!matchesWallTime(line, at, zone)) return Check.CLOCK_MISMATCH
         return if (age < 100L) Check.JUST_WOKE else Check.READY
     }
 
-    // Keep only the timestamp and the final wake attribution. Wake locks may
-    // precede the marker, so never crop the source line by column number.
     const val POWER = "dumpsys power | grep -E 'mLastWakeTime=|lastUserActivityTime=' | head -n 2"
+    // Never export a general log stream. Only the last two system_server power
+    // events enter this process. Both commands are read-only and run in parallel.
+    const val FAST = "logcat -d -b system -v epoch -v uid --pid=\$(pidof system_server) " +
+        "-s OplusPowerManagerServiceFeature:D PowerManagerService:I 2>/dev/null | " +
+        "grep -E 'Waking up from |onWakeFullnessChanged: wakefulness=1,' | tail -n 2 & $POWER; wait"
     const val EVIDENCE = "dumpsys batterystats --history | grep -F screenwake= | tail -n 1 | " +
         """sed -n 's/^[[:space:]]*\([0-9-]* [0-9:.]*\).*\(screenwake=[0-9]*:"[^"]*"\).*/\1 \2/p'; """ + POWER
 
-    // Root startup can take time. Avoid sleeping through a new wake or touch
-    // arriving after the evidence check. Only decimal timestamps reach the shell.
-    fun sleepCommand(evidence: String): String {
-        val wake = requireNotNull(wakeTime.find(evidence)).groupValues[1]
-        val last = requireNotNull(activity.find(evidence)).groupValues[1]
-        return "now=\$($POWER); echo \"\$now\" | grep -qF 'mLastWakeTime=$wake ' && " +
-            "echo \"\$now\" | grep -qF 'lastUserActivityTime=$last ' && cmd input keyevent KEYCODE_SLEEP"
+    // Re-read both exact timestamps immediately before sleeping. No POWER key
+    // event (which can hang up a call), brightness change or forced panel state.
+    data class Sample(val wake: Long, val last: Long) {
+        fun delayedActivity(next: Sample): Boolean =
+            next.wake == wake && next.last > last && next.last - wake in 0L..200L
+    }
+
+    fun sample(text: String): Sample? {
+        val wake = wakeTime.find(text)?.groupValues?.get(1)?.toLongOrNull() ?: return null
+        val last = activity.find(text)?.groupValues?.get(1)?.toLongOrNull() ?: return null
+        return Sample(wake, last)
+    }
+
+    const val CHANGED = "ACTIVITY_CHANGED"
+
+    fun sleepCommand(sample: Sample, deadlineMs: Long): String {
+        // /proc/uptime and elapsedRealtime both include suspend. Compare whole
+        // centiseconds immediately before sleep, even if su started very late.
+        // Shell builtins avoid two more grep processes on this critical path.
+        return "now=\$($POWER); " +
+            "case \"\$now\" in *'mLastWakeTime=${sample.wake} '*) " +
+            "case \"\$now\" in *'lastUserActivityTime=${sample.last} '*) " +
+            "read -r up rest < /proc/uptime && " +
+            "[ \"\${up%.*}\${up#*.}\" -lt ${deadlineMs / 10} ] && cmd power sleep ;; " +
+            "*) printf '$CHANGED\\n%s\\n' \"\$now\" ;; esac ;; " +
+            "*) false ;; esac"
+    }
+}
+
+/** Short, fixed commands only. Read the shell's completion line directly.
+ * Android's timed Process.waitFor can sleep long past the actual command. */
+internal object DisplayShell {
+    private const val DONE = "__AIRCALL_DISPLAY_DONE__"
+    private const val FAILED = "__AIRCALL_DISPLAY_FAILED__"
+    fun script(command: String) = "{\n$command\n} && printf '\\n$DONE\\n' || printf '\\n$FAILED\\n'"
+
+    fun read(process: Process, deadline: Long, now: () -> Long): String? {
+        val buffer = ByteArray(4096)
+        var size = 0
+        val input = process.inputStream
+        while (now() < deadline && size < buffer.size) {
+            val available = input.available()
+            if (available == 0) {
+                if (!process.isAlive && input.available() == 0) return null
+                Thread.sleep(2)
+                continue
+            }
+            val n = input.read(buffer, size, minOf(available, buffer.size - size))
+            if (n <= 0) return null
+            size += n
+            if (buffer[size - 1] != '\n'.code.toByte()) continue
+            val text = String(buffer, 0, size, Charsets.UTF_8)
+            if (text.endsWith("\n$FAILED\n")) return null
+            if (text.endsWith("\n$DONE\n")) return text.removeSuffix("\n$DONE\n")
+        }
+        return null
     }
 }
 
 internal class TelecomDisplayGuard(private val context: Context, private val settings: QuietGatewaySettings) {
-    private val watch = DisconnectWatch()
+    private val watch = CallDisplayWatch()
     @Volatile var accessReady: Boolean? = null
         private set
 
-    // An ADB root shell does not imply that the gateway UID has been granted su.
-    // Called off the UI and call control threads. No key events during the check.
     fun checkAccess() {
         if (!settings.enabled || !settings.hasCallVibration) return
         val ready = runCatching {
-            val data = root("id -u; " + DisconnectWake.POWER).orEmpty()
+            val data = root("id -u; " + TelecomWake.POWER).orEmpty()
             data.lineSequence().firstOrNull()?.trim() == "0" &&
                 "mLastWakeTime=" in data && "lastUserActivityTime=" in data
         }.getOrDefault(false)
@@ -107,52 +193,93 @@ internal class TelecomDisplayGuard(private val context: Context, private val set
     }
 
     fun begin(callId: String, outbound: Boolean) {
-        watch.arm(callId.takeIf { outbound && settings.enabled && settings.hasCallVibration })
+        watch.arm(callId.takeIf { settings.enabled && settings.hasCallVibration }, outbound)
     }
 
     fun cancel() = watch.arm(null)
 
+    fun answered(callId: String, owns: () -> Boolean) {
+        val token = watch.answer(callId) ?: return
+        restore(token, "answer") {
+            owns() && BridgeInCallService.isOnlyRemoteCall(callId)
+        }
+    }
+
     fun removed(callId: String, idle: () -> Boolean) {
-        val token = watch.take(callId) ?: return
-        val ended = System.currentTimeMillis()
+        val token = watch.remove(callId) ?: return
+        restore(token, "removed") {
+            idle() && !BridgeInCallService.hasActiveCalls() &&
+                !context.getSystemService(TelecomManager::class.java).isInCall
+        }
+    }
+
+    private fun restore(token: Long, edge: String, eligible: () -> Boolean) {
+        val event = System.currentTimeMillis()
         val start = SystemClock.elapsedRealtime()
         thread(name = "AirCall-DisplayRestore", isDaemon = true) {
             fun elapsed() = SystemClock.elapsedRealtime() - start
             fun skipped(reason: String) {
-                Log.i("AirCallDisplay", "Skipped display restore reason=$reason elapsedMs=${elapsed()}")
+                Log.i("AirCallDisplay", "Skipped display restore edge=$edge reason=$reason elapsedMs=${elapsed()}")
             }
+            val power = context.getSystemService(PowerManager::class.java)
             fun check() = when {
-                !watch.current(token) || !settings.enabled -> DisconnectWake.Check.CANCELLED
-                elapsed() > DisconnectWake.WINDOW_MS -> DisconnectWake.Check.EXPIRED
-                BridgeInCallService.hasActiveCalls() || BridgeInCallService.hasPendingOutboundCall() ->
-                    DisconnectWake.Check.NEW_CALL
-                !context.getSystemService(KeyguardManager::class.java).isKeyguardLocked -> DisconnectWake.Check.UNLOCKED
-                !idle() || context.getSystemService(TelecomManager::class.java).isInCall -> DisconnectWake.Check.DRAINING
-                !context.getSystemService(PowerManager::class.java).isInteractive -> DisconnectWake.Check.SCREEN_OFF
-                else -> DisconnectWake.Check.READY
+                !watch.current(token) || !settings.enabled -> TelecomWake.Check.CANCELLED
+                elapsed() > TelecomWake.WINDOW_MS -> TelecomWake.Check.EXPIRED
+                BridgeInCallService.hasPendingOutboundCall() -> TelecomWake.Check.NEW_CALL
+                !context.getSystemService(KeyguardManager::class.java).isKeyguardLocked -> TelecomWake.Check.UNLOCKED
+                !eligible() -> TelecomWake.Check.DRAINING
+                !power.isInteractive -> TelecomWake.Check.SCREEN_OFF
+                else -> TelecomWake.Check.READY
             }
 
             runCatching {
-                // onCallRemoved, Telecom's idle state and the OEM wake are not ordered.
-                // Retry only unsettled states. A veto or an unknown cause is final.
-                val attempts = longArrayOf(150, 350, 700, 1_200)
+                // Wake and Telecom callbacks can arrive in either order. The
+                // answer runs independently of the blocking modem initialization.
+                val attempts = longArrayOf(0, 10, 25, 45, 75, 120, 180, 350, 700, 1_200)
                 for (at in attempts) {
                     Thread.sleep((at - elapsed()).coerceAtLeast(0))
                     var state = check()
-                    if (state == DisconnectWake.Check.READY) {
-                        val evidence = root(DisconnectWake.EVIDENCE) ?: return@thread skipped("NO_EVIDENCE")
-                        state = DisconnectWake.inspect(evidence, ended, System.currentTimeMillis(), SystemClock.uptimeMillis())
-                        if (state == DisconnectWake.Check.READY) {
-                            val finalState = check()
-                            if (finalState != DisconnectWake.Check.READY) return@thread skipped(finalState.name)
-                            val budget = DisconnectWake.WINDOW_MS - elapsed()
-                            if (budget <= 0) return@thread skipped("EXPIRED")
-                            if (root(DisconnectWake.sleepCommand(evidence), budget) == null) {
-                                return@thread skipped("CHANGED_OR_DENIED")
-                            }
-                            Log.i("AirCallDisplay", "Requested sleep after locked Telecom wake elapsedMs=${elapsed()}")
-                            return@thread
+                    var retry: TelecomWake.Sample? = null
+                    while (state == TelecomWake.Check.READY) {
+                        val fast = root(TelecomWake.FAST, TelecomWake.WINDOW_MS - elapsed()).orEmpty()
+                        val evidence = if (fast.contains("Waking up from ") || fast.contains("onWakeFullnessChanged:")) {
+                            fast
+                        } else root(TelecomWake.EVIDENCE, TelecomWake.WINDOW_MS - elapsed())
+                            ?: return@thread skipped("NO_EVIDENCE")
+                        state = TelecomWake.inspect(evidence, event, System.currentTimeMillis(), SystemClock.uptimeMillis())
+                        if (state != TelecomWake.Check.READY) {
+                            if (retry != null) return@thread skipped(state.name)
+                            break
                         }
+                        val sample = TelecomWake.sample(evidence) ?: return@thread skipped("NO_POWER")
+                        if (retry != null && sample != retry) return@thread skipped("CHANGED_AGAIN")
+                        val finalState = check()
+                        if (finalState != TelecomWake.Check.READY) return@thread skipped(finalState.name)
+                        val age = SystemClock.uptimeMillis() - sample.wake
+                        val budget = TelecomWake.WINDOW_MS - maxOf(elapsed(), age)
+                        if (budget <= 0) return@thread skipped("EXPIRED")
+                        val deadline = SystemClock.elapsedRealtime() + minOf(budget, 1_400L)
+                        val result = root(TelecomWake.sleepCommand(sample, deadline), budget)
+                            ?: return@thread skipped("CHANGED_OR_DENIED")
+                        if (result.startsWith(TelecomWake.CHANGED)) {
+                            // ColorOS can post its userActivity after wakeUp. Require
+                            // a fresh attribution and the same updated timestamps once.
+                            val next = TelecomWake.sample(result)
+                            if (retry != null || next == null || !sample.delayedActivity(next))
+                                return@thread skipped("USER_ACTIVITY")
+                            retry = next
+                            state = check()
+                            if (state != TelecomWake.Check.READY) return@thread skipped(state.name)
+                            continue
+                        }
+                        val requested = elapsed()
+                        for (i in 1..10) {
+                            if (!power.isInteractive || !watch.current(token)) break
+                            Thread.sleep(20)
+                        }
+                        Log.i("AirCallDisplay", "Telecom wake edge=$edge requestMs=$requested " +
+                            "rechecked=${retry != null} interactive=${power.isInteractive} elapsedMs=${elapsed()}")
+                        return@thread
                     }
                     if (!state.retry || at == attempts.last()) return@thread skipped(state.name)
                 }
@@ -161,12 +288,16 @@ internal class TelecomDisplayGuard(private val context: Context, private val set
     }
 
     private fun root(command: String, budgetMs: Long = 1_400): String? {
-        val process = ProcessBuilder("su", "-c", command).start()
+        if (budgetMs <= 0) return null
+        val deadline = SystemClock.elapsedRealtime() + minOf(1_400L, budgetMs)
+        val process = ProcessBuilder("su", "-c", DisplayShell.script(command)).start()
         return try {
-            if (!process.waitFor(minOf(1_400, budgetMs), TimeUnit.MILLISECONDS) || process.exitValue() != 0) return null
-            process.inputStream.bufferedReader().use { it.readText() }
+            DisplayShell.read(process, deadline, SystemClock::elapsedRealtime)
         } finally {
             if (process.isAlive) process.destroyForcibly()
+            runCatching { process.inputStream.close() }
+            runCatching { process.errorStream.close() }
+            runCatching { process.outputStream.close() }
         }
     }
 }

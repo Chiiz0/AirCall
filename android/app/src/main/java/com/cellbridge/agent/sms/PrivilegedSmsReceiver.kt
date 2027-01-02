@@ -88,7 +88,7 @@ object SmsIngestHub {
             .setIsFlashSms(isFlash)
             .build()
 
-        Log.i("SmsIngestHub", "Ingested inbound SMS msgId=${protoMsg.msgId} sim=$simLabel from=$sender flash=$isFlash")
+        Log.i("SmsIngestHub", "Ingested inbound SMS msgId=${protoMsg.msgId} flash=$isFlash")
         val target = synchronized(earlyBuffer) {
             val l = activeListener
             if (l == null) {

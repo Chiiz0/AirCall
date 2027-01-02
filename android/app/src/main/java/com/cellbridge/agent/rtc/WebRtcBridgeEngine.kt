@@ -164,12 +164,14 @@ class WebRtcBridgeEngine(
         latestTurnCreds = creds
     }
 
-    fun prepareMutedStandbyOffer(callId: String, onOfferReady: (String) -> Unit) {
-        ensureInitialized()
+    fun prepareMutedStandbyOffer(callId: String, dedicated: Boolean, onOfferReady: (String) -> Unit): Boolean {
         closeActiveSession()
+        // Protect dedicated gateways during ringing, before WebRTC setup. Leave
+        // the sender disabled and both cellular endpoints closed until ACTIVE.
+        if (dedicated && !audioEngine.prepareHandset(callId)) return false
         audioEngine.notifyIncomingRinging()
-
-        val pc = buildPeerConnection(callId) ?: return
+        ensureInitialized()
+        val pc = buildPeerConnection(callId) ?: return false
         val track = synchronized(stateLock) {
             currentCallId = callId
             peerConnection = pc
@@ -197,6 +199,7 @@ class WebRtcBridgeEngine(
                 onOfferReady(tuned.description)
             }
         }, constraints)
+        return true
     }
 
     fun acceptServerOffer(callId: String, sdpOffer: String, startMuted: Boolean = true): Boolean {
@@ -287,7 +290,7 @@ class WebRtcBridgeEngine(
      */
     fun activateDigitalCallAudio(callConnected: Boolean = false): Boolean {
         if (callConnected && !audioEngine.isCellularConnected) downlink.flush()
-        audioEngine.notifyCallConnected(callConnected)
+        if (!audioEngine.notifyCallConnected(callConnected)) return false
         if (audioEngine.isPhase0ProbeRunning) return false
         if (activeBridge != null && audioEngine.isCallAudioActive) return true
         val bridge = Any()

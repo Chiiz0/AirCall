@@ -9,10 +9,13 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.telecom.Call
 import android.telecom.DisconnectCause
+import android.telecom.TelecomManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.cellbridge.agent.R
@@ -48,6 +51,7 @@ import com.cellbridge.agent.shield.OemHarassmentSyncBridge
 import com.cellbridge.agent.shield.ShieldDecision
 import com.cellbridge.agent.signaling.SignalingClient
 import com.cellbridge.agent.sms.DualSimSmsSender
+import com.cellbridge.agent.sms.GatewaySmsReads
 import com.cellbridge.agent.sms.SmsContentObserver
 import com.cellbridge.agent.sms.SmsDeliveryCallbacks
 import com.cellbridge.agent.sms.SmsIngestHub
@@ -59,6 +63,35 @@ import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+
+/** Keep only an explicitly unsent offer. A successful WebSocket enqueue must
+ * never be replayed on a later reconnect (one PushKit notification per call). */
+internal class CurrentRingingOffer(
+    private val ringing: (String) -> Boolean,
+    private val send: (CallInboundRinging) -> Boolean
+) {
+    private var unsent: CallInboundRinging? = null
+    private var sentId: String? = null
+
+    @Synchronized fun submit(offer: CallInboundRinging) {
+        if (sentId == offer.callId || !ringing(offer.callId)) return
+        if (send(offer)) {
+            sentId = offer.callId
+            unsent = null
+        } else unsent = offer
+    }
+
+    @Synchronized fun reconnected() {
+        val offer = unsent ?: return
+        unsent = null
+        submit(offer)
+    }
+
+    @Synchronized fun clear(id: String) {
+        if (unsent?.callId == id) unsent = null
+        if (sentId == id) sentId = null
+    }
+}
 
 /**
  * Persistent unattended foreground service running on OnePlus 11 (PHB110).
@@ -80,9 +113,17 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
 
     private var callWakeLock: PowerManager.WakeLock? = null
     private val calls = BridgeCallHistory()
+    private val ringingOffer = CurrentRingingOffer(
+        ringing = { calls.owns(it) && BridgeInCallService.isIncomingRinging(it) },
+        send = { offer -> signalingClient.sendEnvelope("call.inbound_ringing") { setCallInboundRinging(offer) } }
+    )
+    private val submissionLock = Any()
+    private var stopping = false
+    private val disconnectChecks = Handler(Looper.getMainLooper())
     private val activeBridgedCallId: String? get() = calls.activeId
     private val notificationState = GatewayNotificationState("Initializing ${DeviceProfile.displayModelLabel()} Gateway...")
     private val quietSettings by lazy { QuietGatewaySettings(this) }
+    private val smsReads by lazy { GatewaySmsReads(applicationContext, quietSettings) }
 
     private val displayGuard by lazy { TelecomDisplayGuard(this, quietSettings) }
 
@@ -90,12 +131,20 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         super.onCreate()
         instance = this
         config = GatewayConfig(this)
-        resetIdleAudioStateIfNoActiveCall()
         startPersistentNotification()
         if (!quietSettings.serviceStarted()) Log.w(TAG, "Some dedicated gateway settings could not be applied")
 
         telecomController = DualSimTelecomController(this)
-        audioEngine = AdaptiveCallAudioEngine(this)
+        audioEngine = drainingAudio?.also { drainingAudio = null } ?: AdaptiveCallAudioEngine(applicationContext)
+        resetIdleAudioStateIfNoActiveCall()
+        audioEngine.onMediaFailure = { id ->
+            signalingClient.dispatchCallEvent {
+                if (calls.owns(id)) {
+                    BridgeInCallService.rejectRinging(id)
+                    failMedia(id, "Unable to maintain isolated cellular audio")
+                }
+            }
+        }
         smsSender = DualSimSmsSender(this)
         smsObserver = SmsContentObserver(this)
         blockedCallObserver = BlockedCallLogObserver(this)
@@ -109,6 +158,7 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         }
 
         signalingClient = SignalingClient(
+            onSmsAccepted = smsReads::accepted,
             context = this,
             isCallActive = { activeBridgedCallId != null },
             onEnvelopeReceived = ::handleServerEnvelope,
@@ -118,6 +168,7 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
                     simStateMonitor.emitCurrentSnapshot()
                 }
                 if (online) {
+                    ringingOffer.reconnected()
                     CallShieldEngine.consumePendingOemSyncedPolicy(applicationContext)?.let { pendingOem ->
                         signalingClient.sendReliableControlEnvelope("shield.policy_update") {
                             setCallShieldPolicy(pendingOem)
@@ -196,14 +247,14 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
             }
         )
 
-        BridgeInCallService.observer = this
         CallShieldHub.onIntercepted = { entry ->
             signalingClient.ensureConnectedOrProbe()
             signalingClient.sendReliableControlEnvelope("call.intercepted") { setCallIntercepted(entry) }
         }
         SmsIngestHub.listener = { inbound ->
             signalingClient.ensureConnectedOrProbe()
-            signalingClient.sendReliableInboundSms(inbound)
+            val localArrival = if (quietSettings.enabled) System.currentTimeMillis() else 0L
+            signalingClient.sendReliableInboundSms(inbound, localArrival)
         }
         SmsDeliveryCallbacks.onResult = { result ->
             signalingClient.sendReliableControlEnvelope("sms.send_result") { setSmsSendResult(result) }
@@ -218,13 +269,17 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
                 oemHarassmentSync.start()
             }
             displayGuard.checkAccess()
+            quietSettings.syncInbox()
         }.start()
 
+        smsReads.resume()
         smsObserver.register()
         blockedCallObserver.register()
         hardwareGuardian.start()
         simStateMonitor.start()
         signalingClient.start()
+        BridgeInCallService.attachObserver(this)
+        audioEngine.waitingForRemoval()?.let(::checkRemovalLater)
 
         Log.i(TAG, "BridgeForegroundService fully started")
     }
@@ -237,27 +292,49 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
     }
 
     override fun onDestroy() {
+        synchronized(submissionLock) { stopping = true }
+        val dedicated = quietSettings.enabled
         displayGuard.cancel()
         if (!quietSettings.serviceStopping()) Log.w(TAG, "Some dedicated gateway settings could not be restored")
         if (instance === this) {
             instance = null
         }
-        BridgeInCallService.observer = null
+        BridgeInCallService.detachObserver(this)
         CallShieldHub.onIntercepted = null
         CallShieldHub.onMigratedPolicyReady = null
         SmsIngestHub.listener = null
         SmsDeliveryCallbacks.onResult = null
 
         smsObserver.unregister()
+        smsReads.close()
         blockedCallObserver.unregister()
         if (::oemHarassmentSync.isInitialized) {
             oemHarassmentSync.stop()
         }
         simStateMonitor.stop()
         hardwareGuardian.stop()
-        rtcEngine.shutdown()
-        audioEngine.stopCallBridge()
         signalingClient.stop()
+        disconnectChecks.removeCallbacksAndMessages(null)
+        audioEngine.onMediaFailure = null
+        audioEngine.handsetOwner()?.let { id ->
+            val ownership = BridgeInCallService.ownership(id)
+            if (ownership.deferMute(dedicated)) {
+                audioEngine.deferHandsetRelease(id)
+                if (ownership.remote) BridgeInCallService.rejectOrHangup(id)
+                else if (dedicated) BridgeInCallService.rejectRinging(id)
+            }
+        }
+        try {
+            rtcEngine.shutdown()
+        } finally {
+            val waiting = audioEngine.waitingForRemoval()
+            if (waiting == null) audioEngine.shutdown()
+            else {
+                // disconnect() is asynchronous, even during an explicit service stop.
+                drainingAudio = audioEngine
+                checkRemovalLater(waiting)
+            }
+        }
         releaseCallWakeLock()
         super.onDestroy()
     }
@@ -274,11 +351,11 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         callerNumber: String,
         callerName: String
     ) = signalingClient.dispatchCallEvent {
-        if (!calls.isNew(callId) || !BridgeInCallService.isCallAlive(callId)) return@dispatchCallEvent
+        if (!calls.isNew(callId) || !BridgeInCallService.isIncomingRinging(callId)) return@dispatchCallEvent
         signalingClient.ensureConnectedOrProbe()
 
         // Call-waiting isolation: never tear down an ongoing call's WebRTC/audio session for a 2nd incoming call!
-        val currentBridged = activeBridgedCallId
+        val currentBridged = activeBridgedCallId ?: audioEngine.waitingForRemoval()
         if (currentBridged != null && currentBridged != callId) {
             Log.w(TAG, "Auto-rejecting 2nd incoming call $callId ($callerNumber) while $currentBridged is active")
             calls.end(callId)
@@ -301,13 +378,9 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         displayGuard.begin(callId, outbound = false)
         acquireCallWakeLock()
         // Pre-establish muted WebRTC standby offer while handset stays ringing (not yet answered)
-        rtcEngine.prepareMutedStandbyOffer(callId) { sdpOffer ->
-            if (activeBridgedCallId != callId || !BridgeInCallService.isCallAlive(callId)) {
-                Log.i(TAG, "Suppressing call.inbound_ringing for short-lived call $callId that already ended")
-                return@prepareMutedStandbyOffer
-            }
-            signalingClient.sendEnvelope("call.inbound_ringing") {
-                setCallInboundRinging(
+        val prepared = runCatching {
+            rtcEngine.prepareMutedStandbyOffer(callId, quietSettings.enabled) { sdpOffer ->
+                ringingOffer.submit(
                     CallInboundRinging.newBuilder()
                         .setCallId(callId)
                         .setSubId(subId)
@@ -319,6 +392,10 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
                         .build()
                 )
             }
+        }.onFailure { Log.e(TAG, "Could not prepare incoming bridge", it) }.getOrDefault(false)
+        if (!prepared && BridgeInCallService.isCallAlive(callId)) {
+            BridgeInCallService.rejectRinging(callId)
+            failMedia(callId, "Unable to prepare incoming bridge")
         }
     }
 
@@ -330,15 +407,30 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         simLabel: String,
         remoteNumber: String
     ) = signalingClient.dispatchCallEvent {
-        // The remote hangup can reach us before Telecom adds the outgoing Call.
-        if (calls.isEnded(callId)) {
-            if (BridgeInCallService.isBridgedOutgoing(callId) && BridgeInCallService.isCallAlive(callId)) {
+        // An outgoing Call can arrive after cancellation. An incoming answer can
+        // also reach ACTIVE after a hangup raced Telecom's asynchronous answer().
+        if (calls.isEnded(callId) || audioEngine.waitingForRemoval() == callId) {
+            if (BridgeInCallService.isRemotelyBridged(callId) && BridgeInCallService.isCallAlive(callId)) {
                 BridgeInCallService.rejectOrHangup(callId)
             }
             return@dispatchCallEvent
         }
-        // A resumed held call or a handset-only call has no WebRTC leg to activate.
-        if (activeBridgedCallId != callId || !BridgeInCallService.isCallAlive(callId)) return@dispatchCallEvent
+        if (!calls.owns(callId) || !BridgeInCallService.isCallAlive(callId)) return@dispatchCallEvent
+        if (!BridgeInCallService.isRemotelyBridged(callId)) {
+            // The user answered on the Android handset while our muted offer was
+            // pending. Release only that offer and leave the cellular call alone.
+            if (telecomState == Call.STATE_ACTIVE || telecomState == Call.STATE_HOLDING) {
+                endBridge(callId)
+                signalingClient.sendReliableControlEnvelope("call.hangup") {
+                    setCallHangup(CallHangup.newBuilder().setCallId(callId)
+                        .setReason(HangupReason.HANGUP_REASON_NORMAL_CLEARING)
+                        .setDetail("Answered on Android handset").build())
+                }
+            }
+            return@dispatchCallEvent
+        }
+        if ((telecomState == Call.STATE_CONNECTING || telecomState == Call.STATE_DIALING) &&
+            !BridgeInCallService.isBridgedOutgoing(callId)) return@dispatchCallEvent
 
         val mapped = when (telecomState) {
             Call.STATE_CONNECTING -> {
@@ -359,8 +451,15 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
             Call.STATE_ACTIVE -> {
                 acquireCallWakeLock()
                 promoteForegroundCallMode(inCall = true)
-                audioEngine.notifyCallAlerting(false)
-                rtcEngine.activateDigitalCallAudio(callConnected = true)
+                val ready = runCatching {
+                    audioEngine.notifyCallAlerting(false)
+                    rtcEngine.activateDigitalCallAudio(callConnected = true)
+                }.onFailure { Log.e(TAG, "Connected call audio initialization failed", it) }.getOrDefault(false)
+                if (!BridgeInCallService.isCallAlive(callId)) return@dispatchCallEvent
+                if (!ready) {
+                    failMedia(callId, "Unable to start connected call audio")
+                    return@dispatchCallEvent
+                }
                 CallState.CALL_STATE_ACTIVE
             }
             Call.STATE_HOLDING -> {
@@ -392,8 +491,13 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
     ) {
         // Only onCallRemoved confirms a cellular disconnect. The iPhone may already
         // have ended our bridge, with its RTC teardown still blocking the FIFO.
-        displayGuard.removed(callId) { activeBridgedCallId == null }
+        displayGuard.removed(callId) { activeBridgedCallId.let { it == null || it == callId } }
         signalingClient.dispatchCallEvent {
+            audioEngine.telecomRemoved(callId)
+            if (activeBridgedCallId == null && !BridgeInCallService.hasActiveCalls() &&
+                !runCatching { getSystemService(TelecomManager::class.java).isInCall }.getOrDefault(true)) {
+                audioEngine.recoverIdleMute()
+            }
             // Remote cancellations have already ended the bridge. Never forget their IDs
             // when Telecom confirms removal, or a replayed dial could place a second call.
             if (!calls.owns(callId)) return@dispatchCallEvent
@@ -434,10 +538,25 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
                 rtcEngine.updateTurnCredentials(env.turnCredentials)
             }
 
-            env.hasCallAnswer() -> {
-                val callId = env.callAnswer.callId
-                if (calls.owns(callId)) BridgeInCallService.answerCall(callId)
-            }
+            env.hasCallAnswer() -> calls.requestAnswer(
+                id = env.callAnswer.callId,
+                ringing = BridgeInCallService.Companion::isIncomingRinging,
+                prepare = { callId ->
+                    promoteForegroundCallMode(inCall = true)
+                    audioEngine.prepareIncomingAnswer(callId)
+                },
+                enqueue = signalingClient::dispatchCallEvent,
+                recheck = audioEngine::recheckBeforeAnswer,
+                submit = { id ->
+                    synchronized(submissionLock) { !stopping && BridgeInCallService.answerCall(id) }.also { submitted ->
+                        if (submitted) displayGuard.answered(id) { calls.owns(id) }
+                    }
+                },
+                failed = { callId, detail ->
+                    BridgeInCallService.rejectRinging(callId)
+                    failMedia(callId, detail)
+                }
+            )
 
             env.hasCallReject() || env.hasCallHangup() -> {
                 val callId = if (env.hasCallReject()) env.callReject.callId else env.callHangup.callId
@@ -449,7 +568,8 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
                 if (!calls.isNew(dial.callId)) return
                 // A new relay or a reconnect may have lost the previous call's state.
                 // Never replace a live cellular call with another offer on this single-ADM gateway.
-                val busy = activeBridgedCallId != null || BridgeInCallService.hasActiveCalls() ||
+                val busy = activeBridgedCallId != null || audioEngine.waitingForRemoval() != null ||
+                    BridgeInCallService.hasActiveCalls() ||
                     BridgeInCallService.hasPendingOutboundCall() ||
                     getSystemService(android.telecom.TelecomManager::class.java).isInCall
                 if (busy || dial.sdpOffer.isBlank()) {
@@ -466,9 +586,9 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
                     promoteForegroundCallMode(inCall = true)
                     val ready = rtcEngine.acceptServerOffer(dial.callId, dial.sdpOffer, startMuted = false)
                     audioEngine.notifyCallAlerting(false)
-                    val active = ready && rtcEngine.activateDigitalCallAudio(callConnected = false)
-                    if (active) audioEngine.prepareOutgoingRingback()
-                    active
+                    val active = ready && audioEngine.prepareHandset(dial.callId) &&
+                        rtcEngine.activateDigitalCallAudio(callConnected = false)
+                    active && audioEngine.prepareOutgoingRingback()
                 }.onFailure { Log.e(TAG, "Outbound media initialization failed", it) }.getOrDefault(false)
                 if (!prepared) {
                     failDial(dial.callId, HangupReason.HANGUP_REASON_MEDIA_FAILURE, "Unable to start digital call audio")
@@ -478,8 +598,16 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
                 // FIFO before committing the outgoing call to Telecom.
                 signalingClient.dispatchCallEvent {
                     if (!calls.owns(dial.callId)) return@dispatchCallEvent
+                    if (!audioEngine.recheckBeforeAnswer(dial.callId)) {
+                        failMedia(dial.callId, "Unable to isolate handset before dialing")
+                        return@dispatchCallEvent
+                    }
                     val placed = runCatching {
-                        telecomController.placeOutgoingCall(dial.calleeNumber, subId = dial.subId, bridgeCallId = dial.callId)
+                        synchronized(submissionLock) {
+                            !stopping && telecomController.placeOutgoingCall(
+                                dial.calleeNumber, subId = dial.subId, bridgeCallId = dial.callId
+                            )
+                        }
                     }.getOrDefault(false)
                     if (!placed) failDial(dial.callId, HangupReason.HANGUP_REASON_NO_CARRIER, "TelecomManager.placeCall failed")
                 }
@@ -628,12 +756,53 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
 
     private fun endBridge(callId: String, disconnect: Boolean = false) {
         if (!calls.end(callId)) return
+        ringingOffer.clear(callId)
+        val keepMuted = BridgeInCallService.ownership(callId).deferMute(quietSettings.enabled)
+        if (keepMuted && audioEngine.deferHandsetRelease(callId)) {
+            checkRemovalLater(callId)
+        }
         // Keep a placed but unmatched request until onCallAdded or TTL. No handset
         // call can be selected merely because its ID was supplied by the peer.
         if (disconnect && BridgeInCallService.isCallAlive(callId)) BridgeInCallService.rejectOrHangup(callId)
-        runCatching { rtcEngine.closeActiveSession() }.onFailure { Log.e(TAG, "Media teardown failed", it) }
+        runCatching { rtcEngine.closeActiveSession() }.onFailure {
+            Log.e(TAG, "Media teardown failed", it)
+            if (!audioEngine.isPhase0ProbeRunning) audioEngine.stopCallBridge()
+        }
         promoteForegroundCallMode(inCall = false)
         releaseCallWakeLock()
+    }
+
+    // Normally onCallRemoved wins. Handle lost callbacks and unmatched dial requests
+    // without releasing a new call's mute or relying on a fixed hangup delay.
+    private fun checkRemovalLater(callId: String) {
+        disconnectChecks.postDelayed({
+            val detached = drainingAudio === audioEngine
+            if (!detached && instance !== this) return@postDelayed
+            if (audioEngine.waitingForRemoval() != callId) return@postDelayed
+            // Inspect and retire on main, serialized with Telecom add/remove.
+            // After stop there is no observer to cancel a late outgoing call.
+            if (BridgeInCallService.isRemotelyBridged(callId) &&
+                BridgeInCallService.isCallAlive(callId)) BridgeInCallService.rejectOrHangup(callId)
+            val inCall = runCatching { getSystemService(TelecomManager::class.java).isInCall }.getOrNull()
+            if (!BridgeInCallService.retireIfIdle(callId, inCall)) {
+                checkRemovalLater(callId)
+            } else if (detached) {
+                drainingAudio = null
+                audioEngine.shutdown()
+            } else {
+                signalingClient.dispatchCallEvent { audioEngine.telecomRemoved(callId) }
+            }
+        }, 1_000L)
+    }
+
+    private fun failMedia(callId: String, detail: String) {
+        if (!calls.owns(callId)) return
+        Log.e(TAG, detail)
+        endBridge(callId, disconnect = BridgeInCallService.isRemotelyBridged(callId))
+        signalingClient.sendReliableControlEnvelope("call.hangup") {
+            setCallHangup(CallHangup.newBuilder().setCallId(callId)
+                .setReason(HangupReason.HANGUP_REASON_MEDIA_FAILURE).setDetail(detail).build())
+        }
     }
 
     private fun failDial(callId: String, reason: HangupReason, detail: String) {
@@ -705,20 +874,21 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
     }
 
     private fun resetIdleAudioStateIfNoActiveCall() {
-        if (BridgeInCallService.hasActiveCalls()) return
+        if (audioEngine.waitingForRemoval() != null || BridgeInCallService.hasActiveCalls()) return
         runCatching {
+            if (getSystemService(TelecomManager::class.java).isInCall) return
             val am = getSystemService(AudioManager::class.java)
-            if (am.mode != AudioManager.MODE_NORMAL) {
-                am.mode = AudioManager.MODE_NORMAL
-            }
-            if (am.isStreamMute(AudioManager.STREAM_VOICE_CALL)) {
-                am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_UNMUTE, 0)
-            }
+            if (am.mode != AudioManager.MODE_NORMAL) am.mode = AudioManager.MODE_NORMAL
+            audioEngine.recoverIdleMute()
         }
     }
 
     private fun buildNotification(statusText: String): Notification {
+        val dedicated = quietSettings.enabled
         return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setLocalOnly(dedicated)
+            .setVisibility(if (dedicated) NotificationCompat.VISIBILITY_SECRET else NotificationCompat.VISIBILITY_PRIVATE)
             .setContentTitle("AirCall (${DeviceProfile.displayModelLabel()})")
             .setContentText(statusText)
             .setSmallIcon(R.drawable.ic_stat_cellbridge)
@@ -738,6 +908,10 @@ class BridgeForegroundService : Service(), CallLifecycleObserver {
         @Volatile
         var instance: BridgeForegroundService? = null
             private set
+
+        // Main thread only. A fast service restart takes over the existing mute
+        // guard so that an old cleanup cannot unmute a new call.
+        private var drainingAudio: AdaptiveCallAudioEngine? = null
 
         private val pendingCloudLookups = ConcurrentHashMap<String, CompletableFuture<ShieldLookupResponse>>()
 

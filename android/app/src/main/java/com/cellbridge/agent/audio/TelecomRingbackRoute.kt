@@ -21,9 +21,12 @@ internal class TelecomRingbackRoute(private val context: Context) {
     private var sink: AudioRecord? = null
 
     @Synchronized
-    fun start() {
-        if (policy != null) return
-        runCatching {
+    fun start(): Boolean {
+        if (policy != null) return runCatching {
+            sink?.recordingState == AudioRecord.RECORDSTATE_RECORDING &&
+                sink?.routedDevice?.type == AudioDeviceInfo.TYPE_REMOTE_SUBMIX
+        }.getOrDefault(false)
+        return runCatching {
             // System APIs gated by MODIFY_AUDIO_ROUTING, like the call redirection APIs.
             val pkg = "android.media.audiopolicy."
             val ruleClass = Class.forName(pkg + "AudioMixingRule")
@@ -69,7 +72,7 @@ internal class TelecomRingbackRoute(private val context: Context) {
         }.onFailure {
             Log.w(TAG, "Telecom signalling submix unavailable: ${it.cause ?: it}")
             stop()
-        }
+        }.isSuccess
     }
 
     @Synchronized

@@ -1,10 +1,7 @@
 package com.cellbridge.agent.audio
 
 import android.annotation.SuppressLint
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -23,7 +20,7 @@ import kotlin.concurrent.timer
 
 /**
  * Strategy B (Fallback): Direct AudioDeviceInfo.TYPE_TELEPHONY device binding for customized ROM builds.
- * Routes uplink PCM frames to TYPE_TELEPHONY output, reads VOICE_DOWNLINK input, and mutes physical handset output.
+ * Routes uplink PCM frames to TYPE_TELEPHONY output, reads VOICE_DOWNLINK input, under the engine-owned handset mute guard.
  */
 class TelephonyDeviceAudioStrategy internal constructor(
     private val context: Context,
@@ -48,61 +45,11 @@ class TelephonyDeviceAudioStrategy internal constructor(
     override val downlinkSource: Int?
         get() = downlinkRecord?.audioSource
     @Volatile private var uplinkTrack: AudioTrack? = null
+    private val txGuard = TelephonyTxGuard()
     private var captureThread: Thread? = null
     private val rxLock = Any()
     private val recovery = TelephonyRxRecovery()
     private var readWatchdog: Timer? = null
-    private var wasVoiceStreamMutedByUs: Boolean = false
-    private var wasMicMutedByUs: Boolean = false
-    private var protecting = false
-    private val volumeGuard = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1) == AudioManager.STREAM_VOICE_CALL) {
-                synchronized(this@TelephonyDeviceAudioStrategy) {
-                    if (protecting) muteVoiceOutput()
-                }
-            }
-        }
-    }
-
-    // Telecom can restore the call volume on DIALING -> ACTIVE. Listen for
-    // that change until the last RX/TX stream has been released.
-    @Synchronized
-    internal fun protectHandset() {
-        if (!protecting) {
-            protecting = true
-            runCatching {
-                val filter = IntentFilter("android.media.VOLUME_CHANGED_ACTION").apply {
-                    addAction("android.media.STREAM_MUTE_CHANGED_ACTION")
-                }
-                context.registerReceiver(volumeGuard, filter, Context.RECEIVER_EXPORTED)
-            }.onFailure { Log.w(TAG, "Voice volume guard unavailable", it) }
-        }
-        recheckHandsetMute()
-    }
-
-    // A delayed check cannot re-register the receiver or mute a later call.
-    @Synchronized
-    internal fun recheckHandsetMute() {
-        if (!protecting) return
-        muteVoiceOutput()
-        runCatching {
-            if (!audioManager.isMicrophoneMute) {
-                audioManager.isMicrophoneMute = true
-                wasMicMutedByUs = true
-            }
-        }
-    }
-
-    private fun muteVoiceOutput() {
-        runCatching {
-            if (!audioManager.isStreamMute(AudioManager.STREAM_VOICE_CALL)) {
-                audioManager.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_MUTE, 0)
-                wasVoiceStreamMutedByUs = true
-            }
-        }
-    }
-
     override val consecutiveReadErrors: Int get() = recovery.consecutiveErrors
 
     @SuppressLint("MissingPermission")
@@ -137,55 +84,13 @@ class TelephonyDeviceAudioStrategy internal constructor(
                 return false
             }
 
-            // Protect before opening any fallback input or starting playback,
-            // including explicit direct mode where A did not run beforehand.
-            protectHandset()
-            val frameBytes = WavPcmToolkit.frameBytesForRate(rate)
-            val minPlayBuf = AudioTrack.getMinBufferSize(
-                rate,
-                AudioFormat.CHANNEL_OUT_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(frameBytes * 4)
-
             val record = openRx(rate, allowMixedProbe, pinnedRecognition) ?: return false
 
-            val track = try {
-                AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(rate)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(minPlayBuf)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
-                    .build()
-            } catch (error: Exception) {
-                // A rejected TX format must not keep RX open during the next rate attempt.
+            val track = openTx(rate, telephonyOut) ?: run {
                 releaseRx(record)
-                throw error
-            }
-            val routed = runCatching {
-                track.state == AudioTrack.STATE_INITIALIZED && track.setPreferredDevice(telephonyOut) && run {
-                    track.play()
-                    track.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY
-                }
-            }.getOrDefault(false)
-            if (!routed) {
-                releaseRx(record)
-                track.stopAndRelease()
                 return false
             }
 
-            protectHandset()
             this.sampleRateHz = rate
             this.downlinkRecord = record
             this.uplinkTrack = track
@@ -199,6 +104,39 @@ class TelephonyDeviceAudioStrategy internal constructor(
             Log.w(TAG, "Strategy B start failed @ ${rate}Hz: ${err.message}")
             false
         }
+    }
+
+    private fun openTx(rate: Int, output: AudioDeviceInfo): AudioTrack? {
+        val track = runCatching {
+            val minBytes = AudioTrack.getMinBufferSize(
+                rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(WavPcmToolkit.frameBytesForRate(rate) * 4)
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(rate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+                .build()
+        }.getOrNull() ?: return null
+        val routed = runCatching {
+            track.state == AudioTrack.STATE_INITIALIZED && track.setPreferredDevice(output) &&
+                track.startTelephonyTx()
+        }.getOrDefault(false)
+        if (routed) return track
+        track.stopAndRelease()
+        return null
     }
 
     @SuppressLint("MissingPermission")
@@ -314,12 +252,28 @@ class TelephonyDeviceAudioStrategy internal constructor(
     }
 
     override fun writeUplinkFrame(pcm20ms: ByteArray): Boolean {
-        if (!running.get()) return false
         val track = uplinkTrack ?: return false
-        val written = runCatching {
-            track.write(pcm20ms, 0, pcm20ms.size, AudioTrack.WRITE_BLOCKING)
-        }.getOrDefault(-1)
-        return written == pcm20ms.size
+        return txGuard.write(track, pcm20ms,
+            current = { running.get() && uplinkTrack === track },
+            repair = { repairUplink(track) }
+        )
+    }
+
+    @Synchronized
+    private fun repairUplink(lost: AudioTrack) {
+        if (!running.get() || uplinkTrack !== lost) return
+        val next = routes.repair {
+            runCatching {
+                audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY }
+                    ?.let { openTx(sampleRateHz, it) }
+            }.getOrNull()
+        }
+        Log.w(TAG, "Direct TX interrupted, restored=${next != null}")
+        if (next != null) {
+            uplinkTrack = next
+            lost.stopAndRelease()
+        }
     }
 
     @Synchronized
@@ -347,27 +301,6 @@ class TelephonyDeviceAudioStrategy internal constructor(
 
             runCatching { uplinkTrack?.release() }
             uplinkTrack = null
-
-            if (protecting) {
-                protecting = false
-                runCatching { context.unregisterReceiver(volumeGuard) }
-            }
-            if (wasVoiceStreamMutedByUs) {
-                wasVoiceStreamMutedByUs = false
-                runCatching {
-                    audioManager.adjustStreamVolume(
-                        AudioManager.STREAM_VOICE_CALL,
-                        AudioManager.ADJUST_UNMUTE,
-                        0
-                    )
-                }
-            }
-            if (wasMicMutedByUs) {
-                wasMicMutedByUs = false
-                runCatching {
-                    audioManager.isMicrophoneMute = false
-                }
-            }
         }
     }
 

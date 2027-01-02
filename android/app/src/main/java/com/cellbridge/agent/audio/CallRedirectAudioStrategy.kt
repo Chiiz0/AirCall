@@ -1,10 +1,7 @@
 package com.cellbridge.agent.audio
 
 import android.annotation.SuppressLint
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -74,17 +71,15 @@ class CallRedirectAudioStrategy internal constructor(
 
     @Volatile
     private var uplinkTrack: AudioTrack? = null
+    private val txGuard = TelephonyTxGuard()
+    @Volatile private var rebindingTx = false
     override val isUplinkReady: Boolean
-        get() = running.get() && uplinkTrack != null
+        get() = running.get() && !rebindingTx && uplinkTrack != null
     @Volatile var uplinkFailed = false
         private set
 
     private var captureThread: Thread? = null
     private var modeGuardListener: AudioManager.OnModeChangedListener? = null
-    private var volumeGuardReceiver: BroadcastReceiver? = null
-    private var mutedVoiceStreamCompat: Boolean = false
-    private var mutedMicCompat: Boolean = false
-
     val uplinkFramesWritten = AtomicLong(0L)
 
     @Volatile
@@ -98,7 +93,7 @@ class CallRedirectAudioStrategy internal constructor(
         get() = running.get() &&
             downlinkRecord?.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY &&
             ((deferUplink && uplinkTrack == null) ||
-                uplinkTrack?.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY)
+                uplinkTrack?.isTelephonyTx() == true)
 
     val routedSummary: String
         get() {
@@ -130,7 +125,6 @@ class CallRedirectAudioStrategy internal constructor(
                 if (!allowInCallModeCompat) {
                     registerContinuousModeGuard()
                 }
-                if (allowInCallModeCompat) registerVoiceStreamMuteGuard()
                 return true
             }
         }
@@ -192,46 +186,6 @@ class CallRedirectAudioStrategy internal constructor(
         modeGuardListener = null
     }
 
-    @Synchronized
-    private fun enforceVoiceStreamMuted() {
-        // MODE_CALL_REDIRECT isolates the transducers. Muting the voice stream
-        // as well can mute the modem's RX gain. Telecom tones have their own route.
-        if (!allowInCallModeCompat || !running.get()) return
-        if (!audioManager.isStreamMute(AudioManager.STREAM_VOICE_CALL)) {
-            runCatching {
-                audioManager.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_MUTE, 0)
-                mutedVoiceStreamCompat = true
-            }
-        }
-    }
-
-    private fun registerVoiceStreamMuteGuard() {
-        unregisterVoiceStreamMuteGuard()
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context?, intent: Intent?) {
-                if (!running.get() || intent == null) return
-                val streamType = intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1)
-                if (streamType == AudioManager.STREAM_VOICE_CALL) {
-                    enforceVoiceStreamMuted()
-                }
-            }
-        }
-        volumeGuardReceiver = receiver
-        runCatching {
-            val filter = IntentFilter(VOLUME_CHANGED_ACTION).apply {
-                addAction("android.media.STREAM_MUTE_CHANGED_ACTION")
-            }
-            appContext.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
-        }
-    }
-
-    private fun unregisterVoiceStreamMuteGuard() {
-        volumeGuardReceiver?.let { r ->
-            runCatching { appContext.unregisterReceiver(r) }
-        }
-        volumeGuardReceiver = null
-    }
-
     // A PHB110 call with actual carrier early media may still be on A at answer.
     // Serialize with the mode guard and stop(), but never block Telecom signalling
     // or restart a working RX just to start TX. A failed open triggers B recovery.
@@ -251,7 +205,7 @@ class CallRedirectAudioStrategy internal constructor(
                     val bytes = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO,
                         AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(WavPcmToolkit.frameBytesForRate(rate) * 4)
                     val tx = buildAndPlayCallRedirectTrack(rate, bytes) ?: return@runCatching
-                    if (runCatching { tx.routedDevice?.type }.getOrNull() != AudioDeviceInfo.TYPE_TELEPHONY) {
+                    if (!tx.isTelephonyTx()) {
                         tx.stopAndRelease()
                         return@runCatching
                     }
@@ -270,6 +224,8 @@ class CallRedirectAudioStrategy internal constructor(
     fun ensureRedirectModeAndRouting() {
         if (!running.get() || allowInCallModeCompat) return
         if (!rebuilding.compareAndSet(false, true)) return
+        // An RX-only reopen also owns rebuilding, but keeps its verified TX.
+        rebindingTx = true
         modeListenerExecutor.execute {
             try {
                 synchronized(this) {
@@ -285,6 +241,7 @@ class CallRedirectAudioStrategy internal constructor(
             } catch (e: Exception) {
                 Log.w(TAG, "Redirect recovery failed", e)
             } finally {
+                rebindingTx = false
                 rebuilding.set(false)
             }
         }
@@ -367,7 +324,7 @@ class CallRedirectAudioStrategy internal constructor(
         val newRec = buildAndStartCallRedirectRecord(rate, minRecBuf) ?: return
         val rxOnly = deferUplink && uplinkTrack == null
         val newTrack = if (rxOnly) null else runCatching { buildAndPlayCallRedirectTrack(rate, minPlayBuf) }.getOrNull()
-        if (!rxOnly && runCatching { newTrack?.routedDevice?.type }.getOrNull() != AudioDeviceInfo.TYPE_TELEPHONY) {
+        if (!rxOnly && newTrack?.isTelephonyTx() != true) {
             newTrack.stopAndRelease()
             newRec.stopAndRelease()
             return
@@ -377,6 +334,7 @@ class CallRedirectAudioStrategy internal constructor(
         val oldTrack = uplinkTrack
         downlinkRecord = newRec
         uplinkTrack = newTrack
+        if (newTrack != null) uplinkFailed = false
         consecutiveReadErrors = 0
 
         oldRec.stopAndRelease()
@@ -415,7 +373,7 @@ class CallRedirectAudioStrategy internal constructor(
                 val valid = runCatching {
                     val rx = candRec?.routedDevice
                     val rxReady = rx?.type == AudioDeviceInfo.TYPE_TELEPHONY || (attempt == 3 && rx == null && !deferUplink)
-                    val txReady = deferUplink || candTrack?.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY
+                    val txReady = deferUplink || candTrack?.isTelephonyTx() == true
                     candRec != null && rxReady && txReady
                 }.getOrDefault(false)
                 if (valid) {
@@ -434,20 +392,10 @@ class CallRedirectAudioStrategy internal constructor(
             this.sampleRateHz = rate
             this.downlinkRecord = finalRec
             this.uplinkTrack = track
-            if (allowInCallModeCompat) {
-                runCatching {
-                    if (!audioManager.isMicrophoneMute) {
-                        audioManager.isMicrophoneMute = true
-                        mutedMicCompat = true
-                    }
-                }
-            }
-
             this.uplinkFailed = false
             this.consecutiveReadErrors = 0
             this.uplinkFramesWritten.set(0L)
             running.set(true)
-            enforceVoiceStreamMuted()
 
             captureThread = thread(start = true, name = "CellBridge-CallRedirect-RX") {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -500,23 +448,42 @@ class CallRedirectAudioStrategy internal constructor(
     }
 
     override fun writeUplinkFrame(pcm20ms: ByteArray): Boolean {
-        if (!running.get()) return false
         val track = uplinkTrack ?: return false
-        val written = runCatching {
-            track.write(pcm20ms, 0, pcm20ms.size, AudioTrack.WRITE_BLOCKING)
-        }.getOrDefault(-1)
-        if (written == pcm20ms.size) {
-            uplinkFramesWritten.incrementAndGet()
-            return true
+        val written = txGuard.write(track, pcm20ms,
+            current = { isUplinkReady && uplinkTrack === track },
+            repair = { repairUplink(track) }
+        )
+        if (written) uplinkFramesWritten.incrementAndGet()
+        return written
+    }
+
+    @Synchronized
+    private fun repairUplink(lost: AudioTrack) {
+        if (!isUplinkReady || uplinkTrack !== lost) return
+        if (!allowInCallModeCompat && audioManager.mode != MODE_CALL_REDIRECT) {
+            ensureRedirectModeAndRouting()
+            return
         }
-        return false
+        val next = routes.repair {
+            runCatching {
+                val rate = sampleRateHz
+                val bytes = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(WavPcmToolkit.frameBytesForRate(rate) * 4)
+                buildAndPlayCallRedirectTrack(rate, bytes)
+            }.getOrNull()
+        }
+        uplinkFailed = next == null
+        Log.w(TAG, "Redirect TX interrupted, restored=${next != null}")
+        if (next != null) {
+            uplinkTrack = next
+            lost.stopAndRelease()
+        }
     }
 
     @Synchronized
     override fun stop() {
         val wasRunning = running.getAndSet(false)
         unregisterContinuousModeGuard()
-        unregisterVoiceStreamMuteGuard()
         // Stop native AudioRecord/AudioTrack BEFORE joining captureThread so blocked JNI read/write unblocks in 0ms!
         runCatching { downlinkRecord?.stop() }
         runCatching {
@@ -536,18 +503,6 @@ class CallRedirectAudioStrategy internal constructor(
             runCatching { uplinkTrack?.release() }
             uplinkTrack = null
 
-            if (mutedVoiceStreamCompat) {
-                mutedVoiceStreamCompat = false
-                runCatching {
-                    audioManager.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_UNMUTE, 0)
-                }
-            }
-            if (mutedMicCompat) {
-                mutedMicCompat = false
-                runCatching {
-                    audioManager.isMicrophoneMute = false
-                }
-            }
             if (wasRunning || audioManager.mode == MODE_CALL_REDIRECT ||
                 (allowInCallModeCompat && audioManager.mode == AudioManager.MODE_IN_CALL)
             ) {
@@ -632,8 +587,6 @@ class CallRedirectAudioStrategy internal constructor(
             .getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             .firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY }
 
-        var fallbackTrack: AudioTrack? = null
-
         // Try USAGE_VOICE_COMMUNICATION (2) and USAGE_CALL_ASSISTANT (17) without PERFORMANCE_MODE_LOW_LATENCY
         // so AudioPolicyManager matches hardware `voice_tx` / `incall_music_uplink` mixPorts cleanly!
         for (usage in intArrayOf(AudioAttributes.USAGE_VOICE_COMMUNICATION, USAGE_CALL_ASSISTANT_SYSTEM)) {
@@ -653,28 +606,14 @@ class CallRedirectAudioStrategy internal constructor(
             }.getOrNull()
 
             if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
-                if (telephonyOut != null && track.routedDevice?.type != AudioDeviceInfo.TYPE_TELEPHONY) {
+                if (telephonyOut != null) {
                     runCatching { track.setPreferredDevice(telephonyOut) }
                 }
-                val playOk = runCatching {
-                    track.play()
-                    track.playState == AudioTrack.PLAYSTATE_PLAYING
-                }.getOrDefault(false)
-
-                if (playOk) {
-                    if (track.routedDevice?.type == AudioDeviceInfo.TYPE_TELEPHONY) {
-                        fallbackTrack.stopAndRelease()
-                        return track
-                    }
-                    if (fallbackTrack == null) {
-                        fallbackTrack = track
-                        continue
-                    }
-                }
+                if (track.startTelephonyTx()) return track
             }
             track.stopAndRelease()
         }
-        return fallbackTrack
+        return null
     }
 
     private fun applyCallRedirectionFlag(builder: AudioAttributes.Builder): Boolean {
@@ -713,7 +652,5 @@ class CallRedirectAudioStrategy internal constructor(
         private const val TAG = "CallRedirectAudio"
         const val MODE_CALL_REDIRECT = 5 // AudioManager.MODE_CALL_REDIRECT (Android 13+)
         private const val USAGE_CALL_ASSISTANT_SYSTEM = 17 // AudioAttributes.USAGE_CALL_ASSISTANT (@SystemApi)
-        private const val VOLUME_CHANGED_ACTION = "android.media.VOLUME_CHANGED_ACTION"
-        private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
     }
 }
